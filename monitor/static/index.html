@@ -62,6 +62,7 @@
     <div class="need-engine" id="need-llm">
       <div><b data-i18n="need_llm_t">对话模型当前未加载</b><div class="card-sub" data-i18n="need_llm_s">单卡 Gaudi2 每次常驻一个模型，点击右侧按钮一键切换（/dev/shm 加载极速就绪）</div></div>
       <button class="btn primary" onclick="switchEngine('llm')" data-i18n="launch_llm">一键启动 Qwen3.8-27B</button>
+      <button class="btn" onclick="switchEngine('qwen4exp')" data-i18n="launch_q4e">一键启动 Qwen3.8-Flash-Next</button>
       <button class="btn" onclick="switchEngine('inkling')" data-i18n="launch_ink">一键启动 Inkling-2-Mini</button>
     </div>
     <div class="chat-wrap">
@@ -447,8 +448,24 @@
           <div class="track"><div class="fill" id="fKv" style="background:var(--blue)"></div></div>
         </div>
         <div class="meter">
-          <div class="meter-head"><span>Host Prefix Cache</span><span id="mtPc">–</span></div>
+          <div class="meter-head"><span data-i18n="host_pc_lbl">内存热 KV 缓存 (Host RAM)</span><span id="mtPc">–</span></div>
           <div class="track"><div class="fill" id="fPc" style="background:var(--green)"></div></div>
+          <div class="pc-ctrl" id="pcCtrl">
+            <div class="pc-chips" id="pcPresets">
+              <button class="chip sm-chip" data-gb="0" data-i18n="pc_off">关</button>
+              <button class="chip sm-chip" data-gb="16">16G</button>
+              <button class="chip sm-chip" data-gb="32">32G</button>
+              <button class="chip sm-chip" data-gb="64">64G</button>
+              <button class="chip sm-chip" data-gb="96">96G</button>
+              <button class="chip sm-chip" data-gb="128">128G</button>
+            </div>
+            <div class="pc-slider-row">
+              <input type="range" id="pcRange" min="0" max="192" step="4" value="64">
+              <input class="pc-num" id="pcNum" type="number" min="0" max="192" step="4" value="64">
+              <span class="pc-unit">GiB</span>
+              <button class="btn sm primary" id="pcApply" data-i18n="apply">应用</button>
+            </div>
+          </div>
         </div>
         <div class="meter">
           <div class="meter-head"><span data-i18n="host_ram">宿主机内存</span><span id="mtRam">–</span></div>

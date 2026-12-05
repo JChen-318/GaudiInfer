@@ -101,7 +101,13 @@ GlueCodeReturn InkKvCommitBf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in, H
     if (!in || in->inputTensorNr < 1) return GLUE_FAILED;
     const auto& kv = in->inputTensors[0].geometry;
     const uint64_t idx[2] = {kv.maxSizes[2], kv.maxSizes[1]};
-    return glue(in, out, s, 2, idx);
+    const auto rc = glue(in, out, s, 2, idx);
+    if (rc != GLUE_SUCCESS) return rc;
+    for (unsigned o = 0; o < 2; ++o) {
+        out->outputTensorAccessPattern[o].sparseAccess = 1;
+        out->outputTensorAccessPattern[o].fullyWritten = 0;
+    }
+    return GLUE_SUCCESS;
 }
 // blocks bf16 [H, T, S0], part bf16|f32 [H, T], query f32 [H, Q], w bf16 [H, Q] -> normed bf16 [H, Q, T], mix f32 [H, Q, T]
 GlueCodeReturn InkMixGaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out) {

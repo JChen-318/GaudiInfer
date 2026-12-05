@@ -44,6 +44,16 @@ extern unsigned char _binary_dspine_bridge_post_bf16_gaudi2_o_start;
 extern unsigned char _binary_dspine_bridge_post_bf16_gaudi2_o_end;
 extern unsigned char _binary_dspine_qkv_prep_bf16_gaudi2_o_start;
 extern unsigned char _binary_dspine_qkv_prep_bf16_gaudi2_o_end;
+extern unsigned char _binary_q35_topk64_stats_f32_gaudi2_o_start;
+extern unsigned char _binary_q35_topk64_stats_f32_gaudi2_o_end;
+extern unsigned char _binary_dspeed_attn_sm_bf16_gaudi2_o_start;
+extern unsigned char _binary_dspeed_attn_sm_bf16_gaudi2_o_end;
+extern unsigned char _binary_dspeed_attn_merge_q8_bf16_gaudi2_o_start;
+extern unsigned char _binary_dspeed_attn_merge_q8_bf16_gaudi2_o_end;
+extern unsigned char _binary_dspeed_bridge_gate_bf16_gaudi2_o_start;
+extern unsigned char _binary_dspeed_bridge_gate_bf16_gaudi2_o_end;
+extern unsigned char _binary_dspeed_bridge_post_q8_bf16_gaudi2_o_start;
+extern unsigned char _binary_dspeed_bridge_post_q8_bf16_gaudi2_o_end;
 
 namespace {
 using namespace tpc_lib_api;
@@ -396,7 +406,7 @@ GlueCodeReturn GdnPrefillGateQuantBf16Gaudi2::GetGcDefinitions(HabanaKernelParam
 GlueCodeReturn GdnPrefillDecayPrepBf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out)
 {
     if (in->inputTensorNr != 4) { in->inputTensorNr = 4; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
-    if (in->outputTensorNr != 9) { in->outputTensorNr = 9; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+    if (in->outputTensorNr != 8) { in->outputTensorNr = 8; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
     const auto& kk = in->inputTensors[0].geometry;
     const auto& cum = in->inputTensors[2].geometry;
     if (kk.dataType != DATA_BF16 || kk.dims != 3 || kk.maxSizes[0] != 128 || kk.maxSizes[1] != 32)
@@ -407,11 +417,11 @@ GlueCodeReturn GdnPrefillDecayPrepBf16Gaudi2::GetGcDefinitions(HabanaKernelParam
     if (!Is(in->inputTensors[1], DATA_BF16, {128, 32, BK}) ||
         !Is(in->inputTensors[3], DATA_F32, {64, BV}))
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
-    for (unsigned o = 0; o < 4; ++o)
+    for (unsigned o = 0; o < 3; ++o)
         if (!Is(in->outputTensors[o], DATA_BF16, {128, 32, BV})) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
-    for (unsigned o = 4; o < 8; ++o)
+    for (unsigned o = 3; o < 7; ++o)
         if (!Is(in->outputTensors[o], DATA_BF16, {64, BV})) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
-    if (!Is(in->outputTensors[8], DATA_F32, {1, 1, BV})) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+    if (!Is(in->outputTensors[7], DATA_F32, {1, 1, BV})) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
     out->indexSpaceRank = 1;
     out->indexSpaceGeometry[0] = BV;
     out->inputTensorAccessPattern[0].allRequired = true;
@@ -420,18 +430,18 @@ GlueCodeReturn GdnPrefillDecayPrepBf16Gaudi2::GetGcDefinitions(HabanaKernelParam
         Map(out->inputTensorAccessPattern[i], 0, 0, 0, 0, 63);
         Map(out->inputTensorAccessPattern[i], 1, 0, 1, 0, 0);
     }
-    for (unsigned o = 0; o < 4; ++o) {
+    for (unsigned o = 0; o < 3; ++o) {
         Map(out->outputTensorAccessPattern[o], 0, 0, 0, 0, 127);
         Map(out->outputTensorAccessPattern[o], 1, 0, 0, 0, 31);
         Map(out->outputTensorAccessPattern[o], 2, 0, 1, 0, 0);
     }
-    for (unsigned o = 4; o < 8; ++o) {
+    for (unsigned o = 3; o < 7; ++o) {
         Map(out->outputTensorAccessPattern[o], 0, 0, 0, 0, 63);
         Map(out->outputTensorAccessPattern[o], 1, 0, 1, 0, 0);
     }
-    Map(out->outputTensorAccessPattern[8], 0, 0, 0, 0, 0);
-    Map(out->outputTensorAccessPattern[8], 1, 0, 0, 0, 0);
-    Map(out->outputTensorAccessPattern[8], 2, 0, 1, 0, 0);
+    Map(out->outputTensorAccessPattern[7], 0, 0, 0, 0, 0);
+    Map(out->outputTensorAccessPattern[7], 1, 0, 0, 0, 0);
+    Map(out->outputTensorAccessPattern[7], 2, 0, 1, 0, 0);
     out->kernel.paramsNr = 0;
     return Elf(out, &_binary_gdn_prefill_decay_prep_bf16_gaudi2_o_start, &_binary_gdn_prefill_decay_prep_bf16_gaudi2_o_end);
 }
@@ -479,9 +489,11 @@ GlueCodeReturn DSpineBridgeCodesBf16Gaudi2::GetGcDefinitions(HabanaKernelParams*
     if (g0.dataType != DATA_BF16 || g0.dims != 2 || g0.maxSizes[0] == 0 || (g0.maxSizes[0] % 512) != 0 || g0.maxSizes[0] > 2048)
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
     const uint64_t C = g0.maxSizes[0], BT = g0.maxSizes[1];
-    if (!BT || (BT % 16) != 0) return GLUE_INCOMPATIBLE_INPUT_SIZE;
-    const uint64_t B = BT / 16;
-    if (!Is(in->inputTensors[1], DATA_BF16, {C, B})) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const auto& g1 = in->inputTensors[1].geometry;
+    if (!BT || g1.dataType != DATA_BF16 || g1.dims != 2 || g1.maxSizes[0] != C || g1.maxSizes[1] == 0)
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const uint64_t B = g1.maxSizes[1];
+    if ((BT % B) != 0 || ((BT / B) != 16 && (BT / B) != 32)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
     if (!Is(in->outputTensors[0], DATA_BF16, {C, BT})) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
     out->indexSpaceRank = 1;
     out->indexSpaceGeometry[0] = BT;
@@ -560,24 +572,28 @@ GlueCodeReturn DSpineQkvPrepBf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in,
     const auto& gqkv = in->inputTensors[0].geometry;
     const auto& gkb = in->outputTensors[1].geometry;
     const auto& gqsc = in->outputTensors[0].geometry;
-    if (gqkv.dataType != DATA_BF16 || gqkv.dims != 2 || gqkv.maxSizes[1] == 0 || (gqkv.maxSizes[1] % 16) != 0)
+    if (gqkv.dataType != DATA_BF16 || gqkv.dims != 2 || gqkv.maxSizes[1] == 0)
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
-    const uint64_t BT = gqkv.maxSizes[1], B = BT / 16;
-    if (gkb.dataType != DATA_BF16 || gkb.dims != 3 || gkb.maxSizes[0] != 128 || gkb.maxSizes[1] != 16 ||
-        gkb.maxSizes[2] == 0 || (gkb.maxSizes[2] % B) != 0)
+    if (gkb.dataType != DATA_BF16 || gkb.dims != 3 || gkb.maxSizes[0] != 128 ||
+        (gkb.maxSizes[1] != 16 && gkb.maxSizes[1] != 32))
+        return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+    const uint64_t BT = gqkv.maxSizes[1], T = gkb.maxSizes[1];
+    if ((BT % T) != 0) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const uint64_t B = BT / T;
+    if (gkb.maxSizes[2] == 0 || (gkb.maxSizes[2] % B) != 0)
         return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
     const uint64_t BKV = gkb.maxSizes[2], KV = BKV / B;
     if (gqsc.dataType != DATA_BF16 || gqsc.dims != 3 || gqsc.maxSizes[0] != 128 || gqsc.maxSizes[2] != BKV ||
-        gqsc.maxSizes[1] == 0 || (gqsc.maxSizes[1] % 16) != 0)
+        gqsc.maxSizes[1] == 0 || (gqsc.maxSizes[1] % T) != 0)
         return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
-    const uint64_t G = gqsc.maxSizes[1] / 16, NH = KV * G;
+    const uint64_t G = gqsc.maxSizes[1] / T, NH = KV * G;
     if (gqkv.maxSizes[0] != (NH + 2 * KV) * 128) return GLUE_INCOMPATIBLE_INPUT_SIZE;
     if (!Is(in->inputTensors[1], DATA_BF16, {128}) ||
         !Is(in->inputTensors[2], DATA_BF16, {128}) ||
         !Is(in->inputTensors[3], DATA_F32, {64, BT}) ||
         !Is(in->inputTensors[4], DATA_F32, {64, BT}))
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
-    if (!Is(in->outputTensors[2], DATA_BF16, {128, 16, BKV})) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+    if (!Is(in->outputTensors[2], DATA_BF16, {128, T, BKV})) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
     out->indexSpaceRank = 1;
     out->indexSpaceGeometry[0] = BT * KV;
     for (unsigned i = 0; i < 5; ++i) out->inputTensorAccessPattern[i].allRequired = true;
@@ -585,4 +601,149 @@ GlueCodeReturn DSpineQkvPrepBf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in,
     out->kernel.paramsNr = 2;
     std::memcpy(&out->kernel.scalarParams[0], in->nodeParams.nodeParams, 2 * sizeof(float));
     return Elf(out, &_binary_dspine_qkv_prep_bf16_gaudi2_o_start, &_binary_dspine_qkv_prep_bf16_gaudi2_o_end);
+}
+
+GlueCodeReturn Q35Topk64StatsF32Gaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out)
+{
+    if (in->inputTensorNr != 2) { in->inputTensorNr = 2; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+    if (in->outputTensorNr != 3) { in->outputTensorNr = 3; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+    const auto& lg = in->inputTensors[0].geometry;
+    const auto& it = in->inputTensors[1].geometry;
+    if (lg.dataType != DATA_F32 || lg.dims != 2 || lg.maxSizes[0] < 768 || (lg.maxSizes[0] % 256) != 0 || lg.maxSizes[1] == 0)
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const uint64_t R = lg.maxSizes[1];
+    if (it.dataType != DATA_F32 || !((it.dims == 1 && it.maxSizes[0] == 1) || (it.dims == 2 && it.maxSizes[0] == 1 && it.maxSizes[1] == 1)))
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    if (!Is(in->outputTensors[0], DATA_F32, {320, 3, R}) ||
+        !Is(in->outputTensors[1], DATA_I32, {320, 3, R}) ||
+        !Is(in->outputTensors[2], DATA_F32, {64, 3, R}))
+        return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+    out->indexSpaceRank = 1;
+    out->indexSpaceGeometry[0] = 3 * R;
+    for (unsigned i = 0; i < 2; ++i) out->inputTensorAccessPattern[i].allRequired = true;
+    for (unsigned o = 0; o < 3; ++o) out->outputTensorAccessPattern[o].allRequired = true;
+    out->kernel.paramsNr = 0;
+    return Elf(out, &_binary_q35_topk64_stats_f32_gaudi2_o_start, &_binary_q35_topk64_stats_f32_gaudi2_o_end);
+}
+
+GlueCodeReturn DSpeedAttnSmBf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out)
+{
+    if (in->inputTensorNr != 3) { in->inputTensorNr = 3; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+    if (in->outputTensorNr != 3) { in->outputTensorNr = 3; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+    const auto& g0 = in->inputTensors[0].geometry;
+    if (g0.dataType != DATA_BF16 || g0.dims != 2 || g0.maxSizes[0] == 0 || (g0.maxSizes[0] % 128) != 0 ||
+        g0.maxSizes[0] > 8704 || g0.maxSizes[1] == 0 || (g0.maxSizes[1] % 32) != 0)
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const uint64_t Sb = g0.maxSizes[0], R = g0.maxSizes[1];
+    if (!Is(in->inputTensors[1], DATA_F32, {32, R}) ||
+        !Is(in->inputTensors[2], DATA_BF16, {Sb, 32}))
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    if (!Is(in->outputTensors[0], DATA_BF16, {Sb, R}) ||
+        !Is(in->outputTensors[1], DATA_BF16, {32, R}) ||
+        !Is(in->outputTensors[2], DATA_F32, {1, R}))
+        return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+    out->indexSpaceRank = 1;
+    out->indexSpaceGeometry[0] = R;
+    Map(out->inputTensorAccessPattern[0], 0, 0, 0, 0, static_cast<int>(Sb - 1));
+    Map(out->inputTensorAccessPattern[0], 1, 0, 1, 0, 0);
+    Map(out->inputTensorAccessPattern[1], 0, 0, 0, 0, 31);
+    Map(out->inputTensorAccessPattern[1], 1, 0, 1, 0, 0);
+    out->inputTensorAccessPattern[2].allRequired = true;
+    Map(out->outputTensorAccessPattern[0], 0, 0, 0, 0, static_cast<int>(Sb - 1));
+    Map(out->outputTensorAccessPattern[0], 1, 0, 1, 0, 0);
+    Map(out->outputTensorAccessPattern[1], 0, 0, 0, 0, 31);
+    Map(out->outputTensorAccessPattern[1], 1, 0, 1, 0, 0);
+    Map(out->outputTensorAccessPattern[2], 0, 0, 0, 0, 0);
+    Map(out->outputTensorAccessPattern[2], 1, 0, 1, 0, 0);
+    out->kernel.paramsNr = 0;
+    return Elf(out, &_binary_dspeed_attn_sm_bf16_gaudi2_o_start, &_binary_dspeed_attn_sm_bf16_gaudi2_o_end);
+}
+
+GlueCodeReturn DSpeedAttnMergeQ8Bf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out)
+{
+    if (in->inputTensorNr != 3) { in->inputTensorNr = 3; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+    if (in->outputTensorNr != 2) { in->outputTensorNr = 2; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+    const auto& g0 = in->inputTensors[0].geometry;
+    if (g0.dataType != DATA_F32 || g0.dims != 3 || g0.maxSizes[0] != 128 ||
+        g0.maxSizes[1] == 0 || g0.maxSizes[2] == 0 || (g0.maxSizes[2] % 2) != 0 || g0.maxSizes[2] > 64)
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const uint64_t T = g0.maxSizes[1], NH = g0.maxSizes[2];
+    if (!Is(in->inputTensors[1], DATA_F32, {128, T, NH}) ||
+        !Is(in->inputTensors[2], DATA_F32, {1, T, NH}))
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    if (!Is(in->outputTensors[0], DATA_F8_143, {NH * 128, T}) ||
+        !Is(in->outputTensors[1], DATA_F32, {1, T}))
+        return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+    out->indexSpaceRank = 1;
+    out->indexSpaceGeometry[0] = T;
+    for (unsigned i = 0; i < 3; ++i) out->inputTensorAccessPattern[i].allRequired = true;
+    Map(out->outputTensorAccessPattern[0], 0, 0, 0, 0, static_cast<int>(NH * 128 - 1));
+    Map(out->outputTensorAccessPattern[0], 1, 0, 1, 0, 0);
+    Map(out->outputTensorAccessPattern[1], 0, 0, 0, 0, 0);
+    Map(out->outputTensorAccessPattern[1], 1, 0, 1, 0, 0);
+    out->kernel.paramsNr = 0;
+    return Elf(out, &_binary_dspeed_attn_merge_q8_bf16_gaudi2_o_start, &_binary_dspeed_attn_merge_q8_bf16_gaudi2_o_end);
+}
+
+GlueCodeReturn DSpeedBridgeGateBf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out)
+{
+    if (in->inputTensorNr != 2) { in->inputTensorNr = 2; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+    if (in->outputTensorNr != 1) { in->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+    const auto& g0 = in->inputTensors[0].geometry;
+    const auto& g1 = in->inputTensors[1].geometry;
+    if (g0.dataType != DATA_BF16 || g0.dims != 2 || g1.dataType != DATA_BF16 || g1.dims != 1)
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const uint64_t R = g1.maxSizes[0], T = g0.maxSizes[1];
+    if (!R || (R % 256) != 0 || T < 2 || g0.maxSizes[0] != 3 * R)
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const uint64_t S = T - 1;
+    if (!Is(in->outputTensors[0], DATA_BF16, {R, S})) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+    out->indexSpaceRank = 1;
+    out->indexSpaceGeometry[0] = S;
+    out->inputTensorAccessPattern[0].allRequired = true;
+    out->inputTensorAccessPattern[1].allRequired = true;
+    Map(out->outputTensorAccessPattern[0], 0, 0, 0, 0, static_cast<int>(R - 1));
+    Map(out->outputTensorAccessPattern[0], 1, 0, 1, 0, 0);
+    out->kernel.paramsNr = 0;
+    return Elf(out, &_binary_dspeed_bridge_gate_bf16_gaudi2_o_start, &_binary_dspeed_bridge_gate_bf16_gaudi2_o_end);
+}
+
+GlueCodeReturn DSpeedBridgePostQ8Bf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out)
+{
+    if (in->inputTensorNr != 5) { in->inputTensorNr = 5; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+    if (in->outputTensorNr != 3) { in->outputTensorNr = 3; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+    if (!in->nodeParams.nodeParams || in->nodeParams.nodeParamsSize < 2 * sizeof(float)) return GLUE_MISSING_PRIVATE_STRUCTURE;
+    const auto& g0 = in->inputTensors[0].geometry;
+    if (g0.dataType != DATA_BF16 || g0.dims != 2 || g0.maxSizes[0] == 0 || (g0.maxSizes[0] % 512) != 0 || g0.maxSizes[0] > 8192)
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const uint64_t H = g0.maxSizes[0], T = g0.maxSizes[1];
+    if (T < 2) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const uint64_t S = T - 1;
+    if (!Is(in->inputTensors[1], DATA_BF16, {H, S}) ||
+        !Is(in->inputTensors[2], DATA_BF16, {H, S}) ||
+        !Is(in->inputTensors[3], DATA_F32, {1, T}) ||
+        !Is(in->inputTensors[4], DATA_BF16, {H}))
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    if (!Is(in->outputTensors[0], DATA_BF16, {H, T}) ||
+        !Is(in->outputTensors[1], DATA_F8_143, {H, T}) ||
+        !Is(in->outputTensors[2], DATA_F32, {1, T}))
+        return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+    out->indexSpaceRank = 1;
+    out->indexSpaceGeometry[0] = T;
+    Map(out->inputTensorAccessPattern[0], 0, 0, 0, 0, static_cast<int>(H - 1));
+    Map(out->inputTensorAccessPattern[0], 1, 0, 1, 0, 0);
+    out->inputTensorAccessPattern[1].allRequired = true;
+    out->inputTensorAccessPattern[2].allRequired = true;
+    Map(out->inputTensorAccessPattern[3], 0, 0, 0, 0, 0);
+    Map(out->inputTensorAccessPattern[3], 1, 0, 1, 0, 0);
+    out->inputTensorAccessPattern[4].allRequired = true;
+    Map(out->outputTensorAccessPattern[0], 0, 0, 0, 0, static_cast<int>(H - 1));
+    Map(out->outputTensorAccessPattern[0], 1, 0, 1, 0, 0);
+    Map(out->outputTensorAccessPattern[1], 0, 0, 0, 0, static_cast<int>(H - 1));
+    Map(out->outputTensorAccessPattern[1], 1, 0, 1, 0, 0);
+    Map(out->outputTensorAccessPattern[2], 0, 0, 0, 0, 0);
+    Map(out->outputTensorAccessPattern[2], 1, 0, 1, 0, 0);
+    out->kernel.paramsNr = 2;
+    std::memcpy(&out->kernel.scalarParams[0], in->nodeParams.nodeParams, 2 * sizeof(float));
+    return Elf(out, &_binary_dspeed_bridge_post_q8_bf16_gaudi2_o_start, &_binary_dspeed_bridge_post_q8_bf16_gaudi2_o_end);
 }

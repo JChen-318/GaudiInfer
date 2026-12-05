@@ -78,6 +78,8 @@ public:
                                          TensorId residual, TensorId norm_w, float eps, const std::string& name);
     // FP8 GEMM of pre-quantized rows: codes [M,K] (scale [M,1]) x w [N,K] (ws [N]) -> BF16 [M,N]
     TensorId fp8_gemm(TensorId codes, TensorId scale, TensorId w, TensorId ws, const std::string& name);
+    // Raw unscaled FP8 GEMM (NO dequant epilogue; caller fuses w_sint * x_sc into downstream TPC kernel!)
+    TensorId fp8_gemm_raw(TensorId codes, TensorId w, const std::string& name);
     // gate_up GEMM + silu(gate) * up -> FP8 codes and row scales, the GEMM's dequantisation folded into the kernel
     // (no scale epilogue after the GEMM): codes [M,K] f8 with row scales [M,1], w [2F,K] f8, ws [2F] f32
     std::pair<TensorId, TensorId> fp8_gemm_silu_mul_quant(TensorId codes, TensorId scale, TensorId w, TensorId ws,

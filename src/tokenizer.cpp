@@ -73,7 +73,13 @@ Tokenizer::Tokenizer(const std::string& path) {
         const auto id = a.at("id").get<int32_t>();
         const auto content = a.at("content").get<std::string>();
         bytes_[size_t(id)] = content;
-        special_[size_t(id)] = a.value("special", false);
+        bool is_sp = a.value("special", false);
+        // Keep structural reasoning/tool tags visible when skip_special_tokens=true so Qwen3Parser splits
+        // reasoning_content / content / tool_calls on Qwen4 (which marks these 4 tags special=true, unlike Qwen3.8).
+        if (content == "<think>" || content == "</think>" ||
+            content == "<tool_call>" || content == "</tool_call>")
+            is_sp = false;
+        special_[size_t(id)] = is_sp;
         added_.push_back({content, id});
     }
     std::sort(added_.begin(), added_.end(), [](const auto& x, const auto& y) { return x.first.size() > y.first.size(); });

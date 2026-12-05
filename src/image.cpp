@@ -178,6 +178,84 @@ std::vector<uint8_t> decode_webp(const uint8_t* data, size_t size, int& width, i
     return std::vector<uint8_t>(px, px + size_t(width) * size_t(height) * size_t(channels));
 }
 
+// Parse JPEG APP1 Exif TIFF IFD0 Orientation tag (1..8); returns 1 if absent/not JPEG.
+int jpeg_exif_orientation(const uint8_t* data, size_t size) {
+    if (!data || size < 12 || data[0] != 0xFF || data[1] != 0xD8) return 1;
+    size_t pos = 2;
+    while (pos + 4 <= size) {
+        if (data[pos] != 0xFF) break;
+        while (pos < size && data[pos] == 0xFF) ++pos;
+        if (pos >= size) break;
+        const uint8_t marker = data[pos++];
+        if (marker == 0xD9 || marker == 0xDA) break;  // EOI / SOS
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+        if (pos + 2 > size) break;
+        const size_t seg_len = (size_t(data[pos]) << 8) | data[pos + 1];
+        if (seg_len < 2 || pos + seg_len > size) break;
+        if (marker == 0xE1 && seg_len >= 16 && std::memcmp(data + pos + 2, "Exif\0\0", 6) == 0) {
+            const uint8_t* tiff = data + pos + 8;
+            const size_t tlen = seg_len - 8;
+            if (tlen < 8) return 1;
+            const bool le = (tiff[0] == 'I' && tiff[1] == 'I');
+            const bool be = (tiff[0] == 'M' && tiff[1] == 'M');
+            if (!le && !be) return 1;
+            auto r16 = [&](size_t o) -> uint16_t {
+                return le ? uint16_t(tiff[o] | (uint16_t(tiff[o + 1]) << 8))
+                          : uint16_t((uint16_t(tiff[o]) << 8) | tiff[o + 1]);
+            };
+            auto r32 = [&](size_t o) -> uint32_t {
+                return le ? (uint32_t(tiff[o]) | (uint32_t(tiff[o + 1]) << 8) |
+                             (uint32_t(tiff[o + 2]) << 16) | (uint32_t(tiff[o + 3]) << 24))
+                          : ((uint32_t(tiff[o]) << 24) | (uint32_t(tiff[o + 1]) << 16) |
+                             (uint32_t(tiff[o + 2]) << 8) | uint32_t(tiff[o + 3]));
+            };
+            if (r16(2) != 42) return 1;
+            const size_t ifd = r32(4);
+            if (ifd + 2 > tlen) return 1;
+            const uint16_t nent = r16(ifd);
+            for (uint16_t i = 0; i < nent; ++i) {
+                const size_t eo = ifd + 2 + size_t(i) * 12;
+                if (eo + 12 > tlen) break;
+                if (r16(eo) == 0x0112) {  // Orientation
+                    const uint16_t val = r16(eo + 8);
+                    return (val >= 1 && val <= 8) ? int(val) : 1;
+                }
+            }
+            return 1;
+        }
+        pos += seg_len;
+    }
+    return 1;
+}
+
+std::vector<uint8_t> apply_exif_orientation_rgba(const std::vector<uint8_t>& src, int& width, int& height, int orient) {
+    if (orient <= 1 || orient > 8 || width <= 0 || height <= 0) return src;
+    const int w = width, h = height;
+    const bool swap_wh = (orient >= 5);
+    const int nw = swap_wh ? h : w;
+    const int nh = swap_wh ? w : h;
+    std::vector<uint8_t> dst(size_t(nw) * nh * 4);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            int dx = x, dy = y;
+            switch (orient) {
+                case 2: dx = w - 1 - x; dy = y; break;
+                case 3: dx = w - 1 - x; dy = h - 1 - y; break;
+                case 4: dx = x;         dy = h - 1 - y; break;
+                case 5: dx = y;         dy = x; break;
+                case 6: dx = h - 1 - y; dy = x; break;
+                case 7: dx = h - 1 - y; dy = w - 1 - x; break;
+                case 8: dx = y;         dy = w - 1 - x; break;
+                default: break;
+            }
+            std::memcpy(&dst[(size_t(dy) * nw + dx) * 4], &src[(size_t(y) * w + x) * 4], 4);
+        }
+    }
+    width = nw;
+    height = nh;
+    return dst;
+}
+
 }  // namespace
 
 std::vector<uint8_t> decode_image(const uint8_t* data, size_t size, int& width, int& height) {
@@ -194,6 +272,8 @@ std::vector<uint8_t> decode_image_rgba(const uint8_t* data, size_t size, int& wi
     if (!px) throw std::invalid_argument(std::string("cannot decode the image: ") + stbi_failure_reason());
     std::vector<uint8_t> rgba(px, px + size_t(width) * height * 4);
     stbi_image_free(px);
+    const int orient = jpeg_exif_orientation(data, size);
+    if (orient > 1) rgba = apply_exif_orientation_rgba(rgba, width, height, orient);
     return rgba;
 }
 

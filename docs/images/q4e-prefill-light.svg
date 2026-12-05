@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 330" width="760" height="330" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<rect width="760" height="330" rx="8" fill="#ffffff"/>
+<text x="24" y="30" font-size="16" font-weight="600" fill="#0b0b0b">Qwen3.8-Flash-Next Prefill throughput by prompt length</text>
+<text x="24" y="50" font-size="12" fill="#52514e">Single Gaudi2 · NVFP4 MoE + DFlash2 · mean &amp; range across 6 workloads (54/54 runs)</text>
+<line x1="68" x2="736" y1="282.0" y2="282.0" stroke="#e6e5e0" stroke-width="1"/>
+<text x="60" y="286.0" font-size="11" text-anchor="end" fill="#8a8984">0</text>
+<line x1="68" x2="736" y1="239.6" y2="239.6" stroke="#e6e5e0" stroke-width="1"/>
+<text x="60" y="243.6" font-size="11" text-anchor="end" fill="#8a8984">3,000</text>
+<line x1="68" x2="736" y1="197.2" y2="197.2" stroke="#e6e5e0" stroke-width="1"/>
+<text x="60" y="201.2" font-size="11" text-anchor="end" fill="#8a8984">6,000</text>
+<line x1="68" x2="736" y1="154.8" y2="154.8" stroke="#e6e5e0" stroke-width="1"/>
+<text x="60" y="158.8" font-size="11" text-anchor="end" fill="#8a8984">9,000</text>
+<line x1="68" x2="736" y1="112.4" y2="112.4" stroke="#e6e5e0" stroke-width="1"/>
+<text x="60" y="116.4" font-size="11" text-anchor="end" fill="#8a8984">12,000</text>
+<line x1="68" x2="736" y1="70.0" y2="70.0" stroke="#e6e5e0" stroke-width="1"/>
+<text x="60" y="74.0" font-size="11" text-anchor="end" fill="#8a8984">15,000</text>
+<text x="68.0" y="300" font-size="11" text-anchor="middle" fill="#8a8984">512</text>
+<text x="151.5" y="300" font-size="11" text-anchor="middle" fill="#8a8984">1K</text>
+<text x="235.0" y="300" font-size="11" text-anchor="middle" fill="#8a8984">2K</text>
+<text x="318.5" y="300" font-size="11" text-anchor="middle" fill="#8a8984">4K</text>
+<text x="402.0" y="300" font-size="11" text-anchor="middle" fill="#8a8984">8K</text>
+<text x="485.5" y="300" font-size="11" text-anchor="middle" fill="#8a8984">16K</text>
+<text x="569.0" y="300" font-size="11" text-anchor="middle" fill="#8a8984">32K</text>
+<text x="652.5" y="300" font-size="11" text-anchor="middle" fill="#8a8984">64K</text>
+<text x="736.0" y="300" font-size="11" text-anchor="middle" fill="#8a8984">128K</text>
+<text x="402.0" y="322" font-size="11" text-anchor="middle" fill="#52514e">prompt length (tokens)</text>
+<text x="14" y="176.0" font-size="11" text-anchor="middle" fill="#52514e" transform="rotate(-90 14 176.0)">tokens/s</text>
+<polygon points="68.0,251.9 151.5,214.6 235.0,196.6 318.5,147.3 402.0,133.2 485.5,107.3 569.0,106.9 652.5,107.1 736.0,121.4 736.0,141.0 652.5,128.7 569.0,170.4 485.5,161.5 402.0,205.2 318.5,222.4 235.0,224.2 151.5,256.9 68.0,259.3" fill="#2a78d6" fill-opacity="0.16"/>
+<path d="M68.0,255.6 L151.5,236.9 L235.0,212.0 L318.5,183.3 L402.0,156.6 L485.5,130.0 L569.0,129.2 L652.5,112.8 L736.0,127.5" fill="none" stroke="#2a78d6" stroke-width="2.2" stroke-linejoin="round"/>
+<circle cx="68.0" cy="255.6" r="4" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>512: 1,865 (range 1,605–2,133)</title></circle>
+<circle cx="151.5" cy="236.9" r="4" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>1K: 3,190 (range 1,778–4,771)</title></circle>
+<circle cx="235.0" cy="212.0" r="4" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>2K: 4,955 (range 4,092–6,044)</title></circle>
+<circle cx="318.5" cy="183.3" r="4" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>4K: 6,984 (range 4,217–9,528)</title></circle>
+<circle cx="402.0" cy="156.6" r="4" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>8K: 8,875 (range 5,433–10,531)</title></circle>
+<circle cx="485.5" cy="130.0" r="4" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>16K: 10,754 (range 8,524–12,359)</title></circle>
+<circle cx="569.0" cy="129.2" r="4" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>32K: 10,808 (range 7,898–12,390)</title></circle>
+<circle cx="652.5" cy="112.8" r="4" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>64K: 11,971 (range 10,844–12,378)</title></circle>
+<circle cx="736.0" cy="127.5" r="4" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>128K: 10,931 (range 9,976–11,360)</title></circle>
+<text x="72.0" y="243.6" font-size="12" font-weight="600" text-anchor="start" fill="#0b0b0b">1,865</text>
+<text x="318.5" y="171.3" font-size="12" font-weight="600" text-anchor="middle" fill="#0b0b0b">6,984</text>
+<text x="485.5" y="118.0" font-size="12" font-weight="600" text-anchor="middle" fill="#0b0b0b">10,754</text>
+<text x="652.5" y="100.8" font-size="12" font-weight="600" text-anchor="middle" fill="#0b0b0b">11,971</text>
+<text x="732.0" y="115.5" font-size="12" font-weight="600" text-anchor="end" fill="#0b0b0b">10,931</text>
+</svg>

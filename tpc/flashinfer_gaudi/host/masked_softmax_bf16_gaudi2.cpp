@@ -9,6 +9,8 @@ extern unsigned char _binary_masked_softmax_bf16_gaudi2_o_start;
 extern unsigned char _binary_masked_softmax_bf16_gaudi2_o_end;
 extern unsigned char _binary_masked_softmax_f16_gaudi2_o_start;
 extern unsigned char _binary_masked_softmax_f16_gaudi2_o_end;
+extern unsigned char _binary_masked_softmax_bf16m_gaudi2_o_start;
+extern unsigned char _binary_masked_softmax_bf16m_gaudi2_o_end;
 extern unsigned char _binary_masked_softmax_bf16_f8_gaudi2_o_start;
 extern unsigned char _binary_masked_softmax_bf16_f8_gaudi2_o_end;
 
@@ -81,6 +83,13 @@ tpc_lib_api::GlueCodeReturn MaskedSoftmaxBf16Gaudi2::GetGcDefinitions(tpc_lib_ap
 {
     return masked_softmax_glue(in, out, tpc_lib_api::DATA_BF16, &_binary_masked_softmax_bf16_gaudi2_o_start,
                                &_binary_masked_softmax_bf16_gaudi2_o_end);
+}
+
+tpc_lib_api::GlueCodeReturn MaskedSoftmaxBf16mGaudi2::GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
+                                                                       tpc_lib_api::HabanaKernelInstantiation* out)
+{
+    return masked_softmax_glue(in, out, tpc_lib_api::DATA_BF16, &_binary_masked_softmax_bf16m_gaudi2_o_start,
+                               &_binary_masked_softmax_bf16m_gaudi2_o_end, true);
 }
 
 tpc_lib_api::GlueCodeReturn MaskedSoftmaxF16Gaudi2::GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,

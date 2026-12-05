@@ -5,6 +5,7 @@
 #include <chrono>
 #include <memory>
 #include "g2e/dspine.hpp"
+#include "g2e/dspeed.hpp"
 #include "g2e/qwen35.hpp"
 
 #include <cstdint>
@@ -40,6 +41,7 @@ struct GenerationResult {
 class Generator {
 public:
     Generator(Qwen35& model, DSpine* drafter, std::vector<int32_t> eos_ids, uint32_t max_context);
+    void set_dspeed(DSpeed* dspeed) { dspeed_ = dspeed; }
     // `on_tokens(new_tokens)` streams committed output; returning false cancels (finish "abort").
     // `images`: image placeholder spans of the prompt (their features already encoded); a prompt with images is
     // never matched against the cached prefix (placeholders of different images are the same tokens).
@@ -114,6 +116,8 @@ private:
     void prefill_segment(Task& t, uint32_t budget);
     void first_token(Task& t, const std::vector<float>& logits);
     void decode_round(Task& t);
+    void dspeed_round(Task& t, uint32_t pos);
+    uint32_t spec_width() const { return dspeed_ ? DSpeed::kBlock : DSpine::kBlock; }
     bool room_for_round(Task& t);  // grows the KV caches for a round; false: finished (no room)
     bool stop_token(const Task& t, int32_t x) const;
     // after a verification: commit the accepted rows, pre-draft the next round, deliver the tokens
@@ -165,6 +169,7 @@ private:
 
     Qwen35& model_;
     DSpine* drafter_;
+    DSpeed* dspeed_ = nullptr;
     std::vector<int32_t> eos_;
     uint32_t max_ctx_;
     std::vector<int32_t> history_;  // tokens whose state is in the caches (positions 0 .. pos-1)

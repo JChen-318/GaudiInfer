@@ -33,13 +33,24 @@ foreach(KERNEL
         direct_dq_finalize_bf16_gaudi2
         direct_dq_mul_quant_bf16_gaudi2
         direct_dq_silu_bf16_gaudi2
+        direct_dq_tree_attn_qkv_prep_bf16_gaudi2
+        direct_dq_tree_attn_qkv_prep_f8_gaudi2
         direct_embed_norm_quant_bf16_gaudi2
         direct_gdn_ba_siluz_bf16_gaudi2
         direct_gdn_dq_spec_prep_bf16_gaudi2
+        direct_gdn_dq_tree_prep_bf16_gaudi2
         direct_gdn_norm_mul_quant_bf16_gaudi2
         direct_kv_scatter_bf16_gaudi2
         direct_kv_scatter_f8_gaudi2
         direct_sigmoid_mul_quant_bf16_gaudi2
+        direct_tree_attn_tile_step_bf16_gaudi2
+        direct_tree_attn_tile_step_f8_gaudi2
+        direct_tree_kv_commit_bf16_gaudi2
+        direct_tree_kv_commit_f8_gaudi2
+        dspeed_attn_merge_q8_bf16_gaudi2
+        dspeed_attn_sm_bf16_gaudi2
+        dspeed_bridge_gate_bf16_gaudi2
+        dspeed_bridge_post_q8_bf16_gaudi2
         dspine_bridge_codes_bf16_gaudi2
         dspine_bridge_gate_bf16_gaudi2
         dspine_bridge_norm_bf16_gaudi2
@@ -57,6 +68,10 @@ foreach(KERNEL
         gdn_spec_prep_batch_bf16_gaudi2
         gdn_spec_prep_bf16_gaudi2
         gdn_state_commit_f32_gaudi2
+        gdn_tree_commit_f32_gaudi2
+        gdn_tree_conv_prep_bf16_gaudi2
+        gdn_tree_verify_f32_gaudi2
+        gdn_tree_wyod_f32_gaudi2
         h3_adaln_rmsnorm_quant_bf16_gaudi2
         h3_direct_attn_step_fp8_gaudi2
         h3_fast_softmax_fp8_gaudi2
@@ -73,131 +88,317 @@ foreach(KERNEL
         h3_vvae_qk_norm_rope_bf16_gaudi2
         h3_vvae_rmsnorm_quant_bf16_gaudi2
         h3_vvae_scale_add_norm_quant_bf16_gaudi2
+        ink_act_bf16_gaudi2
+        ink_attn_far_step_gaudi2
+        ink_attn_sm16_gaudi2
+        ink_attn_sm16_near_gaudi2
+        ink_attn_sm16b_gaudi2
+        ink_attn_sm16f_gaudi2
+        ink_attn_sm16fb_gaudi2
+        ink_attn_sm16w_gaudi2
+        ink_conv_bf16_gaudi2
+        ink_conv_dyn_bf16_gaudi2
+        ink_conv_dyn_hm2_bf16_gaudi2
+        ink_conv_dyn_hm_bf16_gaudi2
+        ink_conv_hm2_bf16_gaudi2
+        ink_conv_hm_bf16_gaudi2
+        ink_conv_resa_bf16_gaudi2
+        ink_conv_resm_bf16_gaudi2
+        ink_dattn_b_gaudi2
+        ink_dattn_b_near_max_gaudi2
+        ink_dattn_far_gaudi2
+        ink_dattn_gaudi2
+        ink_dattn_near_max_gaudi2
+        ink_dattn_v_gaudi2
+        ink_dattn_vf_gaudi2
+        ink_dembed_gaudi2
+        ink_dfar_acc3_gaudi2
+        ink_dfar_acc_gaudi2
+        ink_dfar_pv_gaudi2
+        ink_dfar_sm_gaudi2
+        ink_dgate_b_full_gaudi2
+        ink_dgate_b_gaudi2
+        ink_dgate_f32_gaudi2
+        ink_dgate_far3_gaudi2
+        ink_dgate_far_gaudi2
+        ink_dgate_gaudi2
+        ink_dgate_v_gaudi2
+        ink_dgate_vf_gaudi2
+        ink_dgram_gaudi2
+        ink_dgram_msg_gaudi2
+        ink_dmg_fgy_gaudi2
+        ink_dmgn_gaudi2
+        ink_dmgy_gaudi2
+        ink_dmid_b_gaudi2
+        ink_dmid_gaudi2
+        ink_dmoe_dn9_mxf8_gaudi2
+        ink_dmoe_dn9_nvf4_gaudi2
+        ink_dmoe_up9_mxf8_gaudi2
+        ink_dmoe_up9_nvf4_gaudi2
+        ink_dnorm_f32p_gaudi2
+        ink_dnorm_gaudi2
+        ink_dnorm_msg_f32p_gaudi2
+        ink_dnorm_msg_gaudi2
+        ink_dpost_b_full_gaudi2
+        ink_dpost_b_gaudi2
+        ink_dpost_full_gaudi2
+        ink_dpost_gaudi2
+        ink_dpost_v_gaudi2
+        ink_dpost_vf_gaudi2
+        ink_droute1_b_gaudi2
+        ink_droute1_gaudi2
+        ink_dsoftcap_argmax_b_gaudi2
+        ink_dsoftcap_argmax_gaudi2
+        ink_dtail_rw_b_gaudi2
+        ink_dtail_rw_dgram_gaudi2
+        ink_dtail_rw_dgram_msg_gaudi2
+        ink_dtail_rw_gaudi2
+        ink_kv_commit_b4_gaudi2
+        ink_kv_commit_bf16_gaudi2
+        ink_kv_commit_d1_gaudi2
+        ink_mg_gaudi2
+        ink_mg_out_gaudi2
+        ink_mg_out_lut_gaudi2
+        ink_mg_out_pade_gaudi2
+        ink_mix_f32p_gaudi2
+        ink_mix_gaudi2
+        ink_moe_combine_bf16_gaudi2
+        ink_mxfp8_deq_bf16_gaudi2
+        ink_nvf4_deq_bf16_gaudi2
+        ink_pcopy_gaudi2
+        ink_pfar_head_io_gaudi2
+        ink_pgate_far_gaudi2
+        ink_pgate_gaudi2
+        ink_pnorm_gaudi2
+        ink_prprep_gaudi2
+        ink_prprep_tau_gaudi2
+        ink_qprep_bf16_gaudi2
+        ink_qprep_tau_bf16_gaudi2
+        ink_rollback_gaudi2
+        ink_route_gaudi2
+        ink_rplan_dyn_slots_bf16_gaudi2
+        ink_rplan_dyn_tab_bf16_gaudi2
+        ink_rplan_hist_gaudi2
+        ink_sgather_bf16_gaudi2
+        ink_vmoe_dn_mxf8_gaudi2
+        ink_vmoe_dn_nvf4_gaudi2
+        ink_vmoe_plan_gaudi2
+        ink_vmoe_up_mxf8_gaudi2
+        ink_vmoe_up_nvf4_gaudi2
+        ink_zero_gaudi2
         masked_softmax_bf16_f8_gaudi2
         masked_softmax_bf16_gaudi2
+        masked_softmax_bf16m_gaudi2
         masked_softmax_f16_gaudi2
+        q35_rerank8_bf16_gaudi2
+        q35_topk64_stats_f32_gaudi2
+        q35_topk8_part_f8s_gaudi2
+        q4e_argmax_f32_gaudi2
+        q4e_argmax_v8_f32_gaudi2
+        q4e_argmax_v8_f8s_gaudi2
+        q4e_blk16_quant_f8_gaudi2
+        q4e_conv_path_commit_bf16_gaudi2
+        q4e_df2_attn_merge_bf16_gaudi2
+        q4e_df2_attn_merge_q8_bf16_gaudi2
+        q4e_df2_ctx_kv_prep_bf16_gaudi2
+        q4e_df2_ctx_kv_prep_f8s_bf16_gaudi2
+        q4e_df2_embed_bf16_gaudi2
+        q4e_df2_fuse_succ_gaudi2
+        q4e_df2_gconv_bf16_gaudi2
+        q4e_df2_gconv_f8s_bf16_gaudi2
+        q4e_df2_gconv_q8_bf16_gaudi2
+        q4e_df2_norm_bf16_gaudi2
+        q4e_df2_norm_f8s_q8_bf16_gaudi2
+        q4e_df2_qkv_prep_bf16_gaudi2
+        q4e_df2_qkv_prep_f8s_bf16_gaudi2
+        q4e_df2_select_gaudi2
+        q4e_df2_sm_bf16_gaudi2
+        q4e_df2_swiglu_bf16_gaudi2
+        q4e_df2_swiglu_f8s_q8_bf16_gaudi2
+        q4e_df2_top16_part_f8s_gaudi2
+        q4e_df2_top16_part_gaudi2
+        q4e_df2_tree16_gaudi2
+        q4e_embed_hc_bf16_gaudi2
+        q4e_fp8_rescale_bf16_gaudi2
+        q4e_fp8_rescale_f32_gaudi2
+        q4e_gdn_ba_prep_f32_gaudi2
+        q4e_gdn_ba_v8_bf16_gaudi2
+        q4e_gdn_chunk16_prep_f32_gaudi2
+        q4e_gdn_chunk16_solve_bf16_gaudi2
+        q4e_gdn_chunk16_solve_f8s_bf16_gaudi2
+        q4e_gdn_chunk8_prep_f32_gaudi2
+        q4e_gdn_chunk8_solve_bf16_gaudi2
+        q4e_gdn_conv_qkvz_bf16_gaudi2
+        q4e_gdn_conv_qkvz_f8s_bf16_gaudi2
+        q4e_gdn_conv_rank16_commit_f32_gaudi2
+        q4e_gdn_conv_step_bf16_gaudi2
+        q4e_gdn_conv_v16_tree_bf16_gaudi2
+        q4e_gdn_conv_v16_tree_f8s_bf16_gaudi2
+        q4e_gdn_conv_v8_bf16_gaudi2
+        q4e_gdn_decay_inv64_bf16_gaudi2
+        q4e_gdn_delta_sub_bf16_gaudi2
+        q4e_gdn_norm_sig_bf16_gaudi2
+        q4e_gdn_norm_sig_q8_f8s_gaudi2
+        q4e_gdn_norm_sig_q8_gaudi2
+        q4e_gdn_rank16_commit_f32_gaudi2
+        q4e_gdn_rank8_commit_f32_gaudi2
+        q4e_gdn_ssm_sig_bf16_gaudi2
+        q4e_gdn_ssm_v8_bf16_gaudi2
+        q4e_gdn_state_upd_f32_bf16_gaudi2
+        q4e_hc_down_silu_bf16_gaudi2
+        q4e_hc_inj_v8_bf16_gaudi2
+        q4e_hc_inject_bf16_gaudi2
+        q4e_hc_inject_f8s_bf16_gaudi2
+        q4e_hc_inject_norm_bf16_gaudi2
+        q4e_hc_inject_norm_f8s_bf16_gaudi2
+        q4e_hc_inject_norm_f8s_q8_bf16_gaudi2
+        q4e_hc_mean_bf16_gaudi2
+        q4e_hc_mix_bf16_gaudi2
+        q4e_hc_mix_q8_bf16_gaudi2
+        q4e_hc_mix_q8_f8s_bf16_gaudi2
+        q4e_hc_norm_bf16_gaudi2
+        q4e_hc_silu_qtr_bf16_gaudi2
+        q4e_hc_silu_qtr_f8s_q8_bf16_gaudi2
+        q4e_hc_up_mix_bf16_gaudi2
+        q4e_img_scatter_bf16_gaudi2
+        q4e_kv_commit_bf16_gaudi2
+        q4e_kv_compact_bf16_gaudi2
+        q4e_mlp_gsh_bf16_gaudi2
+        q4e_mlp_shg_bf16_gaudi2
+        q4e_moe_combine_hc_bf16_gaudi2
+        q4e_moe_combine_hc_norm_bf16_gaudi2
+        q4e_moe_combine_hc_norm_q8_bf16_gaudi2
+        q4e_moe_dn_f8_m12_gaudi2
+        q4e_moe_dn_f8_m1_gaudi2
+        q4e_moe_dn_f8_m2_gaudi2
+        q4e_moe_dn_f8_m4_gaudi2
+        q4e_moe_dn_nvf4_gaudi2
+        q4e_moe_dn_u4_m1_gaudi2
+        q4e_moe_dn_u4_m2_gaudi2
+        q4e_moe_dn_u4_m4_gaudi2
+        q4e_moe_plan3_gaudi2
+        q4e_moe_plan_hyb_gaudi2
+        q4e_moe_plan_m12_gaudi2
+        q4e_moe_up_f8_m12_row_gaudi2
+        q4e_moe_up_f8_m1_gaudi2
+        q4e_moe_up_f8_m1_row_gaudi2
+        q4e_moe_up_f8_m2_gaudi2
+        q4e_moe_up_f8_m2_row_gaudi2
+        q4e_moe_up_f8_m4_gaudi2
+        q4e_moe_up_f8_m4_row_gaudi2
+        q4e_moe_up_nvf4_gaudi2
+        q4e_moe_up_u4_m1_gaudi2
+        q4e_moe_up_u4_m2_gaudi2
+        q4e_moe_up_u4_m4_gaudi2
+        q4e_pf_combine_hc_bf16_gaudi2
+        q4e_pf_combine_hc_f8_gaudi2
+        q4e_pf_combine_hc_f8b_gaudi2
+        q4e_pf_combine_hc_norm_f8b_gaudi2
+        q4e_pf_deq_sram_f8_gaudi2
+        q4e_pf_deq_sram_gaudi2
+        q4e_pf_gather_bf16_gaudi2
+        q4e_pf_gather_f8_copy_gaudi2
+        q4e_pf_gather_f8_gaudi2
+        q4e_pf_hist_gaudi2
+        q4e_pf_rplan_base_gaudi2
+        q4e_pf_rplan_gaudi2
+        q4e_pf_rplan_vec_gaudi2
+        q4e_pf_swiglu_g_bf16_gaudi2
+        q4e_pf_swiglu_g_f8_gaudi2
+        q4e_pf_swiglu_g_f8b_gaudi2
+        q4e_ple_conv_bf16_gaudi2
+        q4e_ple_conv_v16_tree_bf16_gaudi2
+        q4e_ple_gate_bf16_gaudi2
+        q4e_qsa_bsc_to_mask_bf16_gaudi2
+        q4e_qsa_gate_bf16_gaudi2
+        q4e_qsa_gate_q8_gaudi2
+        q4e_qsa_gate_v8_bf16_gaudi2
+        q4e_qsa_gate_v8_q8_bf16_gaudi2
+        q4e_qsa_gather_kv_bf16_gaudi2
+        q4e_qsa_gather_kv_v16_tree_bf16_gaudi2
+        q4e_qsa_idx_commit_bf16_gaudi2
+        q4e_qsa_idx_prep_bf16_gaudi2
+        q4e_qsa_idx_qonly_bf16_gaudi2
+        q4e_qsa_mask_bf16_gaudi2
+        q4e_qsa_qpack_v8_bf16_gaudi2
+        q4e_qsa_row_thr_gaudi2
+        q4e_qsa_score_gaudi2
+        q4e_qsa_score_v16_max_gaudi2
+        q4e_qsa_sm_bf16_gaudi2
+        q4e_qsa_sm_v16_tree_bf16_gaudi2
+        q4e_qsa_sm_v16_tree_sparse_bf16_gaudi2
+        q4e_qsa_sm_v8_bf16_gaudi2
+        q4e_qsa_tile_gather_kv_bf16_gaudi2
+        q4e_qsa_tile_mask_bf16_gaudi2
+        q4e_qsa_tile_select_gaudi2
+        q4e_qsa_topk512_gaudi2
+        q4e_qsa_union_topk_v16_gaudi2
+        q4e_qsa_utk_hist_gaudi2
+        q4e_qsa_utk_merge_gaudi2
+        q4e_qsa_utk_reduce_gaudi2
+        q4e_qsa_utk_scatter_gaudi2
+        q4e_route512_gaudi2
+        q4e_route512_hist_gaudi2
+        q4e_row_quant_f8_gaudi2
+        q4e_sh_act_bf16_gaudi2
+        q4e_sh_act_f8s_bf16_gaudi2
+        q4e_taps_compact_bf16_gaudi2
+        q4e_topk64_part_f8s_gaudi2
+        q4e_v16_hmoe_gather_f8_gaudi2
+        q4e_v16_hmoe_scatter_gaudi2
+        q4e_v16_hmoe_swiglu_f8_gaudi2
+        q4m_gdn_ba_v16_bf16_gaudi2
+        q4m_gdn_conv_prep_v16_f8s_gaudi2
+        q4m_gdn_decay_x16_bf16_gaudi2
+        q4m_gdn_state_upd_bf16_gaudi2
+        q4m_gdn_widen_vb_bf16_gaudi2
+        q4m_hc_down_inj_f8_gaudi2
+        q4m_hc_inj_mt_bf16_gaudi2
+        q4m_hc_inject_norm_f8s_q8_bf16_gaudi2
+        q4m_hc_inject_norm_q8_bf16_gaudi2
+        q4m_hc_mix_q8_shg_f8s_bf16_gaudi2
+        q4m_hc_up_mix_f8_gaudi2
+        q4m_moe_dn_f8b128_m12_gaudi2
+        q4m_moe_dn_f8b128_m4_gaudi2
+        q4m_moe_plan256_gaudi2
+        q4m_moe_up_f8b128_m12_gaudi2
+        q4m_moe_up_f8b128_m4_gaudi2
+        q4m_mtp_post_add_norm_q8_gaudi2
+        q4m_mtp_pre_norm_q8_gaudi2
+        q4m_pf_combine_hc_norm_bf16_gaudi2
+        q4m_pf_deq_f8b128_bf16_gaudi2
+        q4m_pf_deq_f8b128_f8_gaudi2
+        q4m_pf_gather_f8_gaudi2
+        q4m_pf_gdn_merge128_sram_gaudi2
+        q4m_pf_gdn_sram_upd_gaudi2
+        q4m_pf_gdn_sub_add_bf16_gaudi2
+        q4m_pf_qsa_pack_iq_s2_bf16_gaudi2
+        q4m_pf_qsa_score_tilemax_sram_gaudi2
+        q4m_pf_qsa_tile_select_bf16_gaudi2
+        q4m_pf_swiglu_bf16_gaudi2
+        q4m_pf_swiglu_f8_gaudi2
+        q4m_qsa_score_bf16_gaudi2
+        q4m_qsa_score_off_gaudi2
+        q4m_qsa_score_tilemax_bf16_gaudi2
+        q4m_qsa_tk512_hist_gaudi2
+        q4m_qsa_tk512_merge_gaudi2
+        q4m_qsa_tk512_reduce_gaudi2
+        q4m_qsa_tk512_scatter_gaudi2
+        q4m_route256_gaudi2
+        q4m_route256_hist_gaudi2
+        q4m_sh_act_f8s_q8_gaudi2
         row_quant_bf16_gaudi2
         row_softmax_stats_cmax_f32_gaudi2
         row_softmax_stats_f32_gaudi2
         silu_and_mul_bf16_gaudi2
         silu_mul_quant_bf16_gaudi2
         silu_mul_quant_dq_bf16_gaudi2
-        spec_conv_bf16_gaudi2
-        ink_conv_bf16_gaudi2
-        ink_conv_dyn_bf16_gaudi2
-        ink_qprep_bf16_gaudi2
-        ink_qprep_tau_bf16_gaudi2
-        ink_kv_commit_bf16_gaudi2
-        ink_mix_gaudi2
-        ink_mix_f32p_gaudi2
-        ink_route_gaudi2
-        ink_mg_gaudi2
-        ink_mg_out_gaudi2
-        ink_mg_out_lut_gaudi2
-        ink_attn_sm16_gaudi2
-        ink_attn_sm16f_gaudi2
-        ink_dattn_gaudi2
-        ink_dgate_gaudi2
-        ink_dpost_gaudi2
-        ink_dpost_v_gaudi2
-        ink_dpost_vf_gaudi2
-        ink_dattn_v_gaudi2
-        ink_dattn_vf_gaudi2
-        ink_dgate_v_gaudi2
-        ink_dgate_vf_gaudi2
-        ink_dpost_full_gaudi2
-        ink_dattn_far_gaudi2
-        ink_dgate_far_gaudi2
-        ink_dgram_gaudi2
-        ink_dnorm_gaudi2
-        ink_dnorm_f32p_gaudi2
-        ink_dgram_msg_gaudi2
-        ink_dnorm_msg_gaudi2
-        ink_dnorm_msg_f32p_gaudi2
-        ink_dmid_gaudi2
-        ink_rollback_gaudi2
-        ink_dmgy_gaudi2
-        ink_dmgn_gaudi2
-        ink_prprep_gaudi2
-        ink_prprep_tau_gaudi2
-        ink_pgate_gaudi2
-        ink_pgate_far_gaudi2
-        ink_conv_hm_bf16_gaudi2
-        ink_conv_dyn_hm_bf16_gaudi2
-        ink_conv_resa_bf16_gaudi2
-        ink_conv_resm_bf16_gaudi2
-        ink_pcopy_gaudi2
-        ink_attn_sm16b_gaudi2
-        ink_attn_sm16fb_gaudi2
-        ink_rplan_hist_gaudi2
-        ink_pnorm_gaudi2
-        ink_mg_out_pade_gaudi2
-        ink_conv_hm2_bf16_gaudi2
-        ink_conv_dyn_hm2_bf16_gaudi2
-        ink_sgather_bf16_gaudi2
-        ink_act_bf16_gaudi2
-        ink_rplan_dyn_tab_bf16_gaudi2
-        ink_rplan_dyn_slots_bf16_gaudi2
-        ink_attn_sm16w_gaudi2
-        ink_moe_combine_bf16_gaudi2
-        ink_droute1_gaudi2
-        ink_dtail_rw_gaudi2
-        ink_dmg_fgy_gaudi2
-        ink_zero_gaudi2
-        ink_attn_sm16_near_gaudi2
-        ink_attn_far_step_gaudi2
-        ink_pfar_head_io_gaudi2
-        ink_dembed_gaudi2
-        ink_dsoftcap_argmax_gaudi2
-        ink_dattn_near_max_gaudi2
-        ink_dfar_sm_gaudi2
-        ink_dfar_acc_gaudi2
-        ink_dgate_f32_gaudi2
-        ink_dpost_b_gaudi2
-        ink_dpost_b_full_gaudi2
-        ink_kv_commit_d1_gaudi2
-        ink_dattn_b_gaudi2
-        ink_dattn_b_near_max_gaudi2
-        ink_dgate_b_gaudi2
-        ink_dgate_b_full_gaudi2
-        ink_dmid_b_gaudi2
-        ink_dtail_rw_b_gaudi2
-        ink_dsoftcap_argmax_b_gaudi2
-        ink_vmoe_plan_gaudi2
-        ink_vmoe_up_nvf4_gaudi2
-        ink_vmoe_up_mxf8_gaudi2
-        ink_vmoe_dn_nvf4_gaudi2
-        ink_vmoe_dn_mxf8_gaudi2
-        ink_dtail_rw_dgram_gaudi2
-        ink_dtail_rw_dgram_msg_gaudi2
-        ink_dmoe_up9_nvf4_gaudi2
-        ink_dmoe_up9_mxf8_gaudi2
-        ink_dmoe_dn9_nvf4_gaudi2
-        ink_dmoe_dn9_mxf8_gaudi2
-        ink_dfar_pv_gaudi2
-        ink_dfar_acc3_gaudi2
-        ink_dgate_far3_gaudi2
-        ink_droute1_b_gaudi2
-        ink_kv_commit_b4_gaudi2
-        ink_nvf4_deq_bf16_gaudi2
-        ink_mxfp8_deq_bf16_gaudi2)
+        spec_conv_bf16_gaudi2)
     set(TPC_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/${KERNEL}.c")
     set(TPC_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/${KERNEL}.o")
     set(TPC_EMBEDDED_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/${KERNEL}_embedded.o")
     set(TPC_EXTRA_DEPENDENCIES)
     set(TPC_EXTRA_FLAGS)
-    if(KERNEL STREQUAL "ink_mg_out_lut_gaudi2" OR KERNEL STREQUAL "ink_mg_out_gaudi2" OR KERNEL STREQUAL "ink_mg_out_pade_gaudi2")
-        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_mg_gaudi2.c")
-    endif()
-    if(KERNEL MATCHES "^ink_attn_sm16")
-        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_attn_row16_gaudi2.h"
-             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_attn_roww_gaudi2.h"
-             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_attn_sm16_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_attn_sm16f_gaudi2.c")
-    endif()
-    if(KERNEL STREQUAL "ink_mix_gaudi2" OR KERNEL STREQUAL "ink_mix_f32p_gaudi2")
-        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_mix_row_gaudi2.h"
-             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_mix_gaudi2.c")
-    endif()
     if(KERNEL MATCHES "^add_rmsnorm_quant_bf16_gaudi2")
         list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/norm_math_gaudi2.h")
     endif()
@@ -213,12 +414,14 @@ foreach(KERNEL
         list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gdn_spec_prep_bf16_gaudi2.c")
     endif()
     if(KERNEL STREQUAL "attn_qkv_prep_bf16_gaudi2" OR KERNEL STREQUAL "attn_qkv_prep_f8_gaudi2" OR
+       KERNEL STREQUAL "gdn_tree_conv_prep_bf16_gaudi2" OR
        KERNEL STREQUAL "direct_embed_norm_quant_bf16_gaudi2" OR
        KERNEL STREQUAL "direct_dq_add_rmsnorm_quant_bf16_gaudi2" OR
        KERNEL STREQUAL "direct_dq_add_rmsnorm_quant_dual_bf16_gaudi2" OR
        KERNEL STREQUAL "dspine_bridge_norm_bf16_gaudi2" OR
        KERNEL STREQUAL "dspine_bridge_codes_bf16_gaudi2" OR
        KERNEL STREQUAL "dspine_bridge_post_bf16_gaudi2" OR
+       KERNEL STREQUAL "dspeed_bridge_post_q8_bf16_gaudi2" OR
        KERNEL STREQUAL "dspine_qkv_prep_bf16_gaudi2")
         list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/norm_math_gaudi2.h")
     endif()
@@ -239,6 +442,20 @@ foreach(KERNEL
     endif()
     if(KERNEL STREQUAL "direct_kv_scatter_f8_gaudi2")
         list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/direct_kv_scatter_bf16_gaudi2.c")
+    endif()
+    if(KERNEL STREQUAL "direct_gdn_dq_tree_prep_bf16_gaudi2" OR
+       KERNEL STREQUAL "direct_dq_tree_attn_qkv_prep_bf16_gaudi2" OR
+       KERNEL STREQUAL "direct_dq_tree_attn_qkv_prep_f8_gaudi2")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/norm_math_gaudi2.h")
+    endif()
+    if(KERNEL STREQUAL "direct_dq_tree_attn_qkv_prep_f8_gaudi2")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/direct_dq_tree_attn_qkv_prep_bf16_gaudi2.c")
+    endif()
+    if(KERNEL STREQUAL "direct_tree_attn_tile_step_f8_gaudi2")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/direct_tree_attn_tile_step_bf16_gaudi2.c")
+    endif()
+    if(KERNEL STREQUAL "direct_tree_kv_commit_f8_gaudi2")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/direct_tree_kv_commit_bf16_gaudi2.c")
     endif()
     if(KERNEL STREQUAL "add_rmsnorm_quant_bf16_gaudi2_small" OR
        KERNEL STREQUAL "add_rmsnorm_quant_bf16_gaudi2_no_norm" OR
@@ -267,6 +484,18 @@ foreach(KERNEL
     if(KERNEL STREQUAL "h3_gate_adaln_rmsnorm_quant_bf16_gaudi2")
         list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/h3_adaln_rmsnorm_quant_bf16_gaudi2.c")
     endif()
+    if(KERNEL STREQUAL "ink_mg_out_lut_gaudi2" OR KERNEL STREQUAL "ink_mg_out_gaudi2" OR KERNEL STREQUAL "ink_mg_out_pade_gaudi2")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_mg_gaudi2.c")
+    endif()
+    if(KERNEL MATCHES "^ink_attn_sm16")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_attn_row16_gaudi2.h"
+             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_attn_roww_gaudi2.h"
+             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_attn_sm16_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_attn_sm16f_gaudi2.c")
+    endif()
+    if(KERNEL STREQUAL "ink_mix_gaudi2" OR KERNEL STREQUAL "ink_mix_f32p_gaudi2")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_mix_row_gaudi2.h"
+             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_mix_gaudi2.c")
+    endif()
     if(KERNEL STREQUAL "ink_dmoe_up9_nvf4_gaudi2" OR KERNEL STREQUAL "ink_dmoe_up9_mxf8_gaudi2")
         list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dmoe_up9_gaudi2.c")
     endif()
@@ -286,6 +515,11 @@ foreach(KERNEL
         list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/norm_math_gaudi2.h"
              "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_conv_bf16_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_qprep_bf16_gaudi2.c"
              "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_mix_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_mg_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_math_gaudi2.h" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dmix_gaudi2.h" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dgram_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dnorm_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dpost_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dattn_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dgate_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dpost_v_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dattn_v_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dgate_v_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dpost_b_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dattn_b_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_dgate_b_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_droute1_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_lin_gaudi2.h" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_prprep_gaudi2.c" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_pgate_gaudi2.c")
+    endif()
+    if(KERNEL MATCHES "^q4e_" OR KERNEL MATCHES "^q4m_")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/norm_math_gaudi2.h"
+             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_math_gaudi2.h"
+             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/bf16_sig_lut_gaudi2.h")
     endif()
     add_custom_command(
         OUTPUT "${TPC_OBJECT}"
@@ -314,12 +548,14 @@ add_library(
     host/gated_norm_quant_bf16_gaudi2.cpp
     host/gdn_packed_decode_f32_gaudi2.cpp
     host/gdn_spec_prep_bf16_gaudi2.cpp
+    host/gdn_tree_f32_gaudi2.cpp
     host/h3_adaln_bf16_gaudi2.cpp
+    host/inkling_gaudi2.cpp
     host/masked_softmax_bf16_gaudi2.cpp
+    host/q4e_gaudi2.cpp
     host/silu_and_mul_bf16_gaudi2.cpp
     host/silu_mul_quant_bf16_gaudi2.cpp
     host/spec_conv_bf16_gaudi2.cpp
-    host/inkling_gaudi2.cpp
     ${TPC_EMBEDDED_OBJECTS}
 )
 target_include_directories(

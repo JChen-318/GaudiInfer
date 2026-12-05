@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+// Qwen4Exp DFlash2 Fused FP8-Rescale(gu) + SwiGLU + Per-Row FP8 Quant (3 launches -> 1 launch!).
+// Tensors (dim 0 fastest):
+//   gu_raw bf16 [15360, B]
+//   x_sc   f32  [64, B]      (may alias act_sc; read once before overwrite!)
+//   w_sint f32  [15360]
+//   act_f8 f8   [7680, B]
+//   act_sc f32  [64, B]
+// Index space: [B]. Params: none.
+#include "ink_math_gaudi2.h"
+
+__local__ bfloat128 df2swq_v[60];
+
+static inline float64 df2swq_max64(float64 x, uchar256 c4, uchar256 c2, uchar256 c1) {
+    const int all = SW_WR_LOWER_GROUP0 | SW_WR_UPPER_GROUP0 | SW_WR_LOWER_GROUP1 | SW_WR_UPPER_GROUP1 |
+                    SW_WR_LOWER_GROUP2 | SW_WR_UPPER_GROUP2 | SW_WR_LOWER_GROUP3 | SW_WR_UPPER_GROUP3;
+    x = v_f32_max_b(x, v_f32_mov_dual_group_all_b(x, 0xffffffff, 1, 0, 3, 2, all, x));
+    x = v_f32_max_b(x, v_f32_mov_dual_group_all_b(x, 0xffffffff, 2, 3, 0, 1, all, x));
+    x = v_f32_max_b(x, v_f32_mov_group_b(x, 0xffffffff, 63, x));
+    x = v_f32_max_b(x, v_f32_shuffle_b(x, c4, 0, x));
+    x = v_f32_max_b(x, v_f32_shuffle_b(x, c2, 0, x));
+    x = v_f32_max_b(x, v_f32_shuffle_b(x, c1, 0, x));
+    return x;
+}
+
+static inline minifloat256 df2swq_pair256(bfloat128 a, bfloat128 b) {
+    const minifloat256 sp0 = v_convert_bf16_to_f8_b(a, 0, SW_CLIP_FP, (minifloat256)0);
+    const minifloat256 sp1 = v_convert_bf16_to_f8_b(b, 0, SW_CLIP_FP, (minifloat256)0);
+    minifloat256 p0 = v_f8_pack_b(sp0, SW_GROUP_0 | SW_STRIDE_2, (minifloat256)0);
+    minifloat256 p1 = v_f8_pack_b(sp1, SW_GROUP_0 | SW_STRIDE_2, (minifloat256)0);
+    p0 = v_f8_pack_b(sp0, SW_GROUP_1 | SW_STRIDE_2, p0);
+    p1 = v_f8_pack_b(sp1, SW_GROUP_1 | SW_STRIDE_2, p1);
+    p0 = v_f8_mov_dual_group_pack_b(p0, SW_PACK21, (minifloat256)0);
+    p1 = v_f8_mov_dual_group_pack_b(p1, SW_PACK21, (minifloat256)0);
+    p0 = v_f8_mov_dual_group_b(p1, 0xffffffff, 0, 2, MkWr(1, 1), p0);
+    p0 = v_f8_mov_dual_group_b(p1, 0xffffffff, 1, 3, MkWr(1, 1), p0);
+    return p0;
+}
+
+void main(tensor gu_raw, tensor x_sc, tensor w_sint, tensor act_f8, tensor act_sc)
+{
+    const int5 start = get_index_space_offset();
+    const int5 end   = start + get_index_space_size();
+    const int F      = get_dim_size(act_f8, 0);
+    const int NC     = F >> 7;  // 60
+    const uint64 l8  = read_lane_id_4b_b() & 7u;
+    const uint64 c4u = ((l8 ^ 4u) | 0x80u) * 0x01010101u;
+    const uint64 c2u = ((l8 ^ 2u) | 0x80u) * 0x01010101u;
+    const uint64 c1u = ((l8 ^ 1u) | 0x80u) * 0x01010101u;
+    const uchar256 c4 = *((uchar256*)&c4u);
+    const uchar256 c2 = *((uchar256*)&c2u);
+    const uchar256 c1 = *((uchar256*)&c1u);
+
+    for (int b = start[0]; b < end[0]; ++b) {
+        int5 scc = {0, b, 0, 0, 0};
+        const float64 xs = (float64)s_f32_ld_g((__global__ float*)gen_addr(scc, x_sc));
+        bfloat128 mx = (bfloat128)0;
+        #pragma loop_unroll(1)
+        for (int cg = 0; cg < NC; ++cg) {
+            const int col = cg << 7;
+            int5 gc = {col, b, 0, 0, 0}, uc = {F + col, b, 0, 0, 0};
+            int5 gs0 = {col, 0, 0, 0, 0}, gs1 = {col + 64, 0, 0, 0, 0};
+            int5 us0 = {F + col, 0, 0, 0, 0}, us1 = {F + col + 64, 0, 0, 0, 0};
+            float64_pair_t gf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(gc, gu_raw, SW_L0CS));
+            float64_pair_t uf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(uc, gu_raw, SW_L0CS));
+            gf.v1 = gf.v1 * (v_f32_ld_tnsr_b(gs0, w_sint) * xs);
+            gf.v2 = gf.v2 * (v_f32_ld_tnsr_b(gs1, w_sint) * xs);
+            uf.v1 = uf.v1 * (v_f32_ld_tnsr_b(us0, w_sint) * xs);
+            uf.v2 = uf.v2 * (v_f32_ld_tnsr_b(us1, w_sint) * xs);
+            float64_pair_t y = {(gf.v1 * ink_sigmoid(gf.v1)) * uf.v1,
+                                (gf.v2 * ink_sigmoid(gf.v2)) * uf.v2};
+            const bfloat128 yb = v_convert_f32_to_bf16_all_b(y);
+            df2swq_v[cg] = yb;
+            mx = v_bf16_max_b(mx, v_bf16_abs_b(yb));
+        }
+        const float64_pair_t mxf = v_convert_bf16_to_f32_all_b(mx);
+        const float64 mx64 = df2swq_max64(v_f32_max_b(mxf.v1, mxf.v2), c4, c2, c1);
+        const float64 scv  = (mx64 + 1e-8f) * (1.0f / 240.0f);
+        float64 inv = as_float64((int64)0x7ef311c3 - as_int64(scv));
+        inv = inv * (2.0f - scv * inv);
+        inv = inv * (2.0f - scv * inv);
+        inv = inv * (2.0f - scv * inv);
+        const float64_pair_t invp = {inv, inv};
+        const bfloat128 inv_b = v_convert_f32_to_bf16_all_b(invp);
+        v_f32_st_tnsr(scc, act_sc, scv);
+        #pragma loop_unroll(1)
+        for (int p = 0; p < (NC >> 1); ++p) {
+            int5 oc = {p << 8, b, 0, 0, 0};
+            v_f8_st_tnsr(oc, act_f8, df2swq_pair256(df2swq_v[p * 2] * inv_b, df2swq_v[p * 2 + 1] * inv_b));
+        }
+    }
+}

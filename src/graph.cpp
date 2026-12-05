@@ -57,7 +57,7 @@ const std::string& environment_salt() {
         std::ostringstream s;
         char driver[256] = {};
         (void)synDriverGetVersion(driver, sizeof(driver));
-        s << "g2e-recipe-v1 driver=" << driver;
+        s << "g2e-recipe-v2 driver=" << driver;
         const char* path = std::getenv("GC_KERNEL_PATH");
         std::istringstream libs(path ? path : "");
         std::string item;

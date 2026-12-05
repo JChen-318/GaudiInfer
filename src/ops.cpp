@@ -173,16 +173,21 @@ TensorId Ops::fp8_linear(TensorId x, TensorId w, TensorId ws, const std::string&
         throw std::invalid_argument("g2e fp8_linear: x[M,K] bf16, w[N,K] f8, ws[N] f32 at " + name);
     const uint64_t M = xs[0], N = wsh[0];
     const auto xb = cast(x, DType::BF16, name + "_xb");
-    const auto peak = cast(reduce("max", unary("abs", xb, name + "_abs"), 1, name + "_peak"), DType::F32, name + "_peakf");
-    const auto eps = constant(1e-8f, {1}, name + "_eps");
-    const auto inv240 = constant(1.0f / 240.0f, {1}, name + "_inv240");
-    const auto scale = mul(add(peak, eps, name + "_pe"), inv240, name + "_scale");  // [M,1]
-    const auto inv = unary("reciprocal", scale, name + "_inv");
-    const auto codes = temp(name + "_codes", DType::F8, {M, xs[1]});
-    {
-        ns_ConvertToFp8::ParamsV2 p{};
-        p.round_mode = CAST_ROUND_HALF_NE;
-        g_.op("convert_to_fp8_bf16", {xb, inv}, {codes}, &p, sizeof(p));
+    TensorId codes, scale;
+    if ((xs[1] % 64) == 0) {
+        codes = temp(name + "_codes", DType::F8, {M, xs[1]});
+        scale = temp(name + "_scale", DType::F32, {M, 1});
+        g_.op("custom_q4e_row_quant_f8_gaudi2", {xb}, {codes, scale});
+    } else {
+        const auto peak = cast(reduce("max", unary("abs", xb, name + "_abs"), 1, name + "_peak"), DType::F32, name + "_peakf");
+        const auto eps = constant(1e-8f, {1}, name + "_eps");
+        const auto inv240 = constant(1.0f / 240.0f, {1}, name + "_inv240");
+        scale = mul(add(peak, eps, name + "_pe"), inv240, name + "_scale");  // [M,1]
+        const auto inv = unary("reciprocal", scale, name + "_inv");
+        codes = temp(name + "_codes", DType::F8, {M, xs[1]});
+        ns_ConvertToFp8::ParamsV2 cp{};
+        cp.round_mode = CAST_ROUND_HALF_NE;
+        g_.op("convert_to_fp8_bf16", {xb, inv}, {codes}, &cp, sizeof(cp));
     }
     const auto out = temp(name, DType::BF16, {M, N});
     ns_Fp8Gemm::ParamsV2 p{};
@@ -414,6 +419,18 @@ TensorId Ops::fp8_gemm(TensorId codes, TensorId scale, TensorId w, TensorId ws, 
     } else {
         g_.op("fp8_gemm_bf16", {codes, w, scale, ws, kNoTensor, kNoTensor, kNoTensor}, {out}, &p, sizeof(p));
     }
+    return out;
+}
+
+TensorId Ops::fp8_gemm_raw(TensorId codes, TensorId w, const std::string& name) {
+    const Shape cs = shape(codes), wsh = shape(w);
+    if (cs.size() != 2 || wsh.size() != 2 || cs[1] != wsh[1] || dtype(codes) != DType::F8 || dtype(w) != DType::F8)
+        throw std::invalid_argument("g2e fp8_gemm_raw: codes[M,K] f8, w[N,K] f8 at " + name);
+    const auto out = temp(name, DType::BF16, {cs[0], wsh[0]});
+    ns_Fp8Gemm::ParamsV2 p{};
+    p.transpose_a = false;
+    p.transpose_b = true;
+    g_.op("fp8_gemm_bf16", {codes, w, kNoTensor, kNoTensor, kNoTensor, kNoTensor, kNoTensor}, {out}, &p, sizeof(p));
     return out;
 }
 

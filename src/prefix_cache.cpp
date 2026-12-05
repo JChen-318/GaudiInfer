@@ -19,11 +19,13 @@ uint64_t mix(uint64_t x) {  // splitmix64 finaliser
 }  // namespace
 
 PrefixCache::PrefixCache(const Device& dev, Qwen35& model, DSpine* drafter, uint64_t host_bytes, std::string disk_dir,
-                         uint64_t disk_bytes)
-    : dev_(dev), model_(model), drafter_(drafter), host_budget_(host_bytes), disk_budget_(disk_bytes),
+                         uint64_t disk_bytes, DSpeed* dspeed)
+    : dev_(dev), model_(model), drafter_(drafter), dspeed_(dspeed), host_budget_(host_bytes), disk_budget_(disk_bytes),
       disk_dir_(std::move(disk_dir)) {
     class_bytes_[0] = uint64_t(kChunk) * model_.kv_row_bytes();
     class_bytes_[1] = snapshot_bytes(kChunk - 1);
+    for (int c = 0; c < 2; ++c)
+        spare_target_[c] = (host_budget_ && class_bytes_[c]) ? std::min(kSpares[c], size_t(host_budget_ / class_bytes_[c])) : 0;
     pinner_ = std::thread([this] { pinner(); });
     if (!disk_dir_.empty()) {
         std::filesystem::create_directories(disk_dir_);
@@ -50,7 +52,8 @@ uint64_t PrefixCache::chain(uint64_t h, const int32_t* t, size_t n) {
 }
 
 uint64_t PrefixCache::snapshot_bytes(uint32_t tail_rows) const {
-    return model_.state_bytes() + (drafter_ ? drafter_->state_bytes() : 0) + uint64_t(tail_rows) * model_.kv_row_bytes();
+    const uint64_t db = drafter_ ? drafter_->state_bytes() : (dspeed_ ? dspeed_->state_bytes() : 0);
+    return model_.state_bytes() + db + uint64_t(tail_rows) * model_.kv_row_bytes();
 }
 
 PrefixCache::Item* PrefixCache::find(bool snap, uint64_t key) {
@@ -72,7 +75,7 @@ void PrefixCache::pinner() {
         for (int c = 0; c < 2 && k < 0; ++c)
             if (spare_[c].size() < spare_target_[c]) k = c;
         for (int c = 0; c < 2 && k < 0; ++c) {  // evictions of the other kind piled up: unpin the excess
-            const size_t hi = std::max(2 * kSpares[c], spare_target_[c] + kSpares[c]);
+            const size_t hi = spare_target_[c] ? std::max(2 * kSpares[c], spare_target_[c] + kSpares[c]) : 0;
             if (spare_[c].size() > hi) k = c, trim = true;
         }
         if (k < 0) {
@@ -208,6 +211,7 @@ void PrefixCache::insert(std::unique_ptr<Item> it) {
 }
 
 void PrefixCache::snapshot(const std::vector<int32_t>& tokens, uint32_t n) {
+    if (!host_budget_ || class_bytes_[1] > host_budget_) return;
     if (n < kMinTokens || n > tokens.size() || model_.position() != n) return;
     const uint32_t whole = n / kChunk, tail = n - whole * kChunk;
     std::vector<uint64_t> keys;
@@ -233,6 +237,10 @@ void PrefixCache::snapshot(const std::vector<int32_t>& tokens, uint32_t n) {
         drafter_->save_state(*it->host, off);
         off += drafter_->state_bytes();
         it->slot_pos = drafter_->slot_positions();
+    } else if (dspeed_) {
+        dspeed_->save_state(*it->host, off);
+        off += dspeed_->state_bytes();
+        it->slot_pos = dspeed_->slot_positions();
     }
     if (tail) model_.save_kv(whole * kChunk, tail, *it->host, off);
     insert(std::move(it));
@@ -251,6 +259,7 @@ void PrefixCache::prepare_chunks(size_t count) {
 }
 
 void PrefixCache::save(const std::vector<int32_t>& tokens) {
+    if (!host_budget_) return;
     const uint32_t n = uint32_t(tokens.size());
     if (n < kMinTokens || model_.position() != n) return;
     const uint64_t chunk_bytes = uint64_t(kChunk) * model_.kv_row_bytes();
@@ -266,6 +275,7 @@ void PrefixCache::save(const std::vector<int32_t>& tokens) {
     const bool batch_evict = total_need <= host_budget_;
     if (batch_evict) make_room(total_need);
     for (const auto& [c, kh] : missing) {
+        if (class_bytes_[0] > host_budget_) break;
         auto it = std::make_unique<Item>();
         it->key = kh;
         it->pos = c * kChunk;
@@ -278,8 +288,27 @@ void PrefixCache::save(const std::vector<int32_t>& tokens) {
     snapshot(tokens, n);
     {
         std::lock_guard lk(spare_mu_);
-        spare_target_[0] = kSpares[0];
+        spare_target_[0] = (host_budget_ && class_bytes_[0]) ? std::min(kSpares[0], size_t(host_budget_ / class_bytes_[0])) : 0;
     }
+}
+
+void PrefixCache::set_host_budget(uint64_t bytes) {
+    host_budget_ = bytes;
+    make_room(0);
+    std::vector<std::unique_ptr<HostBuffer>> to_free;
+    {
+        std::lock_guard lk(spare_mu_);
+        for (int c = 0; c < 2; ++c) {
+            spare_target_[c] = (host_budget_ && class_bytes_[c]) ? std::min(kSpares[c], size_t(host_budget_ / class_bytes_[c])) : 0;
+            while (spare_[c].size() > spare_target_[c]) {
+                to_free.push_back(std::move(spare_[c].back()));
+                spare_[c].pop_back();
+            }
+        }
+    }
+    // Unpin excess buffers outside spare_mu_ so RAM drops immediately.
+    to_free.clear();
+    spare_cv_.notify_all();
 }
 
 uint32_t PrefixCache::restore(const std::vector<int32_t>& prompt) {
@@ -318,6 +347,7 @@ uint32_t PrefixCache::restore(const std::vector<int32_t>& prompt) {
         }
     model_.reset();
     if (drafter_) drafter_->reset();
+    if (dspeed_) dspeed_->reset();
     for (uint32_t c = 0; c < whole; ++c) model_.load_kv(c * kChunk, kChunk, *find(false, keys[c])->host, 0);
     uint64_t off = 0;
     model_.load_state(*best->host, off, best->pos);
@@ -325,6 +355,9 @@ uint32_t PrefixCache::restore(const std::vector<int32_t>& prompt) {
     if (drafter_) {
         drafter_->load_state(*best->host, off, best->slot_pos);
         off += drafter_->state_bytes();
+    } else if (dspeed_) {
+        dspeed_->load_state(*best->host, off, best->slot_pos);
+        off += dspeed_->state_bytes();
     }
     if (tail) model_.load_kv(whole * kChunk, tail, *best->host, off);
     ++stats_.hits;
@@ -334,6 +367,7 @@ uint32_t PrefixCache::restore(const std::vector<int32_t>& prompt) {
 
 PrefixCache::Stats PrefixCache::stats() const {
     Stats s = stats_;
+    s.host_budget = host_budget_;
     std::lock_guard lk(spare_mu_);
     for (int c = 0; c < 2; ++c) s.spare_bytes += spare_[c].size() * class_bytes_[c];
     return s;

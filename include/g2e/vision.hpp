@@ -71,9 +71,11 @@ private:
     int32_t image_token_, vision_start_, vision_end_;
     uint64_t min_pixels_, max_pixels_;
     std::map<std::string, std::unique_ptr<Recipe>> recipes_;
-    HostBuffer staging_;
-    DeviceBuffer in_;      // patches, position-embedding corners and weights, rope tables
+    std::unique_ptr<HostBuffer> staging_;
+    DeviceBuffer in_;           // patches, position-embedding corners and weights, rope tables, attn mask
     uint64_t in_bytes_ = 0;
+    DeviceBuffer out_scratch_;  // bucketed padded output buffer (when N_bucket > N)
+    uint64_t out_scratch_bytes_ = 0;
     double last_ms_ = 0;
 };
 

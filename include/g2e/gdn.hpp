@@ -19,6 +19,9 @@ namespace g2e {
 
 struct GdnChunkDims {
     uint64_t HK, HV, DK, DV;
+    uint32_t B = 1;
+    bool parallel_scan = false;
+    bool use_vlm_inv = false;
 };
 
 // Host values of the chunk constants for C in {8, 16, 32, 64}: (name, shape, values). Names: upper [C,C],
@@ -40,6 +43,16 @@ std::pair<TensorId, TensorId> gdn_chunks_fast(Ops& o, const std::string& prefix,
                                               const std::function<TensorId(const std::string&, Shape)>& constant,
                                               TensorId state, TensorId qc, TensorId kc, TensorId vc,
                                               TensorId g, TensorId beta);
+
+struct GdnChunkPrep {
+    TensorId u, w, qd, kd, p_intra, gl;
+};
+// Steps 1-4 of gdn_chunks_fast (everything before the sequential chunk state loop), returning BF16/F32 tensors
+// ready for DirectPlan SRAM-resident 128-step execution.
+GdnChunkPrep gdn_chunks_prep(Ops& o, const std::string& prefix, uint32_t nc, const GdnChunkDims& d,
+                             const std::function<TensorId(const std::string&, Shape)>& constant,
+                             TensorId qc, TensorId kc, TensorId vc, TensorId g, TensorId beta,
+                             bool bf16_u = true);
 
 // `constant(name, shape)` returns the graph tensor holding chunk constant `name` (the caller decides whether it is a
 // persistent input and shares it). Returns (core [C, HV, DV], S' [HV, DV, DK]).

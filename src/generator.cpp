@@ -59,6 +59,7 @@ void Generator::reset() {
     select();  // this generator's slot
     model_.reset();
     if (drafter_) drafter_->reset();
+    if (dspeed_) dspeed_->reset();
     history_.clear();
     history_images_ = false;
 }
@@ -89,9 +90,9 @@ std::vector<float> Generator::prefill_from(const std::vector<int32_t>& prompt, G
     points.erase(std::unique(points.begin(), points.end()), points.end());
     auto append = [&](uint32_t at, uint32_t n) {
         const uint32_t end = at + n;
-        if (drafter_) {
+        if (drafter_ || dspeed_) {
             uint32_t keep = at;
-            const uint32_t W = drafter_->window();
+            const uint32_t W = drafter_ ? drafter_->window() : dspeed_->window();
             if (W) {
                 uint32_t next_stop = uint32_t(prompt.size());
                 if (cache_ && images.empty()) {
@@ -103,8 +104,10 @@ std::vector<float> Generator::prefill_from(const std::vector<int32_t>& prompt, G
                 const uint32_t win_lo = next_stop > W ? next_stop - W : 0u;
                 keep = std::max(at, std::min(end, win_lo));
             }
-            if (keep < end)
-                drafter_->append_context(model_.features(), model_.feature_stride(), end - keep, keep, UINT32_MAX, keep - at);
+            if (keep < end) {
+                if (drafter_) drafter_->append_context(model_.features(), model_.feature_stride(), end - keep, keep, UINT32_MAX, keep - at);
+                else dspeed_->append_context(model_.features(), model_.feature_stride(), end - keep, keep, UINT32_MAX, keep - at);
+            }
         }
         // a snapshot every kSnapEvery tokens of a long prompt: a shared document resumes there for other questions
         if (cache_ && images.empty() && end % PrefixCache::kSnapEvery == 0 && end < prompt.size())
@@ -307,6 +310,7 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt, const S
 void Generator::select() {
     model_.select_slot(slot_);
     if (drafter_) drafter_->select_slot(slot_);
+    if (dspeed_) dspeed_->select_slot(slot_);
 }
 
 void Generator::start(const std::vector<int32_t>& prompt, const SamplingParams& params,
@@ -328,6 +332,7 @@ void Generator::release() {
     select();
     model_.set_capacity(0);  // also resets the slot
     if (drafter_) drafter_->reset();
+    if (dspeed_) dspeed_->reset();
     history_.clear();
     history_images_ = false;
     next_.valid = false;
@@ -352,6 +357,7 @@ void Generator::abort() {
     task_.reset();
     next_.valid = false;
     select();
+    if (dspeed_) dspeed_->flush_pending();
     model_.clear_pending();
     history_.clear();  // the next request resets the slot
     history_images_ = false;
@@ -397,7 +403,7 @@ void Generator::begin(Task& t) {
     const bool extends = t.images.empty() && !history_images_ && !history_.empty() && history_.size() < prompt.size() &&
                          std::equal(history_.begin(), history_.end(), prompt.begin()) && model_.position() == history_.size();
     // KV capacity: the prompt and a first round now, room for some answer while at it (it grows later as needed)
-    const uint32_t W = DSpine::kBlock, P = uint32_t(prompt.size());
+    const uint32_t W = spec_width(), P = uint32_t(prompt.size());
     const uint32_t need = std::min(max_ctx_, P + W + 1);
     const uint32_t want = std::min(max_ctx_, P + std::min<uint32_t>(t.max_new, 2048) + W + 1);
     if (!extends) {
@@ -435,9 +441,9 @@ void Generator::prefill_segment(Task& t, uint32_t budget) {
     const auto& prompt = t.prompt;
     auto append = [&](uint32_t at, uint32_t n) {
         const uint32_t end = at + n;  // a snapshot every kSnapEvery tokens of a long prompt
-        if (drafter_) {
+        if (drafter_ || dspeed_) {
             uint32_t keep = at;
-            const uint32_t W = drafter_->window();
+            const uint32_t W = drafter_ ? drafter_->window() : dspeed_->window();
             if (W) {
                 uint32_t next_stop = uint32_t(prompt.size());
                 if (cache_ && t.images.empty()) {
@@ -449,8 +455,10 @@ void Generator::prefill_segment(Task& t, uint32_t budget) {
                 const uint32_t win_lo = next_stop > W ? next_stop - W : 0u;
                 keep = std::max(at, std::min(end, win_lo));
             }
-            if (keep < end)
-                drafter_->append_context(model_.features(), model_.feature_stride(), end - keep, keep, UINT32_MAX, keep - at);
+            if (keep < end) {
+                if (drafter_) drafter_->append_context(model_.features(), model_.feature_stride(), end - keep, keep, UINT32_MAX, keep - at);
+                else dspeed_->append_context(model_.features(), model_.feature_stride(), end - keep, keep, UINT32_MAX, keep - at);
+            }
         }
         if (cache_ && end % PrefixCache::kSnapEvery == 0 && end < prompt.size()) cache_->snapshot(prompt, end);
     };
@@ -510,6 +518,7 @@ void Generator::save_prefix() {
 }
 
 void Generator::finish(Task& t) {
+    if (dspeed_) dspeed_->flush_pending();
     t.r.decode_ms = t.phase == Task::Decode ? ms_since(t.t1) : 0.0;
     t.done = true;
     // the conversation so far (prompt + answer whose state is in the caches) for a later request of the same history
@@ -523,7 +532,7 @@ bool Generator::stop_token(const Task& t, int32_t x) const {
 }
 
 bool Generator::room_for_round(Task& t) {
-    const uint32_t W = DSpine::kBlock, p = model_.position();
+    const uint32_t W = spec_width(), p = model_.position();
     if (p + W > cap() && cap() < max_ctx_ &&
         !ensure(std::min(max_ctx_, p + W + 1), uint32_t(std::min<uint64_t>(max_ctx_, uint64_t(p) + std::max(p / 2, 16384u))))) {
         std::fprintf(stderr, "[g2e] slot %u: no device memory to grow the KV cache past %u rows\n", slot_, cap());
@@ -622,12 +631,169 @@ uint32_t Generator::plan_round(Task& t, uint32_t pos, const std::vector<int32_t>
     return committed;
 }
 
+void Generator::dspeed_round(Task& t, uint32_t pos) {
+    GenerationResult& r = t.r;
+    const SamplingParams& p = t.params;
+    const bool sample_mode = !p.greedy();
+    const auto td = dspeed_->draft_tree(t.anchor, pos, sample_mode, p.temperature, &rng_,
+                                        p.top_k, p.top_p, p.min_p);
+
+    std::vector<int32_t> acc_nodes{0};
+    std::vector<int32_t> emitted;
+    if (!sample_mode) {
+        const auto target = model_.verify_tree(td.tokens, td.meta_i32, td.anc_mask);
+        int32_t cur = 0;
+        while (true) {
+            const int32_t tok = target[cur];
+            emitted.push_back(tok);
+            int32_t nxt = -1;
+            for (int32_t c : td.children[cur]) {
+                if (td.tokens[c] == tok) { nxt = c; break; }
+            }
+            if (nxt >= 0) {
+                acc_nodes.push_back(nxt);
+                cur = nxt;
+            } else {
+                break;
+            }
+        }
+    } else {
+        const double inv_t = 1.0 / std::max(double(p.temperature), 1e-5);
+        const auto v = model_.verify_tree_topk(td.tokens, td.meta_i32, td.anc_mask, float(inv_t));
+        const uint32_t C = Qwen35::kTopK;
+        const int target_k = p.top_k <= 0 ? int(C) : std::min(p.top_k, int(C));
+        auto target_dist = [&](int32_t node) -> std::vector<std::pair<int32_t, double>> {
+            std::vector<size_t> order(C);
+            std::iota(order.begin(), order.end(), 0);
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                const float va = v.values[size_t(node) * C + a], vb = v.values[size_t(node) * C + b];
+                return va > vb || (va == vb && v.ids[size_t(node) * C + a] < v.ids[size_t(node) * C + b]);
+            });
+            const double mx = v.max[node], sum = v.sum[node];
+            double before = 0.0, kept = 0.0;
+            const double pmax = std::exp(double(v.values[size_t(node) * C + order[0]]) - mx) / sum;
+            std::vector<std::pair<int32_t, double>> row;
+            row.reserve(C);
+            for (size_t rk = 0; rk < C; ++rk) {
+                const size_t j = order[rk];
+                const double pf = std::exp(double(v.values[size_t(node) * C + j]) - mx) / sum;
+                const bool keep = int(rk) < target_k && before <= double(p.top_p) &&
+                                  (p.min_p <= 0.0f || pf >= double(p.min_p) * pmax);
+                if (keep) { row.push_back({v.ids[size_t(node) * C + j], pf}); kept += pf; }
+                before += pf;
+            }
+            if (row.empty()) {
+                row.push_back({v.ids[size_t(node) * C + order[0]], 1.0});
+            } else {
+                for (auto& [id, pr] : row) pr /= kept;
+            }
+            return row;
+        };
+
+        // Exact Recursive Residual Multi-Child Leviathan Tree Verification (100% lossless!)
+        int32_t cur = 0;
+        while (true) {
+            auto prow = target_dist(cur);
+            const auto& ch = td.children[cur];
+            if (ch.empty()) {
+                std::vector<double> w;
+                w.reserve(prow.size());
+                for (const auto& e : prow) w.push_back(e.second);
+                emitted.push_back(prow[draw(w, uniform())].first);
+                break;
+            }
+            const int32_t slot = td.depths[cur];
+            // Proposal distribution q_rem over top-K candidates at this node
+            constexpr uint32_t K = DSpeed::kTopK;
+            std::vector<std::pair<int32_t, double>> q_rem;
+            q_rem.reserve(K);
+            for (uint32_t k = 0; k < K; ++k) {
+                const double qv = double(td.out_q[size_t(cur) * K + k]);
+                if (qv > 0.0) q_rem.push_back({td.cand_g[size_t(slot) * K + k], qv});
+            }
+            std::vector<double> p_rem(prow.size());
+            for (size_t i = 0; i < prow.size(); ++i) p_rem[i] = prow[i].second;
+
+            int32_t accepted_child = -1;
+            for (int32_t c : ch) {
+                const int32_t x = td.tokens[c];
+                double q_sum = 0.0;
+                for (const auto& [tid, qv] : q_rem) q_sum += qv;
+                if (q_sum <= 1e-12) break;
+                double q_x = 0.0;
+                for (const auto& [tid, qv] : q_rem) if (tid == x) q_x += qv / q_sum;
+                double p_x = 0.0;
+                for (size_t i = 0; i < prow.size(); ++i) if (prow[i].first == x) { p_x = p_rem[i]; break; }
+                if (q_x > 0.0 && uniform() <= std::min(1.0, p_x / q_x)) {
+                    accepted_child = c;
+                    emitted.push_back(x);
+                    break;
+                }
+                double s_res = 0.0;
+                std::vector<double> res(prow.size(), 0.0);
+                for (size_t i = 0; i < prow.size(); ++i) {
+                    double q_tid = 0.0;
+                    for (const auto& [tid, qv] : q_rem) if (tid == prow[i].first) q_tid += qv / q_sum;
+                    res[i] = std::max(0.0, p_rem[i] - q_tid);
+                    s_res += res[i];
+                }
+                if (s_res > 1e-12) {
+                    for (size_t i = 0; i < prow.size(); ++i) p_rem[i] = res[i] / s_res;
+                }
+                for (auto& [tid, qv] : q_rem) if (tid == x) qv = 0.0;
+            }
+
+            if (accepted_child >= 0) {
+                acc_nodes.push_back(accepted_child);
+                cur = accepted_child;
+                continue;
+            }
+            emitted.push_back(prow[draw(p_rem, uniform())].first);
+            break;
+        }
+    }
+
+    // Truncate at first stop token or max_new; keep last emitted token as pending next anchor
+    size_t c = emitted.size() - 1;
+    for (size_t k = 0; k < emitted.size(); ++k)
+        if (stop_token(t, emitted[k])) { c = k; break; }
+    c = std::min<size_t>(c, t.max_new - r.tokens.size() - 1);
+    const uint32_t committed_n = uint32_t(c) + 1;  // anchor + c accepted drafts
+    std::vector<int32_t> commit_nodes(acc_nodes.begin(), acc_nodes.begin() + long(committed_n));
+
+    model_.accept_tree(commit_nodes);
+    dspeed_->append_context_indexed(model_.features(), model_.feature_stride(), commit_nodes, pos);
+
+    // Queue next round's PreFGCB right behind append_context_indexed so device executes them back-to-back
+    // while host streams `keep` (SSE/JSON/scheduler) in parallel!
+    static const bool no_predraft = std::getenv("G2E_DSPEED_NO_PREDRAFT") != nullptr;
+    const bool stops = c + 1 < emitted.size() || stop_token(t, emitted[c]);
+    const uint32_t next_pos = pos + committed_n;
+    if (!no_predraft && !stops && r.tokens.size() + c + 1 < t.max_new && next_pos + DSpeed::kBlock <= cap()) {
+        dspeed_->enqueue_pre_fgcb(emitted[c], next_pos);
+    }
+
+    history_.push_back(t.anchor);
+    history_.insert(history_.end(), emitted.begin(), emitted.begin() + long(c));
+    ++r.rounds;
+    r.drafts_offered += DSpeed::kSMax;
+    r.drafts_accepted += uint32_t(c);
+    round_ema_ = 0.8 * round_ema_ + 0.2 * double(committed_n);
+
+    std::vector<int32_t> keep(emitted.begin(), emitted.begin() + long(c) + 1);
+    deliver_keep(t, keep);
+}
+
 void Generator::decode_round(Task& t) {
     GenerationResult& r = t.r;
     const SamplingParams& params = t.params;
-    const uint32_t W = DSpine::kBlock;
     if (!room_for_round(t)) return;
     const uint32_t pos = model_.position();
+    if (dspeed_ && pos + DSpeed::kBlock <= cap()) {
+        dspeed_round(t, pos);
+        return;
+    }
+    const uint32_t W = DSpine::kBlock;
     if (drafter_ && pos + W <= cap()) {
         std::vector<int32_t> drafts, fresh;
         uint32_t a = 0;
@@ -689,7 +855,7 @@ void Generator::predraft_many(std::span<Generator* const> gens) {
 }
 
 bool Generator::batchable() const {
-    return task_ && !task_->done && task_->phase == Task::Decode && drafter_ && !history_images_;
+    return task_ && !task_->done && task_->phase == Task::Decode && drafter_ && !dspeed_ && !history_images_;
 }
 
 std::vector<bool> Generator::step_batch(std::span<Generator* const> gens) {

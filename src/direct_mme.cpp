@@ -1020,8 +1020,13 @@ struct DirectDynMmeSet::Impl {
     uint32_t ecb_used = 0;
     size_t code_used = 0;
     std::shared_ptr<DirectRuntime::Impl::PoolUse> pool_use;
+    struct DiffFastEntry {
+        DiffKey key{nullptr, nullptr, 0, 0, 0};
+        const DiffBlob* blob = nullptr;
+    };
     alignas(64) char prog_buf[2][8192];
     std::map<DiffKey, DiffBlob> diff_cache;
+    std::array<DiffFastEntry, 1024> fast_diff{};
 
     Impl(DirectRuntime& r, uint32_t num_stages, uint32_t max_e, size_t max_c)
         : rt(r), stages(num_stages), max_ecbs(max_e), max_code_bytes((max_c + 255) & ~size_t(255)) {
@@ -1089,7 +1094,18 @@ struct DirectDynMmeSet::Impl {
     const DiffBlob& get_diff(const MmeTemplate* prev_t, uint8_t prev_act,
                              const MmeTemplate* cur_t, uint8_t cur_act, uint8_t eng, bool diff_on) {
         const DiffKey key{diff_on ? prev_t : nullptr, cur_t, diff_on ? prev_act : uint8_t(0), cur_act, eng};
-        if (auto it = diff_cache.find(key); it != diff_cache.end()) return it->second;
+        const size_t h = ((reinterpret_cast<uintptr_t>(key.prev_t) * 11400714819323198485ull) ^
+                          (reinterpret_cast<uintptr_t>(key.cur_t)  * 14029467366897019727ull) ^
+                          (size_t(key.prev_act) << 5) ^ (size_t(key.cur_act) << 2) ^ size_t(key.eng)) & 1023u;
+        auto& fe = fast_diff[h];
+        if (fe.blob && fe.key.prev_t == key.prev_t && fe.key.cur_t == key.cur_t &&
+            fe.key.prev_act == key.prev_act && fe.key.cur_act == key.cur_act && fe.key.eng == key.eng) {
+            return *fe.blob;
+        }
+        if (auto it = diff_cache.find(key); it != diff_cache.end()) {
+            fe = {key, &it->second};
+            return it->second;
+        }
         constexpr uint32_t kAddrWords = 8, kSobWord = (0x14c - 8) / 4;
         const auto& cur_w = find_desc(*cur_t, cur_act, eng).words;
         DiffBlob blob;
@@ -1109,7 +1125,9 @@ struct DirectDynMmeSet::Impl {
         }
         const int64_t so = find_reg_payload(blob.raw, 0, uint32_t(0xb008 + 4 * kSobWord));
         blob.sob_byte_off = so >= 0 ? int32_t(so) : -1;
-        return diff_cache.emplace(key, std::move(blob)).first->second;
+        auto& stored = diff_cache.emplace(key, std::move(blob)).first->second;
+        fe = {key, &stored};
+        return stored;
     }
 };
 
@@ -1277,13 +1295,50 @@ uint32_t DirectDynMmeSet::set_stage(uint32_t stage_idx, std::span<const DirectMm
 }
 
 void DirectDynMmeSet::upload() {
+    upload_with_extra({});
+}
+
+void DirectDynMmeSet::upload_with_extra(std::span<const std::tuple<const void*, uint64_t, uint32_t>> extra) {
     auto& d = *impl_;
-    if (!d.code_used) return;
     auto& s = d.rt.impl();
+    size_t extra_bytes = 0;
+    for (const auto& [src, dst, nb] : extra) extra_bytes += (size_t(nb) + 7) & ~size_t(7);
+    if (!d.code_used && !extra_bytes) return;
+    const size_t code_aligned = (d.code_used + 7) & ~size_t(7);
+    if (code_aligned + extra_bytes > s.pdma_cap) {
+        // Rare fallback if extra overflows pdma_cap (should not happen since max_code_bytes >= 2 MiB)
+        if (d.code_used) {
+            s.begin();
+            s.emit_pdma_1(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, s.pdma_dev, d.code_dev, uint32_t(d.code_used), s.host_sob);
+            s.submit();
+            s.wait_fence(1, 500000);
+        }
+        std::vector<DirectRuntime::PdmaH2D> xf;
+        xf.reserve(extra.size());
+        for (const auto& [src, dst, nb] : extra) xf.push_back({src, dst, nb});
+        d.rt.pdma_h2d_scatter_sync(xf);
+        return;
+    }
+    std::vector<sched_arc_pdma_commands_params_t> ps;
+    ps.reserve(1 + extra.size());
+    if (d.code_used) ps.push_back({uint32_t(d.code_used), s.pdma_dev, d.code_dev});
+    size_t off = code_aligned;
+    for (const auto& [src, dst, nb] : extra) {
+        if (!nb) continue;
+        std::memcpy(static_cast<char*>(s.pdma_host) + off, src, nb);
+        ps.push_back({nb, s.pdma_dev + off, dst});
+        off += (size_t(nb) + 7) & ~size_t(7);
+    }
+    if (ps.empty()) return;
     s.begin();
-    s.emit_pdma_1(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, s.pdma_dev, d.code_dev, uint32_t(d.code_used), s.host_sob);
+    uint32_t sigs = 0;
+    for (size_t i = 0; i < ps.size(); i += 2) {
+        const uint32_t cnt = uint32_t(std::min<size_t>(2, ps.size() - i));
+        s.emit_pdma_batch(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, &ps[i], cnt, s.host_sob);
+        ++sigs;
+    }
     s.submit();
-    s.wait_fence(1, 500000);
+    s.wait_fence(sigs, 500000);
 }
 
 uint32_t DirectDynMmeSet::stage_credits(uint32_t stage_idx) const {
@@ -1358,7 +1413,7 @@ struct DirectPlan::Impl {
     int next_opt_id = -1;
     int next_dyn_wait = -1;
     uint64_t opt_mask = ~uint64_t(0);
-    std::array<uint32_t, 16> dyn_wait_targets{};
+    std::array<uint32_t, 48> dyn_wait_targets{};
     uint32_t lane = 0;
     uint32_t fence_id = 3;  // the engines' QMAN fence of this plan's waits (lane 2: fence 2, see set_lane)
     uint32_t sob_off = 0;
@@ -1419,12 +1474,12 @@ void DirectPlan::set_opt_id(int id) {
 void DirectPlan::set_opt_mask(uint64_t mask) { impl_->opt_mask = mask; }
 
 void DirectPlan::set_next_dyn_wait(int slot) {
-    if (slot < -1 || slot >= 16) throw std::invalid_argument("direct_mme: dyn_wait slot must be -1 or 0..15");
+    if (slot < -1 || slot >= 48) throw std::invalid_argument("direct_mme: dyn_wait slot must be -1 or 0..47");
     impl_->next_dyn_wait = slot;
 }
 
 void DirectPlan::set_dyn_wait(int slot, uint32_t target) {
-    if (slot < 0 || slot >= 16) throw std::invalid_argument("direct_mme: dyn_wait slot out of range");
+    if (slot < 0 || slot >= 48) throw std::invalid_argument("direct_mme: dyn_wait slot out of range");
     impl_->dyn_wait_targets[size_t(slot)] = target;
 }
 
@@ -1629,7 +1684,7 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
                               std::array<uint32_t, 5> grid_sizes, uint32_t split_dim, uint32_t tpcs,
                               int wait_sob, uint32_t wait_target, int sig_sob, uint32_t tpc_cmd,
                               std::span<const int> tensor_patch_tags, uint32_t split_base,
-                              std::span<const int> srf_patch_tags) {
+                              std::span<const int> srf_patch_tags, uint32_t tpc_start) {
     auto& p = *impl_;
     if (p.prepared) throw std::logic_error("direct_mme: plan already prepared");
     if (tensors.empty() || tensors.size() > 16 || srfs.size() > 32 || split_dim >= 5 || !grid_sizes[split_dim] ||
@@ -1638,6 +1693,8 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
         throw std::invalid_argument("direct_mme: bad TPC parameters");
     const uint32_t total_work = grid_sizes[split_dim];
     const uint32_t active_tpcs = std::min(tpcs, total_work);
+    if (tpc_start + active_tpcs > 24u)
+        throw std::invalid_argument("direct_mme: tpc_start + active_tpcs > 24");
     const uint32_t done_sob = p.rt.impl().chain_enabled ? p.rt.impl().chain_sob : p.rt.host_sob();
     const uint32_t sob_idx = sig_sob < 0 ? done_sob : (p.rt.sob_base() + p.sob_off + uint32_t(sig_sob));
     if (sig_sob < 0) p.host_credits += active_tpcs;
@@ -1663,9 +1720,10 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
     const uint32_t t0_reg = uint16_t(0xb000 + offsetof(gaudi2::block_tpc, qm_tensor_0));
     std::vector<std::vector<char>> progs(24);
     for (uint32_t i = 0; i < 24; ++i) {
-        if (i < active_tpcs) {
-            const uint32_t first = total_work * i / active_tpcs;
-            const uint32_t work = total_work * (i + 1) / active_tpcs - first;
+        if (i >= tpc_start && i < tpc_start + active_tpcs) {
+            const uint32_t li = i - tpc_start;
+            const uint32_t first = total_work * li / active_tpcs;
+            const uint32_t work = total_work * (li + 1) / active_tpcs - first;
             if (wait_sob >= 0) push_fence(progs[i], p.fence_id);
             gaudi2::Gaudi2TpcDesc desc{};
             for (size_t ti = 0; ti < tensors.size(); ++ti) {
@@ -1716,7 +1774,7 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
             const uint32_t tail_cnt = uint32_t((sizeof(desc.m_so) + sizeof(desc.m_desc)) / 4);
             const size_t tail_scan = progs[i].size();
             push_regs_bulk(progs[i], uint16_t(0xb000 + tail_off), tail_words, tail_cnt, false);
-            if (i == 0 && !srf_patch_tags.empty()) {
+            if (i == tpc_start && !srf_patch_tags.empty()) {
                 const uint32_t srf0_reg = uint32_t(0xb000 + offsetof(gaudi2::block_tpc, qm_tensor_0) +
                                                    offsetof(gaudi2::Gaudi2TpcDesc, m_desc) +
                                                    offsetof(gaudi2::block_tpc_non_tensor_descriptor, srf));
@@ -1724,7 +1782,7 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
                     if (srf_patch_tags[k] >= 0) {
                         const int64_t off = find_reg_payload(progs[i], tail_scan, srf0_reg + uint32_t(k * 4));
                         if (off < 0) throw std::runtime_error("direct_mme: TPC SRF patch reg not found");
-                        for (uint32_t eng = 0; eng < active_tpcs; ++eng)
+                        for (uint32_t eng = tpc_start; eng < tpc_start + active_tpcs; ++eng)
                             p.srf_patches[srf_patch_tags[k]].push_back({stage_idx, 0, eng, uint32_t(off)});
                     }
                 }
@@ -1741,13 +1799,73 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
         for (size_t ti = 0; ti < tensors.size(); ++ti) {
             if (tensor_patch_tags[ti] >= 0) {
                 const uint32_t reg_lo = t0_reg + uint32_t(ti * sizeof(gaudi2::block_tpc_tensor));
-                const int64_t lo = find_reg_payload(progs[0], 0, reg_lo);
-                const int64_t hi = find_reg_payload(progs[0], 0, reg_lo + 4);
+                const int64_t lo = find_reg_payload(progs[tpc_start], 0, reg_lo);
+                const int64_t hi = find_reg_payload(progs[tpc_start], 0, reg_lo + 4);
                 if (lo < 0 || hi < 0) throw std::runtime_error("direct_mme: TPC patch reg not found");
-                for (uint32_t eng = 0; eng < active_tpcs; ++eng)
+                for (uint32_t eng = tpc_start; eng < tpc_start + active_tpcs; ++eng)
                     p.patches[tensor_patch_tags[ti]].push_back({stage_idx, 0, eng, uint32_t(lo), uint32_t(hi)});
             }
         }
+    }
+    st.chunks.push_back(std::move(progs));
+    p.stages.push_back(std::move(st));
+}
+
+void DirectPlan::add_tpc_grid_delta(std::span<const std::pair<uint32_t, uint64_t>> tensor_addrs, uint32_t tpcs,
+                                    int wait_sob, uint32_t wait_target, int sig_sob, uint32_t tpc_cmd) {
+    auto& p = *impl_;
+    if (p.prepared) throw std::logic_error("direct_mme: plan already prepared");
+    if (!tpcs || tpcs > 24) throw std::invalid_argument("direct_mme: bad TPC delta count");
+    const uint32_t done_sob = p.rt.impl().chain_enabled ? p.rt.impl().chain_sob : p.rt.host_sob();
+    const uint32_t sob_idx = sig_sob < 0 ? done_sob : (p.rt.sob_base() + p.sob_off + uint32_t(sig_sob));
+    if (sig_sob < 0) p.host_credits += tpcs;
+    else p.max_sob_used = std::max(p.max_sob_used, uint32_t(sig_sob) + 1);
+    if (wait_sob >= 0) p.max_sob_used = std::max(p.max_sob_used, uint32_t(wait_sob) + 1);
+
+    Impl::Stage st;
+    st.group = SCAL_TPC_COMPUTE_GROUP;
+    st.wait_sob = wait_sob;
+    st.wait_target = wait_target;
+    st.dyn_wait_slot = p.next_dyn_wait;
+    p.next_dyn_wait = -1;
+    st.opt_id = p.next_opt_id;
+    st.sig_sob_rel = sig_sob;
+    st.sig_credits = tpcs;
+    st.engine_mask = tpcs;
+    if (wait_sob >= 0) {
+        st.mon_first = p.next_tpc_mon;
+        p.next_tpc_mon += 24;
+    }
+
+    const uint32_t t0_reg = uint16_t(0xb000 + offsetof(gaudi2::block_tpc, qm_tensor_0));
+    const uint16_t so_reg = uint16_t(0xb000 + offsetof(gaudi2::block_tpc, qm_tensor_0) +
+                                     offsetof(gaudi2::Gaudi2TpcDesc, m_so));
+    gaudi2::Gaudi2TpcDesc so_desc{};
+    so_desc.m_so.message._raw = 0x80000001u;
+    so_desc.m_so.addr.v = uint32_t(mmDCORE2_SYNC_MNGR_OBJS_BASE + sob_idx * 4);
+    const auto* so_words = reinterpret_cast<const uint32_t*>(&so_desc.m_so);
+    const uint32_t so_cnt = uint32_t(sizeof(so_desc.m_so) / 4);
+
+    std::vector<std::vector<char>> progs(24);
+    for (uint32_t i = 0; i < 24; ++i) {
+        if (i < tpcs) {
+            if (wait_sob >= 0) push_fence(progs[i], p.fence_id);
+            bool first_w = true;
+            for (const auto& [ti, addr] : tensor_addrs) {
+                if (ti >= 16) throw std::invalid_argument("direct_mme: bad TPC delta tensor idx");
+                const uint16_t r_lo = uint16_t(t0_reg + ti * sizeof(gaudi2::block_tpc_tensor));
+                const uint32_t words[2] = {uint32_t(addr), uint32_t(addr >> 32)};
+                push_regs_bulk(progs[i], r_lo, words, 2, first_w);
+                first_w = false;
+            }
+            push_regs_bulk(progs[i], so_reg, so_words, so_cnt, first_w);
+            push_reg(progs[i], uint16_t(0xb000 + offsetof(gaudi2::block_tpc, tpc_cmd)), tpc_cmd, true);
+            push_reg(progs[i], uint16_t(0xb000 + offsetof(gaudi2::block_tpc, tpc_execute)), 1, false);
+        } else {
+            if (wait_sob >= 0) push_fence(progs[i], p.fence_id);
+            push_reg(progs[i], uint16_t(0xb000 + offsetof(gaudi2::block_tpc, tpc_cmd)), tpc_cmd, true);
+        }
+        push_finish(progs[i], true);
     }
     st.chunks.push_back(std::move(progs));
     p.stages.push_back(std::move(st));
@@ -1771,14 +1889,18 @@ void DirectPlan::patch_addr(int tag, uint64_t addr) {
     for (const auto& loc : it->second) {
         auto& ecb = p.stages[loc.stage].ecbs[loc.chunk];
         const size_t base_off = size_t(ecb.engine_offsets[loc.engine]);
+        uint32_t cur_lo = 0, cur_hi = 0;
+        std::memcpy(&cur_lo, ecb.shadow.data() + base_off + loc.off_lo, 4);
+        std::memcpy(&cur_hi, ecb.shadow.data() + base_off + loc.off_hi, 4);
+        if (cur_lo == lo && cur_hi == hi) continue;
         std::memcpy(ecb.shadow.data() + base_off + loc.off_lo, &lo, 4);
         std::memcpy(ecb.shadow.data() + base_off + loc.off_hi, &hi, 4);
         if (!ecb.dirty) {
             ecb.dirty = true;
             p.dirty_ecbs.push_back(&ecb);
         }
+        p.any_dirty = true;
     }
-    p.any_dirty = true;
 }
 
 void DirectPlan::patch_srf(int tag, uint32_t val) {
@@ -1789,13 +1911,16 @@ void DirectPlan::patch_srf(int tag, uint32_t val) {
     for (const auto& loc : it->second) {
         auto& ecb = p.stages[loc.stage].ecbs[loc.chunk];
         const size_t base_off = size_t(ecb.engine_offsets[loc.engine]);
+        uint32_t cur_val = 0;
+        std::memcpy(&cur_val, ecb.shadow.data() + base_off + loc.off, 4);
+        if (cur_val == val) continue;
         std::memcpy(ecb.shadow.data() + base_off + loc.off, &val, 4);
         if (!ecb.dirty) {
             ecb.dirty = true;
             p.dirty_ecbs.push_back(&ecb);
         }
+        p.any_dirty = true;
     }
-    p.any_dirty = true;
 }
 
 void DirectPlan::prepare() {
@@ -1815,10 +1940,12 @@ void DirectPlan::prepare() {
     if (p.host_credits == 0)
         throw std::runtime_error("direct_mme: plan has no stage signaling host SOB");
     // Single-allocation plan preparation: 1 host_shared meta buffer + 1 hbm_shared code buffer + 1 DMA upload/readback!
+    // Must be strong-exception-safe so callers can evict idle plans and retry prepare() cleanly without duplicating ecbs or leaking meta!
     size_t num_ecbs = 0;
     size_t total_code = 0;
     for (auto& st : p.stages) {
         if (st.group == SCAL_MME_COMPUTE_GROUP) st.flush_mme_chunk();
+        st.ecbs.clear();
         st.ecbs.reserve(st.chunks.size());
         for (const auto& ch : st.chunks) {
             PreparedEcb ecb{};
@@ -1832,6 +1959,9 @@ void DirectPlan::prepare() {
     const int rc_h = scal_allocate_aligned_buffer(s.host_pool, num_ecbs * 512, 256, &p.plan_meta);
     const int rc_d = rc_h ? 0 : scal_allocate_aligned_buffer(s.hbm_pool, total_code, 256, &p.plan_code);
     if (rc_h || rc_d) {
+        if (rc_h == 0 && p.plan_meta) { scal_free_buffer(p.plan_meta); p.plan_meta = nullptr; }
+        if (rc_d == 0 && p.plan_code) { scal_free_buffer(p.plan_code); p.plan_code = nullptr; }
+        for (auto& st : p.stages) st.ecbs.clear();
         throw std::runtime_error("direct_mme: plan alloc failed (rc_host=" + std::to_string(rc_h) +
                                  ", rc_hbm=" + std::to_string(rc_d) + ", ecbs=" + std::to_string(num_ecbs) +
                                  ", bytes=" + std::to_string(total_code) + "; " + std::to_string(s.pool_use->plans) + " plans hold " +

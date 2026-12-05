@@ -17,7 +17,9 @@ struct WeightEntry {
     std::string name;
     DType dtype = DType::BF16;
     std::vector<uint64_t> shape;
-    uint64_t offset = 0, bytes = 0;  // relative to the data region / arena start
+    uint64_t offset = 0, bytes = 0;  // relative to the HBM arena start (UINT64_MAX if non-resident)
+    uint64_t file_offset = 0;        // original offset relative to data_start_ in the .g2w file
+    bool resident = true;            // true when uploaded into arena_
 };
 
 struct UploadStats {
@@ -43,6 +45,12 @@ public:
     // Allocate the arena and copy the data region into it. `chunk_bytes` is the size of each of the two staging
     // buffers.
     UploadStats upload(const Device& device, const Stream& stream, uint64_t chunk_bytes = 256ull << 20);
+    // Allocate a compact arena containing ONLY entries where `keep(e)` is true (remapping e.offset to the compact
+    // layout and marking excluded entries non-resident so they can be streamed/quantized on demand without duplicating
+    // BF16 weights on HBM).
+    UploadStats upload_compact(const Device& device, const Stream& stream,
+                               const std::function<bool(const WeightEntry&)>& keep,
+                               uint64_t chunk_bytes = 256ull << 20);
     // Allocate the whole arena but copy only the selected weights (tests and bisection).
     UploadStats upload_subset(const Device& device, const Stream& stream,
                               const std::function<bool(const WeightEntry&)>& select);
@@ -50,11 +58,14 @@ public:
     UploadStats reload_subset_in_place(const Device& device, const Stream& stream,
                                        const std::function<bool(const WeightEntry&)>& select) const;
     const DeviceBuffer& arena() const;
+    bool is_resident(const std::string& name) const;
     // Bind recipe tensor `tensor` to weight `weight` (shape/dtype are checked against the recipe at enqueue time
     // only by size; use check() for an exact match).
     Binding bind(const std::string& tensor, const std::string& weight) const;
     // Read one weight's bytes from the file (host side).
     std::vector<uint8_t> read(const std::string& name) const;
+    // Read one weight's bytes directly into caller-provided buffer (parallel multi-thread pread).
+    void read_into(const std::string& name, void* dst) const;
     // Throws unless weight `weight` has exactly this dtype and shape.
     void check(const std::string& weight, DType dtype, const std::vector<uint64_t>& shape) const;
 

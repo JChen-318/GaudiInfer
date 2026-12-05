@@ -445,6 +445,14 @@ svg.ico{flex:none;display:block}
 .meter-head span:last-child{color:var(--muted);font-variant-numeric:tabular-nums}
 .track{height:6px;border-radius:var(--r-pill);background:var(--track);overflow:hidden}
 .fill{height:100%;width:0;border-radius:var(--r-pill);background:var(--blue);transition:width .6s cubic-bezier(.2,.8,.2,1)}
+.pc-ctrl{margin-top:9px;padding:9px 10px;border-radius:11px;background:var(--card-2);border:1px solid var(--hairline)}
+.pc-chips{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px}
+.sm-chip{padding:2px 8px;font-size:11px}
+.pc-slider-row{display:flex;align-items:center;gap:8px}
+.pc-slider-row input[type="range"]{flex:1;min-width:80px;accent-color:var(--green);cursor:pointer}
+.pc-num{width:62px;height:26px;padding:0 7px;border-radius:7px;outline:none;border:1px solid var(--hairline-2);background:var(--card);color:var(--text);font:inherit;font-size:12px;font-variant-numeric:tabular-nums;text-align:right}
+.pc-num:focus{border-color:var(--blue)}
+.pc-unit{font-size:11.5px;color:var(--muted)}
 .totals{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:18px;padding-top:16px;border-top:1px solid var(--hairline)}
 .tot{padding:10px 12px;border-radius:12px;background:var(--card-2)}
 .tot span{display:block;font-size:11.5px;color:var(--muted)}

@@ -50,6 +50,20 @@ ToolCallOut Qwen3Parser::parse_call(const std::string& block) const {
         call.name = trim(block.substr(f + kFunc.size(), close == std::string::npos ? std::string::npos : close - f - kFunc.size()));
         body = close == std::string::npos ? std::string() : block.substr(close + 1);
         if (const size_t e = body.find(kFuncEnd); e != std::string::npos) body.resize(e);
+    } else {
+        // Fallback for JSON-formatted tool calls inside <tool_call>{"name": ..., "arguments": ...}</tool_call>
+        const auto parsed = nlohmann::ordered_json::parse(trim(block), nullptr, false);
+        if (!parsed.is_discarded() && parsed.is_object() && parsed.contains("name") && parsed["name"].is_string()) {
+            call.name = parsed["name"].get<std::string>();
+            if (parsed.contains("arguments")) {
+                call.arguments = parsed["arguments"].is_string()
+                    ? parsed["arguments"].get<std::string>()
+                    : parsed["arguments"].dump();
+            } else {
+                call.arguments = "{}";
+            }
+            return call;
+        }
     }
     // declared parameter types of this function
     nlohmann::ordered_json props = nlohmann::ordered_json::object();

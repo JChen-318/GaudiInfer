@@ -82,10 +82,11 @@ void main(tensor qkv, tensor q_norm_w, tensor k_norm_w, tensor cos_in, tensor si
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
     const int BT = get_dim_size(qkv, 1);
-    const int B = BT >> 4;
+    const int T = get_dim_size(kb_out, 1);
+    const int B = BT / T;
     const int BKV = get_dim_size(kb_out, 2);
     const int KV = BKV / B;
-    const int G = get_dim_size(qsc_out, 1) >> 4;
+    const int G = get_dim_size(qsc_out, 1) / T;
     const int NH = KV * G;
 
     int5 wc = {0, 0, 0, 0, 0};
@@ -95,20 +96,20 @@ void main(tensor qkv, tensor q_norm_w, tensor k_norm_w, tensor cos_in, tensor si
     for (int item = start[0]; item < end[0]; ++item) {
         const int row = item / KV;
         const int h = item - row * KV;
-        const int b = row >> 4;
-        const int t = row & 15;
+        const int b = row / T;
+        const int t = row - b * T;
         const int bkv = b * KV + h;
 
         int5 cc = {0, row, 0, 0, 0};
         const float64 cv = v_f32_ld_tnsr_b(cc, cos_in);
         const float64 sv = v_f32_ld_tnsr_b(cc, sin_in);
 
-        // G query heads for this KV head -> qsc_out[0..127, g*16 + t, bkv]
+        // G query heads for this KV head -> qsc_out[0..127, g*T + t, bkv]
         for (int g = 0; g < G; ++g) {
             int5 qc = {(h * G + g) * 128, row, 0, 0, 0};
             const bfloat128 qr = v_bf16_ld_tnsr_b(qc, qkv);
             const bfloat128 qo = norm_rope_head(qr, qw.v1, qw.v2, cv, sv, eps, q_scale, 1);
-            int5 qoc = {0, g * 16 + t, bkv, 0, 0};
+            int5 qoc = {0, g * T + t, bkv, 0, 0};
             v_bf16_st_tnsr(qoc, qsc_out, qo);
         }
 

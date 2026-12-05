@@ -36,6 +36,39 @@ MODELS_DIR = pathlib.Path(os.environ.get("G2E_MODELS_DIR", "/mnt/sas/models"))
 GALLERY_DIR = pathlib.Path(os.environ.get("G2E_STUDIO_OUTPUT_DIR", "/mnt/sas/outputs/g2e_studio"))
 LOG_DIR = pathlib.Path(os.environ.get("G2E_STUDIO_LOG_DIR", "/tmp/g2e_studio_logs"))
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
+SETTINGS_FILE = DATA_DIR / "studio_settings.json"
+_SETTINGS_LOCK = threading.Lock()
+
+
+def _load_studio_settings() -> dict:
+    default_gb = float(os.environ.get("G2E_PREFIX_CACHE_GB", "64"))
+    cfg = {"prefix_cache_gb": max(0.0, min(512.0, default_gb))}
+    try:
+        if SETTINGS_FILE.is_file():
+            raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("prefix_cache_gb"), (int, float)):
+                cfg["prefix_cache_gb"] = max(0.0, min(512.0, float(raw["prefix_cache_gb"])))
+    except Exception:
+        pass
+    return cfg
+
+
+def get_prefix_cache_gb() -> float:
+    with _SETTINGS_LOCK:
+        return _load_studio_settings()["prefix_cache_gb"]
+
+
+def set_prefix_cache_gb(gb: float) -> float:
+    gb = round(max(0.0, min(512.0, float(gb))), 1)
+    with _SETTINGS_LOCK:
+        cfg = _load_studio_settings()
+        cfg["prefix_cache_gb"] = gb
+        try:
+            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return gb
 
 CONTAINER_NAME = os.environ.get("G2E_CONTAINER_NAME", "gaudiinfer")
 MONITOR_HOST = os.environ.get("G2E_MONITOR_HOST", "0.0.0.0")
@@ -55,6 +88,28 @@ ENGINE_SPECS = {
         "binary": "g2e_server",
         "hbm_est": "~33 GiB + 动态 KV",
         "speed_hint": "~180–210 tok/s · 看图 + 思考",
+    },
+    "qwen4moe": {
+        "id": "qwen4moe",
+        "name": "Qwen4-35B-A3B",
+        "short": "Qwen4-35B",
+        "subtitle": "FP8 256E MoE + DFlash2 / 原生 MTP 投机解码 + QSA 稀疏 + PLE · 1M 上下文 · Vision",
+        "kind": "chat",
+        "port": int(os.environ.get("G2E_Q4M_PORT", "8005")),
+        "binary": "g2e_server",
+        "hbm_est": "~39 GiB 权重/引擎 + 动态 KV (~50 GiB · 8 槽位 / 满 1M 仅 22.7 GiB)",
+        "speed_hint": "Prefill 30.1K+ (1M 均值 ~24K) · Decode 200–367 tok/s · 1M 上下文 · 看图",
+    },
+    "qwen4exp": {
+        "id": "qwen4exp",
+        "name": "Qwen3.8-Flash-Next",
+        "short": "3.8-Flash",
+        "subtitle": "NVFP4 512E MoE + DFlash2 投机解码 + QSA 稀疏 + PLE · Vision",
+        "kind": "chat",
+        "port": int(os.environ.get("G2E_Q4E_PORT", "8004")),
+        "binary": "g2e_server",
+        "hbm_est": "~76.6 GiB 权重/引擎 + 剩余全部 KV (~16.8 GiB · 双并发满 256K)",
+        "speed_hint": "单路 ~145–260 tok/s (2×8 ~263 tok/s) · Prefill 12.5K–15.3K · 双并发 256K · 看图",
     },
     "inkling": {
         "id": "inkling",
@@ -102,7 +157,7 @@ ENGINE_SPECS = {
     },
 }
 
-ENGINE_ORDER = ["llm", "inkling", "qwen21", "h3_image", "h3"]
+ENGINE_ORDER = ["llm", "qwen4moe", "qwen4exp", "inkling", "qwen21", "h3_image", "h3"]
 CHAT_ENGINES = [e for e in ENGINE_ORDER if ENGINE_SPECS[e]["kind"] == "chat"]
 
 REQ_RE = re.compile(
@@ -159,12 +214,19 @@ def build_engine_command(engine_id: str):
 
     if engine_id == "llm":
         shm = pathlib.Path("/dev/shm/g2e")
-        pdir = shm if all((shm / f).is_file() for f in ("qwen3.8-27b.g2w", "dspine-b16.g2w", "vision.g2w")) else PACKS_DIR
+        pdir = shm if all((shm / f).is_file() for f in ("qwen3.8-27b.g2w", "vision.g2w")) else PACKS_DIR
+        draft_pack = os.environ.get("G2E_LLM_DRAFT_PACK") or pick_existing(
+            PACKS_DIR / "qwen3.8-dspeed.g2w",
+            shm / "dspine-b16.g2w",
+            PACKS_DIR / "dspine-b16.g2w",
+        )
+        env["G2E_PREFIX_CACHE_GB"] = str(get_prefix_cache_gb())
+        env.pop("G2E_KV_FP8", None)
         cmd = [
             bin_path,
             "--model-dir", os.environ.get("G2E_LLM_MODEL_DIR", str(MODELS_DIR / "qwen3.8-27b-fp8-mtp")),
             "--target-pack", str(pdir / "qwen3.8-27b.g2w"),
-            "--draft-pack", str(pdir / "dspine-b16.g2w"),
+            "--draft-pack", draft_pack,
             "--vision-pack", str(pdir / "vision.g2w"),
             "--served-model-name", "qwen3.8-27b",
             "--host", "0.0.0.0",
@@ -174,11 +236,77 @@ def build_engine_command(engine_id: str):
             "--kv-cache-gib", "0",
             "--reasoning-parser", "qwen3",
         ]
+    elif engine_id == "qwen4moe":
+        env["G2E_PREFIX_CACHE_GB"] = str(get_prefix_cache_gb())
+        env.setdefault("G2E_PLE_PRELOAD", "1")
+        env.setdefault("G2E_Q4E_DRAFT16_MODE", "7")
+        env.setdefault("LOG_LEVEL_SYN_API", "6")
+        q4m_recipes = DATA_DIR / "recipes-qwen4moe"
+        q4m_recipes.mkdir(parents=True, exist_ok=True)
+        env["G2E_RECIPE_CACHE"] = os.environ.get("G2E_Q4M_RECIPE_CACHE", str(q4m_recipes))
+        shm = pathlib.Path("/dev/shm/g2e")
+        pack = lambda env_name, *names: os.environ.get(env_name) or pick_existing(
+            *[d / n for n in names for d in (shm, PACKS_DIR)])
+        shm_model_dir = shm / "Qwen4-35B-A3B-FP8"
+        q4m_model_dir = os.environ.get("G2E_Q4M_MODEL_DIR") or pick_existing(
+            shm_model_dir if (shm_model_dir / "config.json").is_file() else "",
+            MODELS_DIR / "Qwen4-35B-A3B-FP8",
+        )
+        cmd = [
+            bin_path,
+            "--model-dir", q4m_model_dir,
+            "--target-pack", pack("G2E_Q4M_TARGET_PACK", "qwen4-35b-a3b-fp8.g2w"),
+            "--served-model-name", "qwen4-35b-a3b",
+            "--host", "0.0.0.0",
+            "--port", port,
+            "--max-model-len", os.environ.get("G2E_Q4M_MAX_MODEL_LEN", "1048576"),
+            "--slots", os.environ.get("G2E_Q4M_SLOTS", "8"),
+            "--kv-cache-gib", "0",
+            "--reasoning-parser", "qwen3",
+            "--spec-mode", os.environ.get("G2E_Q4M_SPEC_MODE", "auto"),
+            "--mtp-k", os.environ.get("G2E_Q4M_MTP_K", "3"),
+        ]
+        vpath = pack("G2E_Q4M_VISION_PACK", "qwen4-35b-a3b-vision.g2w")
+        if os.path.exists(vpath):
+            cmd.extend(["--vision-pack", vpath])
+        if os.environ.get("G2E_Q4M_SPEC_MODE", "auto") not in ("mtp", "off"):
+            dpath = pack("G2E_Q4M_DRAFT_PACK", "qwen4-35b-a3b-dflash2.g2w")
+            if os.path.exists(dpath):
+                cmd.extend(["--draft-pack", dpath])
+    elif engine_id == "qwen4exp":
+        env["G2E_PREFIX_CACHE_GB"] = str(get_prefix_cache_gb())
+        env.setdefault("G2E_PLE_PRELOAD", "1")
+        q4e_recipes = DATA_DIR / "recipes-qwen4exp"
+        q4e_recipes.mkdir(parents=True, exist_ok=True)
+        env["G2E_RECIPE_CACHE"] = os.environ.get("G2E_Q4E_RECIPE_CACHE", str(q4e_recipes))
+        shm = pathlib.Path("/dev/shm/g2e")
+        pack = lambda env_name, *names: os.environ.get(env_name) or pick_existing(
+            *[d / n for n in names for d in (shm, PACKS_DIR)])
+        cmd = [
+            bin_path,
+            "--model-dir", os.environ.get("G2E_Q4E_MODEL_DIR", str(MODELS_DIR / "qwen3.8-flash-next-abliterated-nvfp4")),
+            "--target-pack", pack("G2E_Q4E_TARGET_PACK", "qwen3.8-flash-next-nvfp4.g2w"),
+            "--served-model-name", "qwen3.8-flash-next",
+            "--host", "0.0.0.0",
+            "--port", port,
+            "--max-model-len", os.environ.get("G2E_Q4E_MAX_MODEL_LEN", "262144"),
+            "--slots", os.environ.get("G2E_Q4E_SLOTS", "2"),
+            "--kv-cache-gib", "0",
+            "--reasoning-parser", "qwen3",
+        ]
+        vpath = pack("G2E_Q4E_VISION_PACK", "qwen3.8-flash-next-vision.g2w")
+        if os.path.exists(vpath):
+            cmd.extend(["--vision-pack", vpath])
+        if not os.environ.get("G2E_Q4E_NO_SPEC"):
+            dpath = pack("G2E_Q4E_DRAFT_PACK", "qwen3.8-flash-next-dflash2.g2w")
+            if os.path.exists(dpath):
+                cmd.extend(["--draft-pack", dpath])
     elif engine_id == "inkling":
         # Inkling's Direct engine: its own SCAL config (two plan lanes, the whole SRAM) and the engine switches
         ink_scal = str(REPO_DIR / "tools/scal-g2e-ink.json")
         env["SCAL_CONFIG_FILE_PATH"] = ink_scal
         env["SCAL_CFG_FILE_PATH"] = ink_scal
+        env["G2E_INK_SNAPSHOT_GB"] = str(get_prefix_cache_gb())
         for k, v in (("G2E_INK_DIRECT", "15"), ("G2E_INK_DIRECT_SRAM", "1"), ("G2E_INK_DPREFILL", "15"),
                      ("G2E_INK_BF16_CACHE", "auto")):
             env.setdefault(k, v)
@@ -1285,6 +1413,10 @@ class TelemetryStore:
             "decode_tps": live_dec_tps,
             "prefill_tps": live_pre_tps,
         }
+        host_total_gib = float(host.get("mem_total_gib") or 128.0)
+        pc_max_gib = max(64, int(host_total_gib * 0.80) // 8 * 8)
+        pc_cfg_gib = get_prefix_cache_gb()
+        pc_live_budget = pc.get("host_budget_gib")
         with self.lock:
             self.history.append(point)
             self.logs = logs
@@ -1300,6 +1432,14 @@ class TelemetryStore:
                 "container": cinfo,
                 "banner": banner,
                 "gallery_count": GALLERY.count(),
+                "prefix_cache_cfg": {
+                    "configured_gib": pc_cfg_gib,
+                    "live_budget_gib": round(float(pc_live_budget), 1) if pc_live_budget is not None else None,
+                    "host_gib": round(float(pc.get("host_gib", 0.0)), 2),
+                    "spare_pinned_gib": round(float(pc.get("spare_pinned_gib", 0.0)), 2),
+                    "max_gib": pc_max_gib,
+                    "live_supported": eng["mode"] in CHAT_ENGINES and eng["healthy"],
+                },
             }
 
     def snapshot(self):
@@ -1344,7 +1484,7 @@ def stream_chat_events(messages: list, max_tokens: int, temperature: float, enab
     eid = active_chat_engine()
     llm_url = f"http://127.0.0.1:{ENGINE_SPECS[eid]['port']}"
     payload = {
-        "model": "inkling-2-mini" if eid == "inkling" else "qwen3.8-27b",
+        "model": "inkling-2-mini" if eid == "inkling" else ("qwen4-35b-a3b" if eid == "qwen4moe" else ("qwen3.8-flash-next" if eid == "qwen4exp" else "qwen3.8-27b")),
         "messages": messages,
         "max_tokens": max(1, min(int(max_tokens), 8192)),
         "temperature": max(0.0, min(float(temperature), 2.0)),
@@ -1357,6 +1497,9 @@ def stream_chat_events(messages: list, max_tokens: int, temperature: float, enab
             payload["reasoning_effort"] = "none"
     else:
         payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
+        if payload["temperature"] > 0.0:
+            payload["top_p"] = 0.95
+            payload["top_k"] = 20
     req = urllib.request.Request(
         f"{llm_url}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -1573,6 +1716,45 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/engine/stop":
             ok, msg = MANAGER.stop_async()
             return self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+
+        if p == "/api/prefix_cache":
+            try:
+                req = self._read_json(65536)
+                val = req.get("host_gib")
+                if not isinstance(val, (int, float)):
+                    raise ValueError("host_gib must be a number")
+                host_total = float((STORE.snapshot().get("host") or {}).get("mem_total_gib") or 256.0)
+                max_gb = max(64.0, float(int(host_total * 0.85) // 8 * 8))
+                gb = set_prefix_cache_gb(max(0.0, min(max_gb, float(val))))
+                applied_live = False
+                live_resp = {}
+                for eid in CHAT_ENGINES:
+                    base = f"http://127.0.0.1:{ENGINE_SPECS[eid]['port']}"
+                    try:
+                        if http_status(f"{base}/health", timeout=0.8) != 200:
+                            continue
+                    except Exception:
+                        continue
+                    try:
+                        _, live_resp = post_json_req(f"{base}/v1/prefix_cache", {"host_gib": gb}, timeout=60.0)
+                        applied_live = bool(live_resp.get("ok", True))
+                        break
+                    except Exception as e:
+                        return self._send_json(502, {"ok": False, "error": f"live resize failed: {e}", "configured_gib": gb})
+                try:
+                    STORE.poll_once()
+                except Exception:
+                    pass
+                return self._send_json(200, {
+                    "ok": True,
+                    "applied_live": applied_live,
+                    "configured_gib": gb,
+                    "host_budget_gib": live_resp.get("host_budget_gib", gb),
+                    "host_gib": live_resp.get("host_gib"),
+                    "spare_pinned_gib": live_resp.get("spare_pinned_gib"),
+                })
+            except Exception as e:
+                return self._send_json(400, {"ok": False, "error": str(e)})
 
         if p in ("/api/chat/stream", "/api/probe", "/api/probe/stream"):
             return self._handle_chat(p)

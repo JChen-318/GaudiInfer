@@ -9,6 +9,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace g2e {
@@ -64,6 +65,8 @@ public:
     uint32_t set_stage(uint32_t stage_idx, std::span<const DirectMmeJob> jobs,
                        bool has_wait, uint32_t wait_target, uint32_t fence_id, uint32_t sig_sob_abs);
     void upload();
+    // Upload dynamic MME ECBs PLUS extra host->device transfers (e.g. e_lists) in ONE SCAL PDMA batch!
+    void upload_with_extra(std::span<const std::tuple<const void*, uint64_t, uint32_t>> extra);
 
     uint32_t stage_credits(uint32_t stage_idx) const;
     size_t last_code_bytes() const;
@@ -196,7 +199,13 @@ public:
                       std::array<uint32_t, 5> grid_sizes, uint32_t split_dim, uint32_t tpcs = 24,
                       int wait_sob = -1, uint32_t wait_target = 0, int sig_sob = -1, uint32_t tpc_cmd = 0xf,
                       std::span<const int> tensor_patch_tags = {}, uint32_t split_base = 0,
-                      std::span<const int> srf_patch_tags = {});
+                      std::span<const int> srf_patch_tags = {}, uint32_t tpc_start = 0);
+
+    // Compact delta TPC re-launch for back-to-back dispatches of the exact same kernel/grid/SRFs/tensor shapes:
+    // rewrites ONLY the listed (tensor_idx, base_addr) pairs, m_so, tpc_cmd, and tpc_execute (~5x smaller QMAN ECB!).
+    // Requires a preceding full add_tpc_grid on all `tpcs` engines before this stage executes.
+    void add_tpc_grid_delta(std::span<const std::pair<uint32_t, uint64_t>> tensor_addrs, uint32_t tpcs,
+                            int wait_sob = -1, uint32_t wait_target = 0, int sig_sob = -1, uint32_t tpc_cmd = 0xf);
 
     // Convenience wrapper splitting `rows` across `tpcs` engines along tid_dim_1 (tid_dim_0 = 1).
     void add_tpc(uint64_t isa, std::span<const DirectTpcTensor> tensors, std::span<const uint32_t> srfs,

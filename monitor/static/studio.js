@@ -19,7 +19,7 @@ const I18N = {
     clear: '清空', refresh: '刷新', send: '发送', close_esc: '关闭 (Esc)', download: '下载', del: '删',
     need_llm_t: '对话模型当前未加载',
     need_llm_s: '单卡 Gaudi2 每次常驻一个模型，点击右侧按钮一键切换（/dev/shm 加载极速就绪）',
-    launch_llm: '一键启动 Qwen3.8-27B', launch_ink: '一键启动 Inkling-2-Mini',
+    launch_llm: '一键启动 Qwen3.8-27B', launch_q4e: '一键启动 Qwen3.8-Flash-Next', launch_ink: '一键启动 Inkling-2-Mini',
     need_q21_t: 'Qwen-Image-2.1-Turbo 当前未加载',
     need_q21_s: '1024² 文生图 2.3s、1–4 图编辑 4.2s（占用 22.6 GiB HBM）',
     launch_q21: '一键启动 Qwen 2.1 生图',
@@ -30,7 +30,7 @@ const I18N = {
     need_h3_s: '支持文生音视频（T2VA）、首帧生视频（I2VA）与首尾帧过渡（FL2VA），同步生成双声道音频',
     launch_h3: '一键启动 H3 视频',
 
-    chat_cfg_t: '对话设置', chat_cfg_s: 'Qwen3.8-27B / Inkling-2-Mini · 视觉多模态', chat_new: '新对话',
+    chat_cfg_t: '对话设置', chat_cfg_s: 'Qwen3.8-27B / Flash-Next / Inkling · 视觉多模态', chat_new: '新对话',
     chat_think: '开启深度思考 (Thinking)', chat_temp: '温度 Temp', chat_max: '最大输出',
     chat_sys: '系统提示词 (可选)', chat_sys_ph: '例如：你是一个专业视觉与代码助手，回答简洁直接。',
     quick_presets: '快捷提示', chat_add_img: '📎 图片', chat_add_img_tip: '上传图片给 27B 分析',
@@ -92,7 +92,11 @@ const I18N = {
     server_side: '服务端', hw_card_t: 'Gaudi2 加速器',
     ring_util: 'AIP 利用率', ring_pow: '整卡功耗', ring_temp: 'AIP 温度', ring_clk: 'SoC 频率',
     spec_hbm: 'HBM2E 已用', spec_pcie: 'PCIe 链路', spec_drv: '驱动版本', spec_rst: '硬重置',
-    cap_title: '资源与显存占用', host_ram: '宿主机内存',
+    cap_title: '资源与显存占用', host_ram: '宿主机内存', host_pc_lbl: '内存热 KV 缓存 (Host RAM)',
+    pc_off: '关', apply: '应用',
+    pc_applied_live: gb => gb > 0 ? `内存热 KV 缓存已实时调整为 ${gb} GiB` : '内存热 KV 缓存已实时关闭并释放',
+    pc_saved_next: gb => gb > 0 ? `已保存 ${gb} GiB（下次启动 LLM 时生效）` : '已保存为关闭（下次启动 LLM 时生效）',
+    pc_apply_fail: m => `热 KV 缓存调节失败：${m}`,
     tot_req: '累计请求/任务', tot_cpu: '宿主机 CPU', tot_shm: '/dev/shm 缓存', tot_gal: '画廊作品数',
     perf_title: '实时吞吐曲线', perf_sub: '近 5 分钟每秒实时采样', perf_live: '实时', kv_title: 'HBM 与缓存趋势',
     tab_reqs: '请求 / 任务明细', tab_logs: '引擎实时日志', tab_info: '系统信息',
@@ -105,6 +109,7 @@ const I18N = {
     waiting_data: '等待采样数据…', total_t: '总耗时', encode_t: '编码', frames_u: '帧',
     eng_hints: {
       llm: ['~33 GiB + 动态 KV', '~180–210 tok/s · 看图 + 思考'],
+      qwen4exp: ['~73 GiB + 动态 KV', 'NVFP4 512E MoE · 看图 + 思考 · 256K'],
       inkling: ['~28 GiB + 动态 KV', '~130–200 tok/s · 看图 + 思考 · 1M'],
       qwen21: ['22.6 GiB', '1024² 约 2.3s · 编辑约 4.2s'],
       h3_image: ['56.9 GiB', '2K 约 4.6s · 4K 16MP 约 22s'],
@@ -164,7 +169,7 @@ const I18N = {
     clear: 'Clear', refresh: 'Refresh', send: 'Send', close_esc: 'Close (Esc)', download: 'Download', del: 'Del',
     need_llm_t: 'No chat model is loaded',
     need_llm_s: 'Single Gaudi2 hosts one engine at a time. Click right to switch (fast load from /dev/shm).',
-    launch_llm: 'Launch Qwen3.8-27B', launch_ink: 'Launch Inkling-2-Mini',
+    launch_llm: 'Launch Qwen3.8-27B', launch_q4e: 'Launch Qwen3.8-Flash-Next', launch_ink: 'Launch Inkling-2-Mini',
     need_q21_t: 'Qwen-Image-2.1-Turbo is not loaded',
     need_q21_s: '1024² T2I in ~2.3s, 1–4 ref editing in ~4.2s (22.6 GiB HBM).',
     launch_q21: 'Launch Qwen 2.1 Image',
@@ -175,7 +180,7 @@ const I18N = {
     need_h3_s: 'Text-to-Video+Audio (T2VA), First-Frame (I2VA) & First/Last-Frame (FL2VA) with stereo audio.',
     launch_h3: 'Launch H3 Video',
 
-    chat_cfg_t: 'Chat Settings', chat_cfg_s: 'Qwen3.8-27B / Inkling-2-Mini · Multimodal Vision', chat_new: 'New Chat',
+    chat_cfg_t: 'Chat Settings', chat_cfg_s: 'Qwen3.8-27B / Flash-Next / Inkling · Multimodal Vision', chat_new: 'New Chat',
     chat_think: 'Enable Thinking', chat_temp: 'Temperature', chat_max: 'Max Tokens',
     chat_sys: 'System Prompt (Optional)', chat_sys_ph: 'e.g., You are a concise vision & coding assistant.',
     quick_presets: 'Quick Presets', chat_add_img: '📎 Image', chat_add_img_tip: 'Attach image(s) for 27B Vision',
@@ -237,7 +242,11 @@ const I18N = {
     server_side: 'Server', hw_card_t: 'Gaudi2 Accelerator',
     ring_util: 'AIP Util', ring_pow: 'Total Power', ring_temp: 'AIP Temp', ring_clk: 'SoC Clock',
     spec_hbm: 'HBM2E Used', spec_pcie: 'PCIe Link', spec_drv: 'Driver', spec_rst: 'Resets',
-    cap_title: 'Capacity & Memory', host_ram: 'Host RAM',
+    cap_title: 'Capacity & Memory', host_ram: 'Host RAM', host_pc_lbl: 'Host Hot KV Cache (RAM)',
+    pc_off: 'Off', apply: 'Apply',
+    pc_applied_live: gb => gb > 0 ? `Host hot KV cache resized live to ${gb} GiB` : 'Host hot KV cache disabled & freed live',
+    pc_saved_next: gb => gb > 0 ? `Saved ${gb} GiB (applies on next LLM start)` : 'Saved as Off (applies on next LLM start)',
+    pc_apply_fail: m => `Failed to resize hot KV cache: ${m}`,
     tot_req: 'Total Jobs', tot_cpu: 'Host CPU', tot_shm: '/dev/shm Cache', tot_gal: 'Gallery Items',
     perf_title: 'Live Throughput', perf_sub: 'Last 5 min real-time sampling', perf_live: 'Live', kv_title: 'HBM & Cache Trends',
     tab_reqs: 'Requests / Jobs', tab_logs: 'Live Engine Logs', tab_info: 'System Info',
@@ -249,6 +258,7 @@ const I18N = {
     waiting_data: 'Waiting for samples…', total_t: 'Total', encode_t: 'Encode', frames_u: 'f',
     eng_hints: {
       llm: ['~33 GiB + Dynamic KV', '~180–210 tok/s · Vision + Thinking'],
+      qwen4exp: ['~73 GiB + Dynamic KV', 'NVFP4 512E MoE · Vision + Thinking · 256K'],
       inkling: ['~28 GiB + Dynamic KV', '~130–200 tok/s · Vision + Thinking · 1M'],
       qwen21: ['22.6 GiB', '1024² ~2.3s · Edit ~4.2s'],
       h3_image: ['56.9 GiB', '2K ~4.6s · 4K 16MP ~22s'],
@@ -1236,7 +1246,7 @@ function renderMonitor(snap) {
   $('chModel').textContent = E.model || t('not_loaded');
   $('chEngine').textContent = mode === 'idle' ? `Gaudi2 ${t('idle')}` : `${E.url?.replace(/^https?:\/\//, '')} · Direct MME + SRAM`;
   $('hwSub').textContent = `Intel Gaudi2 ${hw.name || 'HL-225'}`;
-  const chatMode = mode === 'llm' || mode === 'inkling';
+  const chatMode = mode === 'llm' || mode === 'inkling' || mode === 'qwen4exp';
   $('chCtx').textContent = chatMode ? (E.max_model_len ? Math.round(E.max_model_len / 1024) + 'K' : '256K')
     : (st.completed != null ? (en ? `${st.completed} done` : `已完成 ${st.completed}`) : t('idle'));
   $('lastUpd').textContent = hms(snap.timestamp || Date.now() / 1000);
@@ -1344,7 +1354,7 @@ function renderMonitor(snap) {
 
     $('kl3').textContent = en ? 'Speculative Accept' : '投机接受效率'; $('ku3').textContent = en ? 'tok/rnd' : 'tok/轮';
     tween($('vSpec'), (liveDec && lv.tok_per_round > 0) ? lv.tok_per_round : last?.tok_per_round, 2);
-    $('bSpec').textContent = 'DSpine-b16';
+    $('bSpec').textContent = st.drafter || (mode === 'inkling' ? 'DSpark' : mode === 'qwen4exp' ? 'NVFP4' : 'DSpine-b16');
     $('mSpecAvg').textContent = fmt(avg(recent, r => r.tok_per_round), 2);
     $('mSpecRounds').textContent = last ? fmt(last.rounds) : '–';
     spark($('spSpec'), chron.map(r => r.tok_per_round), cssv('--indigo'));
@@ -1395,8 +1405,16 @@ function renderMonitor(snap) {
   const kvU = sl.kv_used_gib || 0, kvB = sl.kv_budget_gib || 0;
   $('mtKv').textContent = `${fmt(kvU, 1)} / ${fmt(kvB, 1)} GiB`;
   $('fKv').style.width = (kvB ? Math.min(100, kvU / kvB * 100) : 0) + '%';
-  $('mtPc').textContent = `${fmt(pc.host_gib || 0, 1)} GiB`;
-  $('fPc').style.width = Math.min(100, (pc.host_gib || 0) / 64 * 100) + '%';
+  const pcCfg = snap.prefix_cache_cfg || {};
+  const pcU = pc.host_gib || 0;
+  const pcSpare = pc.spare_pinned_gib || 0;
+  const pcB = pc.host_budget_gib != null ? pc.host_budget_gib : (pcCfg.live_budget_gib != null ? pcCfg.live_budget_gib : (pcCfg.configured_gib ?? 64));
+  const pcMax = pcCfg.max_gib || 192;
+  $('mtPc').textContent = pcB > 0
+    ? `${fmt(pcU, 1)} / ${fmt(pcB, 0)} GiB` + (pcSpare > 0.1 ? (en ? ` (+${fmt(pcSpare, 1)}G pin)` : ` (+${fmt(pcSpare, 1)}G 预锁)`) : '')
+    : (en ? 'Off (0 GiB)' : '已关闭 (0 GiB)');
+  $('fPc').style.width = (pcB > 0 ? Math.min(100, pcU / pcB * 100) : 0) + '%';
+  syncPrefixCtrl(pcB, pcMax);
   $('mtRam').textContent = `${fmt(host.mem_used_gib, 1)} / ${fmt(host.mem_total_gib, 1)} GiB`;
   $('fRam').style.width = (host.mem_total_gib ? Math.min(100, host.mem_used_gib / host.mem_total_gib * 100) : 0) + '%';
 
@@ -1467,6 +1485,62 @@ async function fetchLogs() {
     }).join('') : `<div class="ln dim"><span class="msg">${esc(t('no_logs'))}</span></div>`;
     if ($('lgAuto').checked) body.scrollTop = body.scrollHeight;
   } catch (e) {}
+}
+
+/* -------- Host Hot KV Prefix Cache Control -------- */
+let pcDirty = false, pcBusy = false;
+function highlightPcPresets(val) {
+  document.querySelectorAll('#pcPresets .chip').forEach(b => {
+    b.classList.toggle('on', Math.abs((+b.dataset.gb) - val) < 0.05);
+  });
+}
+function syncPrefixCtrl(budgetGb, maxGb) {
+  const rng = $('pcRange'), num = $('pcNum');
+  if (!rng || !num) return;
+  if (maxGb && +rng.max !== maxGb) { rng.max = maxGb; num.max = maxGb; }
+  if (!pcDirty && !pcBusy && document.activeElement !== rng && document.activeElement !== num) {
+    const v = Math.round(Math.max(0, Math.min(+rng.max, Number(budgetGb) || 0)));
+    rng.value = v;
+    num.value = v;
+    highlightPcPresets(v);
+  }
+}
+async function applyPrefixCache(gb) {
+  if (pcBusy) return;
+  const rng = $('pcRange'), num = $('pcNum'), btn = $('pcApply');
+  const maxGb = +rng.max || 192;
+  const val = Math.max(0, Math.min(maxGb, Number(gb)));
+  if (!Number.isFinite(val)) return;
+  rng.value = val; num.value = val; highlightPcPresets(val);
+  pcBusy = true;
+  if (btn) { btn.disabled = true; btn.textContent = '…'; }
+  try {
+    const r = await fetch('/api/prefix_cache', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host_gib: val }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    pcDirty = false;
+    const shown = Math.round((d.host_budget_gib ?? val) * 10) / 10;
+    toast(d.applied_live ? t('pc_applied_live')(shown) : t('pc_saved_next')(shown));
+    await fetchSnap();
+  } catch (e) {
+    toast(t('pc_apply_fail')(e.message || e));
+  } finally {
+    pcBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = t('apply'); }
+  }
+}
+if ($('pcRange') && $('pcNum')) {
+  $('pcRange').oninput = () => { pcDirty = true; $('pcNum').value = $('pcRange').value; highlightPcPresets(+$('pcRange').value); };
+  $('pcNum').oninput = () => { pcDirty = true; $('pcRange').value = $('pcNum').value; highlightPcPresets(+$('pcNum').value); };
+  $('pcNum').onkeydown = e => { if (e.key === 'Enter') applyPrefixCache(+$('pcNum').value); };
+  $('pcApply').onclick = () => applyPrefixCache(+$('pcNum').value);
+  document.querySelectorAll('#pcPresets .chip').forEach(b => {
+    b.onclick = () => { pcDirty = true; applyPrefixCache(+b.dataset.gb); };
+  });
 }
 
 /* -------- Polling & Theme -------- */

@@ -23,12 +23,14 @@ void main(tensor projected, tensor anchor_codes, tensor codes, float sqrt_c, flo
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
     const int width = get_dim_size(projected, 0);
+    const int B = get_dim_size(anchor_codes, 1);
+    const int T = get_dim_size(projected, 1) / B;
     const int tiles = width / 128;  // C=1024 -> 8 (multiple of 4)
     bfloat128 cached[16];
 
     for (int row = start[0]; row < end[0]; ++row) {
-        if ((row & 15) == 0) {
-            const int b = row >> 4;
+        const int b = row / T;
+        if (row == b * T) {
             for (int tile = 0; tile < tiles; tile += 4) {
                 const int c0 = tile * 128, c1 = c0 + 128, c2 = c0 + 256, c3 = c0 + 384;
                 int5 ac0 = {c0, b, 0, 0, 0}, ac1 = {c1, b, 0, 0, 0};

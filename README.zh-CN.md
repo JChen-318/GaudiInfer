@@ -10,7 +10,7 @@
 [![Language](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#编译)
 [![SDK](https://img.shields.io/badge/SynapseAI-1.24-6E40C9)](#环境要求)
 [![API](https://img.shields.io/badge/API-OpenAI%20%2F%20ComfyUI-10A37F)](#api)
-[![Models](https://img.shields.io/badge/models-Qwen3.8--27B%20%7C%20Qwen--Image--2.1%20%7C%20MiniMax--H3-FF6A00)](#模型准备)
+[![Models](https://img.shields.io/badge/models-Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next%20%7C%20Qwen3.8--27B%20%7C%20H3-FF6A00)](#模型准备)
 
 [English](README.md) · **简体中文**
 
@@ -18,13 +18,16 @@
 
 ---
 
-GaudiInfer（代码里叫 `g2e`）在**单张 Intel Gaudi2（96 GiB HBM2E）**上提供四套原生 C++ 推理引擎，直接调用 SynapseAI、自研 TPC-C 内核与 Direct MME/SRAM，推理路径零 PyTorch、零 Python：
+GaudiInfer（代码里叫 `g2e`）在**单张 Intel Gaudi2（96 GiB HBM2E）**上提供多套原生 C++ 大模型与多模态扩散推理引擎，直接调用 SynapseAI、自研 TPC-C 内核与 Direct MME/SRAM，推理路径零 PyTorch、零 Python：
 
-- **Qwen3.8-27B（FP8 + DSpine-b16 + Vision）** — 支持 262K 上下文、投机解码与连续批处理的 LLM/VLM 引擎（`g2e_server`）。
+- **Qwen4-35B-A3B-FP8（40L 256E top-8 MoE + Hybrid-4/8 MTP+DFlash2 + Vision）** — 支持最高 **1M（104.8 万）上下文**、Rolling-SRAM 稀疏 QSA prefill（256K 实测 `25.8K tok/s`、512K `24.6K tok/s`，Synapse 临时工作区仅 `352 MiB`，支持 1M + 512K 同驻 HBM）、100% 无损 Hybrid-4/8 联合草稿树投机解码（512–512K OpenAI 接口平均 ITL `13.1 ms`、`152–202 tok/s`，代码/数学推理最高 `270–377 tok/s`）与长 Prefill 5 秒 SSE `: keep-alive` 心跳保活（`g2e_server`）。
+- **Qwen3.8-Flash-Next（48L 512E top-10 NVFP4 MoE + Host-RAM PLE + DFlash2 + Vision）** — 支持最高 **256K 上下文**、原生 NVFP4 Rolling-SRAM MoE，prefill 峰值 `12.4K tok/s`，6 类全场景 512–128K 平均解码 `134.4 tok/s` 且至 128K 零衰减（`g2e_server`）。
+- **Qwen3.8-27B（FP8 + DSpeed / DSpine-b16 + Vision）** — 支持 262K 上下文、R=32 树形 / DSpine 投机解码与连续批处理的 LLM/VLM 引擎（`g2e_server`）。
+- **Inkling-2-Mini（循环式 NVFP4/MXFP8 MoE + DSpark + Vision）** — 支持最高 1M 上下文与可配置设备端 BF16 权重缓存（`g2e_server`，详见 [docs/inkling2.md](docs/inkling2.md)）。
 - **Qwen-Image-2.1-Turbo（FP8 DiT + BF16 VAE/VLM）** — 8 步极速文生图与 1–4 张参考图编辑（`g2e_qwen21_server`）。
 - **MiniMax-H3-Image（33.1B FP8 DiT + 2D VAE）** — 6 步 PDD 2K / 4K（16 MP）高清生图与 1–16 参考图编辑（`g2e_h3_image_server`）。
 - **MiniMax-H3 Video + 双声道音频（FP8 DiT + 3D VideoVAE + AudioVAE）** — 支持文生/图生/首尾帧音视频生成与热切换 4 步/8 步 Turbo LoRA（`g2e_h3_server`、`g2e_h3_cli`）。
-- **GaudiInfer Studio & Monitor 一体化工作台（`:8002`）** — 中英双语界面，集成实时 Gaudi2 硬件监控、单卡一键切换四模型、持久化作品画廊与跨模型接力。
+- **GaudiInfer Studio & Monitor 一体化工作台（`:8002`）** — 中英双语界面，集成实时 Gaudi2 硬件监控、在线热调 Host-RAM 前缀缓存预算、单卡一键切换多引擎、持久化作品画廊与跨模型接力。
 
 ## 亮点
 
@@ -38,6 +41,183 @@ GaudiInfer（代码里叫 `g2e`）在**单张 Intel Gaudi2（96 GiB HBM2E）**�
 | 🌐 **兼容 OpenAI 的服务** | `/v1/chat/completions` 和 `/v1/completions`，支持流式输出。C++ 实现的分词器和 Jinja 对话模板（与 HF 结果一致）、Qwen3 工具调用解析、可选的推理内容解析、带 `cached_tokens` 的用量统计，以及图片输入。 |
 
 ## 性能
+
+### Qwen4-35B-A3B-FP8（512 到 512K 阶梯实测，最高支持 1M 上下文）
+
+用 **[llm_speedtest](https://github.com/gengchaogit/llm_speedtest)** 在单张 Gaudi2 上通过 OpenAI 兼容接口实测（`qwen4-35b-a3b`，Hybrid-4/8 MTP+DFlash2 自适应联合草稿树 + Rolling-SRAM 稀疏 QSA prefill，并发 1，512 到 524,288 token 共 11 档长度）。**11 组全部成功。** 原始结果 CSV：[docs/benchmarks/qwen4-35b-a3b_llm_speedtest_512-512k.csv](docs/benchmarks/qwen4-35b-a3b_llm_speedtest_512-512k.csv)。
+
+| prefill 峰值 | 128K 首 token | 512K 首 token | 单路解码（512–512K） | 出字间隔（均值） |
+|:---:|:---:|:---:|:---:|:---:|
+| **25,830 tok/s**<br><sub>256K prompt</sub> | **5.26 s**<br><sub>25,656 tok/s</sub> | **22.28 s**<br><sub>24,560 tok/s</sub> | **179.5 tok/s**<br><sub>512–512K 区间 152.5–201.6</sub> | **13.1 ms**<br><sub>全区间仅 11.6–14.2 ms</sub> |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/q4m-prefill-dark.svg">
+  <img alt="Qwen4-35B-A3B prefill 吞吐（512 到 512K）" src="docs/images/q4m-prefill-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/q4m-decode-dark.svg">
+  <img alt="Qwen4-35B-A3B 解码吞吐（512 到 512K）" src="docs/images/q4m-decode-light.svg" width="760">
+</picture>
+
+- **超长上下文 Prefill 几乎不掉速**：Rolling-SRAM QSA 索引 + 零标量扫描 VPU 128-bit 掩码 BF16 分块筛选在 HTTP 端到端 64K–512K 区间稳定保持 **24.2K–25.8K tok/s**，同时 Synapse QSA 工作区仅占 **352 MiB**，可在单卡 96 GiB HBM 中同时驻留 **1M + 512K** 槽位零驱逐，64K–1M Passkey 5/5 全部命中（1M 暖启 TTFT 约 `38.5 s`）。
+- **全区间超低出字延迟**：Hybrid-4/8 联合草稿树（MTP 根分支 + DFlash2 长链）在 512 到 512K 全区间将平均出字间隔稳控在 **11.6–14.2 ms**（512K 仍有 `152.5 tok/s`），在代码与数学推理场景下可达 **246–270 tok/s**（代码）与 **349–377 tok/s**（数学推理）。
+
+| prompt（token） | 首 token | 出字间隔 | prefill（tok/s） | 解码（tok/s） |
+|---:|---:|---:|---:|---:|
+| 512 | 499 ms | 12.14 ms | 1,039.53 | 198.32 |
+| 1,024 | 511 ms | 11.58 ms | 2,046.53 | 201.62 |
+| 2,048 | 538 ms | 13.06 ms | 3,876.15 | 193.86 |
+| 4,096 | 612 ms | 13.08 ms | 6,834.18 | 172.74 |
+| 8,192 | 749 ms | 13.36 ms | 11,231.15 | 181.24 |
+| 16,384 | 995 ms | 12.76 ms | 17,004.32 | 176.07 |
+| 32,768 | 1,621 ms | 12.82 ms | 21,381.08 | 161.13 |
+| 65,536 | 2,795 ms | 12.87 ms | 24,186.24 | 187.72 |
+| 131,072 | 5,258 ms | 13.53 ms | 25,655.62 | 177.76 |
+| 262,144 | 10.66 s | 14.24 ms | 25,829.67 | 171.98 |
+| 524,288 | 22.28 s | 14.23 ms | 24,559.69 | 152.48 |
+
+### Qwen3.8-Flash-Next（NVFP4 MoE + DFlash2，全场景 54 组实测）
+
+用 **[llm_speedtest](https://github.com/gengchaogit/llm_speedtest)** 的全场景顺序测试在单张 Gaudi2 上实测：`qwen3.8-flash-next`（48 层 512 专家 NVFP4 MoE + Host-RAM PLE + DFlash2 草稿模型），通过 OpenAI 兼容接口单并发顺序测试 6 类任务 × 9 种 prompt 长度（512 到 131,072 token）。**54 组全部成功。** 原始结果 CSV：[docs/benchmarks/qwen3.8-flash-next_llm_speedtest_54runs.csv](docs/benchmarks/qwen3.8-flash-next_llm_speedtest_54runs.csv)。
+
+| 单路解码 | 出字间隔（均值） | prefill 峰值 | 128K prompt 首 token |
+|:---:|:---:|:---:|:---:|
+| **134.4 tok/s**<br><sub>6 类任务平均，124–160（峰值 207）</sub> | **25.1 ms**<br><sub>各任务 24.8–25.5</sub> | **12,390 tok/s**<br><sub>32K prompt</sub> | **11.8 s**<br><sub>通用混合任务（11,276 tok/s）</sub> |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/q4e-prefill-dark.svg">
+  <img alt="Qwen3.8-Flash-Next prefill 吞吐随 prompt 长度的变化" src="docs/images/q4e-prefill-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/q4e-decode-workload-dark.svg">
+  <img alt="Qwen3.8-Flash-Next 各任务的解码吞吐" src="docs/images/q4e-decode-workload-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/q4e-decode-length-dark.svg">
+  <img alt="Qwen3.8-Flash-Next 解码吞吐随 prompt 长度的变化" src="docs/images/q4e-decode-length-light.svg" width="760">
+</picture>
+
+- **长上下文解码零衰减**：凭借稀疏 QSA 注意力与 Direct MME/SRAM 执行，解码中位数从 4K 到 **128K** 全程平稳维持在 **137.8–145.2 tok/s**（128K 中位数 **139.9 tok/s**）。
+- **长文本 Prefill 加速显著**：分块稀疏 QSA 在 16K–128K 稳定保持 **10.8K–12.0K tok/s**（32K 峰值 **12,390 tok/s**），128K 首 token 耗时仅 **11.8 s**（较 27B 稠密注意力快 **2.2 倍**）。
+
+**按任务**
+
+| 任务 | 解码（tok/s） | 相对通用混合 | 首 token 均值 | 出字间隔均值 |
+|---|---:|---:|---:|---:|
+| 通用混合 | 131.21 | 基准 | 2,585 ms | 25.04 ms |
+| 代码解码 | 125.50 | -4.4% | 2,659 ms | 24.82 ms |
+| 结构化 JSON | 160.49 | +22.3% | 2,663 ms | 25.47 ms |
+| 散文问答 | 133.88 | +2.0% | 3,509 ms | 25.46 ms |
+| 文档知识库 | 124.19 | -5.3% | 3,493 ms | 25.03 ms |
+| 数理逻辑 | 130.98 | -0.2% | 2,662 ms | 24.99 ms |
+
+**按 prompt 长度**（6 类任务的平均值；解码取中位数）
+
+| prompt（token） | 首 token | 出字间隔 | prefill（tok/s） | 解码（tok/s） |
+|---:|---:|---:|---:|---:|
+| 512 | 328 ms | 23.25 ms | 1,865 | 149.6 |
+| 1,024 | 407 ms | 22.79 ms | 3,190 | 113.0 |
+| 2,048 | 462 ms | 23.99 ms | 4,955 | 126.9 |
+| 4,096 | 690 ms | 24.23 ms | 6,984 | 137.8 |
+| 8,192 | 1,035 ms | 25.05 ms | 8,875 | 140.9 |
+| 16,384 | 1,654 ms | 25.21 ms | 10,754 | 145.2 |
+| 32,768 | 3,357 ms | 25.91 ms | 10,808 | 130.9 |
+| 65,536 | 5,786 ms | 27.28 ms | 11,971 | 137.8 |
+| 131,072 | 12.64 s | 28.48 ms | 10,931 | 139.9 |
+
+<details>
+<summary><b>全部 54 组结果（Qwen3.8-Flash-Next）</b></summary>
+
+**通用混合**
+
+| prompt | 首 token（ms） | 出字间隔（ms） | prefill（tok/s） | 解码（tok/s） |
+|---:|---:|---:|---:|---:|
+| 512 | 245.79 | 23.22 | 2,133.07 | 141.48 |
+| 1,024 | 221.56 | 23.67 | 4,771.00 | 145.36 |
+| 2,048 | 347.61 | 24.12 | 6,044.15 | 129.50 |
+| 4,096 | 443.07 | 24.57 | 9,527.58 | 129.34 |
+| 8,192 | 788.18 | 24.97 | 10,530.92 | 129.39 |
+| 16,384 | 1353.78 | 25.28 | 12,358.75 | 119.84 |
+| 32,768 | 2697.20 | 24.92 | 12,390.30 | 125.71 |
+| 65,536 | 5380.73 | 26.82 | 12,378.06 | 114.00 |
+| 131,072 | 11783.44 | 27.76 | 11,276.41 | 146.27 |
+
+**代码解码**
+
+| prompt | 首 token（ms） | 出字间隔（ms） | prefill（tok/s） | 解码（tok/s） |
+|---:|---:|---:|---:|---:|
+| 512 | 332.03 | 22.42 | 1,703.22 | 104.15 |
+| 1,024 | 298.98 | 23.39 | 3,653.02 | 129.77 |
+| 2,048 | 437.80 | 24.11 | 4,875.71 | 124.36 |
+| 4,096 | 550.42 | 22.82 | 7,679.03 | 81.28 |
+| 8,192 | 871.57 | 23.69 | 9,641.76 | 125.66 |
+| 16,384 | 1448.19 | 25.50 | 11,608.92 | 144.66 |
+| 32,768 | 2813.18 | 25.93 | 11,995.63 | 157.38 |
+| 65,536 | 5420.85 | 27.73 | 12,303.82 | 136.53 |
+| 131,072 | 11755.35 | 27.76 | 11,308.98 | 125.72 |
+
+**结构化 JSON**
+
+| prompt | 首 token（ms） | 出字间隔（ms） | prefill（tok/s） | 解码（tok/s） |
+|---:|---:|---:|---:|---:|
+| 512 | 302.36 | 24.09 | 2,011.69 | 207.04 |
+| 1,024 | 363.81 | 22.25 | 3,459.35 | 119.88 |
+| 2,048 | 439.19 | 24.64 | 4,861.48 | 142.18 |
+| 4,096 | 532.89 | 24.85 | 7,971.18 | 205.78 |
+| 8,192 | 894.53 | 25.76 | 9,418.90 | 181.58 |
+| 16,384 | 1448.62 | 24.78 | 11,636.11 | 145.81 |
+| 32,768 | 2796.38 | 26.41 | 12,000.12 | 136.12 |
+| 65,536 | 5437.92 | 27.80 | 12,268.85 | 148.44 |
+| 131,072 | 11752.79 | 28.64 | 11,263.20 | 157.55 |
+
+**散文问答**
+
+| prompt | 首 token（ms） | 出字间隔（ms） | prefill（tok/s） | 解码（tok/s） |
+|---:|---:|---:|---:|---:|
+| 512 | 384.44 | 23.32 | 1,721.41 | 157.79 |
+| 1,024 | 669.12 | 22.33 | 1,778.10 | 106.17 |
+| 2,048 | 555.19 | 24.34 | 4,329.25 | 129.50 |
+| 4,096 | 1121.13 | 24.62 | 4,217.22 | 146.29 |
+| 8,192 | 1182.74 | 25.39 | 7,924.73 | 161.17 |
+| 16,384 | 2199.86 | 26.24 | 8,524.28 | 159.47 |
+| 32,768 | 4736.56 | 25.96 | 7,897.69 | 107.43 |
+| 65,536 | 6367.19 | 27.10 | 11,825.08 | 139.14 |
+| 131,072 | 14363.15 | 29.80 | 10,400.62 | 97.99 |
+
+**文档知识库**
+
+| prompt | 首 token（ms） | 出字间隔（ms） | prefill（tok/s） | 解码（tok/s） |
+|---:|---:|---:|---:|---:|
+| 512 | 398.56 | 23.96 | 1,605.20 | 168.18 |
+| 1,024 | 522.74 | 23.18 | 2,496.82 | 97.46 |
+| 2,048 | 603.39 | 23.87 | 4,092.33 | 120.67 |
+| 4,096 | 905.47 | 24.94 | 5,284.32 | 153.99 |
+| 8,192 | 1651.12 | 25.32 | 5,433.07 | 118.68 |
+| 16,384 | 1965.10 | 24.22 | 9,193.72 | 125.87 |
+| 32,768 | 4362.14 | 25.49 | 8,245.94 | 102.76 |
+| 65,536 | 6601.63 | 26.24 | 10,844.22 | 96.58 |
+| 131,072 | 14427.69 | 28.01 | 9,975.96 | 133.53 |
+
+**数理逻辑**
+
+| prompt | 首 token（ms） | 出字间隔（ms） | prefill（tok/s） | 解码（tok/s） |
+|---:|---:|---:|---:|---:|
+| 512 | 301.88 | 22.47 | 2,015.26 | 99.93 |
+| 1,024 | 364.00 | 21.92 | 2,983.23 | 102.48 |
+| 2,048 | 387.54 | 22.86 | 5,528.05 | 102.54 |
+| 4,096 | 587.17 | 23.61 | 7,225.07 | 80.78 |
+| 8,192 | 823.83 | 25.15 | 10,300.94 | 152.46 |
+| 16,384 | 1509.50 | 25.22 | 11,202.89 | 148.91 |
+| 32,768 | 2734.12 | 26.77 | 12,319.34 | 178.46 |
+| 65,536 | 5509.07 | 27.97 | 12,207.22 | 145.32 |
+| 131,072 | 11743.05 | 28.92 | 11,360.39 | 167.97 |
+
+</details>
+
+### Qwen3.8-27B（FP8 + DSpine-b16，全场景 54 组实测）
 
 用 **[llm_speedtest](https://github.com/gengchaogit/llm_speedtest)** 的全场景顺序测试，在一张 Gaudi2 上实测：Qwen3.8-27B FP8 加 DSpine-b16 草稿模型，通过 OpenAI 兼容 API 一次跑一个请求，6 类任务 × 9 种 prompt 长度（512 到 131,072 token）。**54 组全部成功。**
 
@@ -205,14 +385,14 @@ GaudiInfer（代码里叫 `g2e`）在**单张 Intel Gaudi2（96 GiB HBM2E）**�
 
 ### 一体化创作工作台与实时监控 WebUI
 
-纯 Python 3 标准库实现（零 pip 依赖，`monitor/server.py`，端口 `8002`），整合全部四个引擎与实时 `hl-smi` 硬件遥测：
+纯 Python 3 标准库实现（零 pip 依赖，`monitor/server.py`，端口 `8002`），整合全部 LLM/VLM 与多模态生成引擎以及实时 `hl-smi` 硬件遥测：
 
 ```bash
 ./monitor/studio_ctl.sh start   # 浏览器访问 http://<host>:8002
 ```
 
-- **默认打开即硬件监控**：实时展示 Gaudi2 AIP 利用率、HBM、54V+12V 总功耗、温度、SoC 频率、吞吐折线图、引擎日志，以及监控页顶部的单卡四模型一键切换条。
-- **多模态创作工作区**：内置 27B 对话/看图、Qwen-Image-2.1 生图与编辑、MiniMax-H3-Image 2K/4K 多图编辑、MiniMax-H3 音视频生成与持久化作品画廊，支持一键跨模型接力（生图 → 编辑 / 首帧生成视频 / 27B 看图分析）。
+- **默认打开即硬件监控**：实时展示 Gaudi2 AIP 利用率、HBM、54V+12V 总功耗、温度、SoC 频率、吞吐折线图、Host-RAM 前缀缓存实时预算调节、引擎日志，以及监控页顶部的单卡模型一键切换条。
+- **多模态创作工作区**：内置 Qwen4 / Qwen3.8 / Inkling-2-Mini 对话与看图、Qwen-Image-2.1 生图与编辑、MiniMax-H3-Image 2K/4K 多图编辑、MiniMax-H3 音视频生成与持久化作品画廊，支持一键跨模型接力（生图 → 编辑 / 首帧生成视频 / VLM 看图分析）。
 - **中英文双语与明暗主题**：顶部栏一键切换 **`中 / EN`** 与浅色/深色主题。
 
 ## 架构
@@ -263,14 +443,20 @@ cmake --build build
 先把模型转换成 `.g2w` 权重包，只需要做一次：
 
 ```bash
-# 目标模型：Qwen3.8-27B FP8（128x128 块缩放转成按行缩放，合并投影矩阵）
-python3 tools/convert_qwen35.py  /models/qwen3.8-27b-fp8  packs/qwen3.8-27b.g2w
+# Qwen4-35B-A3B-FP8（40L MoE，1M 上下文）+ DFlash2 + Vision
+python3 tools/convert_qwen4_moe.py      /models/Qwen4-35B-A3B-FP8          packs/qwen4-35b-a3b-fp8.g2w
+python3 tools/convert_qwen4_dflash2.py  /models/Qwen4-35B-A3B-DFlash2      packs/qwen4-35b-a3b-dflash2.g2w
+python3 tools/convert_vision.py         /models/Qwen4-35B-A3B-FP8          packs/qwen4-35b-a3b-vision.g2w
 
-# 投机草稿模型：DSpine-b16（BF16）
+# Qwen3.8-Flash-Next（48L NVFP4 MoE，256K 上下文）+ DFlash2 + Vision
+python3 tools/convert_qwen4_exp.py      /models/qwen3.8-flash-next-nvfp4   packs/qwen3.8-flash-next-nvfp4.g2w
+python3 tools/convert_qwen4_dflash2.py  /models/qwen3.8-flash-next-dflash2 packs/qwen3.8-flash-next-dflash2.g2w
+
+# Qwen3.8-27B FP8 + DSpeed / DSpine-b16 + Vision
+python3 tools/convert_qwen35.py  /models/qwen3.8-27b-fp8         packs/qwen3.8-27b.g2w
+python3 tools/convert_dspeed.py  /models/qwen3.8-27b-dspeed      packs/qwen3.8-dspeed.g2w
 python3 tools/convert_dspine.py  /models/qwen3.8-27b-dspine-b16  packs/dspine-b16.g2w
-
-# 可选：视觉编码器，用于图片输入
-python3 tools/convert_vision.py  /models/qwen3.8-27b-fp8  packs/vision.g2w
+python3 tools/convert_vision.py  /models/qwen3.8-27b-fp8         packs/vision.g2w
 ```
 
 把权重包放在内存盘上（比如 `/dev/shm`），服务器启动可以缩短到约 30 秒。
@@ -283,6 +469,17 @@ python3 tools/convert_vision.py  /models/qwen3.8-27b-fp8  packs/vision.g2w
 ## 运行
 
 ```bash
+# Qwen4-35B-A3B-FP8（1M 上下文，Hybrid-4/8 MTP+DFlash2 自动投机）
+sudo ./build/g2e_server \
+    --model-dir    /models/Qwen4-35B-A3B-FP8 \
+    --target-pack  packs/qwen4-35b-a3b-fp8.g2w \
+    --draft-pack   packs/qwen4-35b-a3b-dflash2.g2w \
+    --vision-pack  packs/qwen4-35b-a3b-vision.g2w \
+    --served-model-name qwen4-35b-a3b \
+    --port 8000 --max-model-len 1048576 --slots 8 \
+    --spec-mode auto --reasoning-parser qwen3
+
+# Qwen3.8-27B FP8（262K 上下文，DSpeed / DSpine 投机）
 sudo ./build/g2e_server \
     --model-dir    /models/qwen3.8-27b-fp8 \
     --target-pack  packs/qwen3.8-27b.g2w \
@@ -308,10 +505,10 @@ docker compose up -d
 
 | 参数 | 默认值 | 含义 |
 |---|---|---|
-| `--max-model-len` | 32768 | prompt 加生成的最大长度（最大 262144） |
+| `--max-model-len` | 32768 | prompt 加生成的最大长度（Qwen4-35B-A3B / Inkling-2-Mini 最高 1048576；Qwen3.8-27B / Qwen3.8-Flash-Next 最高 262144） |
 | `--slots` | 8 | 同时驻留的请求数 |
 | `--kv-cache-gib` | 0（自动） | 所有槽位共享的 KV 预算 |
-| `--draft-pack` | 无 | 开启 DSpine 投机解码 |
+| `--draft-pack` | 无 | 开启 DFlash2 / DSpeed / DSpine / DSpark 投机解码 |
 | `--vision-pack` | 无 | 开启图片输入（`data:` URL） |
 | `--reasoning-parser` | 无 | `qwen3`：把 `<think>` 内容拆到 `reasoning_content` |
 | `--api-key` | 无 | 要求请求带 `Authorization: Bearer <key>` |
@@ -348,12 +545,14 @@ curl http://localhost:8000/v1/chat/completions -H 'Content-Type: application/jso
 ## 目录结构
 
 ```
-apps/                 g2e_server（27B LLM/VLM）、g2e_qwen21_server、g2e_h3_image_server、
-                      g2e_h3_server、g2e_h3_cli
-include/g2e/, src/    核心 SynapseAI + Direct MME/SRAM 引擎（Qwen3.8-27B + GDN + DSpine、
+apps/                 g2e_server（Qwen4-35B-A3B / Qwen3.8-Flash-Next / Qwen3.8-27B / Inkling-2-Mini）、
+                      g2e_qwen21_server、g2e_h3_image_server、g2e_h3_server、g2e_h3_cli
+include/g2e/, src/    核心 SynapseAI + Direct MME/SRAM 引擎（Qwen4 MoE + Rolling-SRAM QSA + Hybrid-4/8、
+                      Qwen3.8-Flash-Next NVFP4 MoE、Qwen3.8-27B + GDN + DSpeed/DSpine、Inkling-2-Mini + DSpark、
                       Qwen-Image-2.1、MiniMax-H3-Image、MiniMax-H3 音视频）
-tpc/flashinfer_gaudi/ 自研 TPC-C 内核（GDN、融合归一化量化、Softmax、H3 AdaLN/RoPE/DirectAttn）
+tpc/flashinfer_gaudi/ 自研 TPC-C 内核（GDN、QSA、MoE FP8/NVFP4/MXFP8、融合归一化量化、Softmax、H3 AdaLN/RoPE/DirectAttn）
 monitor/              GaudiInfer Studio & Monitor 一体化工作台（中英双语、零 pip 依赖）
+docs/                 实测原始 CSV（docs/benchmarks/）、SVG 图表（docs/images/）、模型说明文档
 tools/                权重转换（生成 .g2w 权重包）、MME 描述符与启动脚本
 third_party/          cpp-httplib、nlohmann/json、stb_image、llama.cpp 的 unicode 和 jinja（随仓库附带）
 ```
@@ -362,12 +561,15 @@ third_party/          cpp-httplib、nlohmann/json、stb_image、llama.cpp 的 un
 
 GaudiInfer 仍在积极开发中，面向单卡 Gaudi2 部署。
 
-- [x] Qwen3.8-27B FP8 目标模型、DSpine 投机解码（贪心和采样）、262K 上下文、连续批处理、前缀缓存、图片输入、可选 FP8 KV 缓存
+- [x] Qwen4-35B-A3B-FP8（1M 上下文、Rolling-SRAM QSA prefill `25.8K tok/s`、Hybrid-4/8 MTP+DFlash2 无损联合树投机、`352 MiB` QSA 工作区、5s SSE 保活）
+- [x] Qwen3.8-Flash-Next（48L 512E NVFP4 MoE + Host-RAM PLE + DFlash2，`12.4K tok/s` prefill，至 128K 解码零衰减 `134–140 tok/s`）
+- [x] Qwen3.8-27B FP8 目标模型、DSpeed（R=32 树形验证）与 DSpine 投机解码（贪心和采样）、262K 上下文、连续批处理、前缀缓存、图片输入、可选 FP8 KV 缓存
+- [x] Inkling-2-Mini 循环式 NVFP4/MXFP8 MoE + DSpark + 1M 上下文
 - [x] 融合的长上下文注意力（Direct MME + SRAM 引擎，分数和概率留在 SRAM）
 - [x] 原生 MiniMax-H3 音视频引擎（DirectH3Attn、流式 VideoVAE、热切换 4/8 步 Turbo LoRA、首尾帧 FL2VA）
 - [x] 原生 Qwen-Image-2.1-Turbo（1024² 2.34 s）与 MiniMax-H3-Image（2K 4.67 s、4K 16 MP 22.4 s）
-- [x] 一体化中英双语 Studio & Monitor WebUI（单卡引擎切换 + 实时硬件监控 + 作品画廊）
-- [ ] 树形投机（每轮多条草稿分支）
+- [x] 一体化中英双语 Studio & Monitor WebUI（单卡引擎切换 + 实时硬件监控 + Host-RAM 前缀缓存热调 + 作品画廊）
+- [x] 树形投机解码（Hybrid-4/8 MTP+DFlash2 联合树、DFlash2 0Tr-FGCB-Tree、DSpeed R=32 树形验证）
 - [ ] 8 路合计解码 ≥ 1000 tok/s
 
 ## 致谢

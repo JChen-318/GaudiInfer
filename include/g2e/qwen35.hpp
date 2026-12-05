@@ -64,6 +64,7 @@ public:
     void clear_pending() {
         if (pending_T_ && pending_total_) --pending_total_;
         pending_T_ = 0;
+        pending_tree_ = false;
     }
     // Prefix cache support (g2e/prefix_cache.hpp). All copies are queued on the model's stream (ordered with the
     // forwards); host buffers must stay alive until the stream passed them.
@@ -133,6 +134,16 @@ public:
         std::vector<float> max, sum;  // [T]
     };
     VerifyTop verify_topk(std::span<const int32_t> tokens, float inv_temp, const std::function<void()>& launched = {});
+    // Arbitrary-tree speculative verification (DSpeed FGCB-Tree32): read-only on KV caches, GDN ssm & conv states!
+    // `tokens` [32], `meta_i32` [7 * 32] (depths, w0, w1, w2, dfs_order, load_slot, save_slot), `anc_mask` [32 * 32]
+    // (0.0f visible, -1e30f masked). Call accept_tree(acc_nodes) afterwards to commit the accepted path in 1 launch.
+    static constexpr uint32_t kTreeMaxT = 32;
+    std::vector<int32_t> verify_tree(std::span<const int32_t> tokens, std::span<const int32_t> meta_i32,
+                                     std::span<const float> anc_mask, const std::function<void()>& launched = {});
+    VerifyTop verify_tree_topk(std::span<const int32_t> tokens, std::span<const int32_t> meta_i32,
+                               std::span<const float> anc_mask, float inv_temp,
+                               const std::function<void()>& launched = {});
+    void accept_tree(std::span<const int32_t> acc_nodes);
     // Whole prompt: chunks of 64 tokens, then the remainder as 32/16/8/4/2/1-token pieces. Returns the last logits.
     // `on_chunk(pos, n)` runs after every chunk (the captured features of those n rows are in features()).
     // Build (or load from the recipe cache) every recipe a request up to max_context can need: prefill pieces,
@@ -193,6 +204,9 @@ private:
     TensorId kv_pv(Ops& o, TensorId p, TensorId vc3, const std::string& name);     // P [NC,R,C] x V [NC,C,D] -> F32 (x128 if FP8)
     Recipe& verify_head_recipe(uint32_t T);
     Recipe& verify_topk_recipe(uint32_t T);
+    Recipe& verify_topk_fast_recipe(uint32_t T);
+    VerifyTop decode_topk64_cert(const uint8_t* base, uint32_t T, float inv_temp, const DeviceBuffer& logits_buf);
+    void ensure_vtop_logits(uint32_t T);
     Recipe& capture_recipe(uint32_t T);
     Recipe& embed_recipe(uint32_t T);
     bool spec_wy(uint32_t T) const;
@@ -208,7 +222,7 @@ private:
     // + one Sb-independent tail+MLP recipe, keeping SDPA tiles inside 48 MiB SRAM (~1.55x faster at 65K-262K).
     bool fp8_chunked(uint32_t T, uint32_t Sb) const;
     Recipe& attn_fp8_chunk_recipe(uint32_t T, uint32_t C, bool is_first);
-    Recipe& attn_post_chunked_tail_recipe(uint32_t T);
+    Recipe& attn_post_chunked_tail_recipe(uint32_t T, uint32_t W = 0);
     void ensure_fp8_chunk_bufs();
     // batched verification (verify_batch): B slots x kSpecMaxT rows
     Recipe& gdn_batch_recipe(uint32_t B, uint32_t T);
@@ -237,6 +251,21 @@ private:
     uint32_t gdn_chunk() const;
     void run_layers(std::span<const int32_t> tokens, bool spec, std::vector<std::vector<uint16_t>>* dump,
                     uint32_t valid_n = 0);
+    // Arbitrary-tree verify & 1-launch path commit (DSpeed FGCB-Tree32)
+    void ensure_tree_bufs();
+    Recipe& gdn_tree_recipe();
+    Recipe& attn_tree_pre_recipe();
+    Recipe& attn_tree_post_recipe(uint32_t Sb);
+    Recipe& tree_commit_recipe();
+    bool run_tree_layers(std::span<const int32_t> tokens, std::span<const int32_t> meta_i32,
+                         std::span<const float> anc_mask, int direct_head_mode = 0, float inv_temp = 1.0f);
+    struct TreeStashLayout { uint64_t base[4], size[4]; };  // 0=k, 1=ds, 2=g, 3=seq
+    TreeStashLayout tree_stash_layout() const;
+    static constexpr uint64_t kTreeMetaOff = 0, kTreeMaskOff = 1024, kTreeLastOff = 5120, kTreeRopeOff = 5248,
+                              kTreeAccPathOff = 5504, kTreeConvRowsOff = 5760, kTreePadIdxOff = 5888,
+                              kTreeTempOff = 6144, kTreeCtlBytes = 8192;
+    std::unique_ptr<DeviceBuffer> tree_ctl_, tree_kv_, tree_stash_;
+    bool pending_tree_ = false;
     // field-major stash: field f of GDN layer s at base[f] + s * size[f] (fields q, k, v, g, b, seq)
     struct StashLayout { uint64_t base[6], size[6]; };
     StashLayout stash_layout(uint32_t T, bool wy) const;  // wy: X = [k; q] in field 0 (the WY verification)  // scratch K/V rows of every attention layer -> caches
@@ -276,6 +305,7 @@ private:
         int64_t rope_delta = 0;
         uint32_t pending_T = 0, stash_b = 0;
         bool pending_wy = false;
+        bool pending_tree = false;
     };
     std::vector<Seq> seqs_;      // seqs_[active_slot_] is empty: its state is in the members
     uint32_t active_slot_ = 0;
@@ -291,6 +321,7 @@ private:
     std::unique_ptr<Recipe> head_;
     // kv_scratch_: [attention layers, 2, KV, T, D] new rows of this step; spec_*: verify stash and commit controls
     DeviceBuffer kv_scratch_, spec_stash_, spec_ctl_, argmax_, feats_, vtop_;
+    std::unique_ptr<DeviceBuffer> vtop_logits_;  // shared lazy [32, V] F32 buffer (DirectTreeHeadGreedy + fast Top-64 fallback)
     std::vector<uint32_t> capture_;
     uint32_t pending_T_ = 0;
     uint32_t stash_b_ = 0;        // stash / control region of the selected slot's pending verification
@@ -347,14 +378,19 @@ private:
     std::vector<std::unique_ptr<Event>> prof_ev_;
     struct DirectShared;
     struct DirectBatchState;
+    struct DirectTreeState;
     std::unique_ptr<DirectShared> direct_shared_;
     std::unique_ptr<DirectBatchState> direct_b8_;
     std::unique_ptr<DirectBatchState> direct_b1_;
+    std::unique_ptr<DirectTreeState> direct_tree_;
     mutable bool last_used_direct_b1_ = false;
+    mutable bool last_used_direct_tree_ = false;
+    mutable bool last_used_direct_tree_head_ = false;
     bool ensure_direct_shared(uint32_t nl);
     bool ensure_direct_plan(std::unique_ptr<DirectBatchState>& dst, uint32_t B, std::array<uint32_t, 8> slot_caps);
     bool ensure_direct_b8(std::array<uint32_t, 8> slot_caps);
     DirectBatchState* ensure_direct_b1(uint32_t cur_pos);
+    DirectTreeState* ensure_direct_tree();
     void clear_direct_attn_caches();
 };
 

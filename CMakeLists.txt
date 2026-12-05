@@ -13,7 +13,7 @@ find_package(Threads REQUIRED)
 # Custom TPC kernels (GDN decode/verify, fused norm+quant, ...), loaded through GC_KERNEL_PATH at runtime.
 add_subdirectory(tpc/flashinfer_gaudi)
 
-add_library(g2e_core STATIC src/runtime.cpp src/graph.cpp src/weights.cpp src/ops.cpp src/qwen35.cpp src/gdn.cpp src/dspine.cpp src/generator.cpp src/vision.cpp src/image.cpp src/prefix_cache.cpp src/direct_mme.cpp src/direct_gdn.cpp src/direct_attn.cpp src/h3_direct_attn.cpp src/h3_dit.cpp src/h3_text_encoder.cpp src/h3_video_vae.cpp src/h3_audio_vae.cpp src/qwen21_dit.cpp src/qwen21_vae.cpp src/inkling2.cpp src/inkling2_direct.cpp src/inkling2_dprefill.cpp src/inkling2_dspark.cpp src/inkling_vision.cpp)
+add_library(g2e_core STATIC src/runtime.cpp src/graph.cpp src/weights.cpp src/ops.cpp src/qwen35.cpp src/gdn.cpp src/dspine.cpp src/dspeed.cpp src/generator.cpp src/vision.cpp src/image.cpp src/prefix_cache.cpp src/direct_mme.cpp src/direct_gdn.cpp src/direct_attn.cpp src/direct_tree.cpp src/h3_direct_attn.cpp src/h3_dit.cpp src/h3_text_encoder.cpp src/h3_video_vae.cpp src/h3_audio_vae.cpp src/qwen21_dit.cpp src/qwen21_vae.cpp src/inkling2.cpp src/inkling2_direct.cpp src/inkling2_dprefill.cpp src/inkling2_dspark.cpp src/inkling_vision.cpp src/qwen4_exp.cpp src/qwen4_exp_direct.cpp src/qwen4_exp_verify8.cpp src/qwen4_exp_verify16.cpp src/qwen4_exp_dprefill.cpp src/qwen4_dflash2.cpp src/qwen4_moe.cpp src/qwen4_moe_direct.cpp src/qwen4_moe_verify.cpp src/qwen4_moe_mtp.cpp src/qwen4_moe_dprefill.cpp)
 target_include_directories(g2e_core PUBLIC include)
 target_include_directories(g2e_core SYSTEM PRIVATE third_party
     /usr/include/habanalabs /usr/include/drm /usr/include/libpng16

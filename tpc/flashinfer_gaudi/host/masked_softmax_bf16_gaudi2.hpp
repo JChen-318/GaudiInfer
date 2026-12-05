@@ -10,6 +10,13 @@ struct MaskedSoftmaxBf16Gaudi2 {
                                                  tpc_lib_api::HabanaKernelInstantiation* out);
 };
 
+// with a third output: the row maxima m [1, R] f32 (kernels/masked_softmax_bf16m_gaudi2.c)
+struct MaskedSoftmaxBf16mGaudi2 {
+    static constexpr const char* name = "flashinfer_gaudi_masked_softmax_bf16m_gaudi2";
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out);
+};
+
 // the same contract with FP16 scores (kernels/masked_softmax_f16_gaudi2.c)
 struct MaskedSoftmaxF16Gaudi2 {
     static constexpr const char* name = "flashinfer_gaudi_masked_softmax_f16_gaudi2";

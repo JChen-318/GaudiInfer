@@ -79,6 +79,11 @@ struct DeviceState {
         std::lock_guard lock(lifecycle_mutex);
         if (acquired) throw std::logic_error("g2e: one Device per process; copy the existing Device");
         default_kernel_path();
+        // Synapse's persistent-output memory reuse pass can alias intermediate temp buffers onto
+        // persistent output tensors before the writing node executes, clobbering untouched regions
+        // of partial-write persistent state (KV caches, QSA block-K caches, multi-tap outputs).
+        setenv("ENABLE_EXPERIMENTAL_FLAGS", "true", 1);
+        setenv("ENABLE_PERSISTENT_OUTPUT_REUSE", "false", 1);
         check(synInitialize(), "synInitialize");
         try {
             check(synDeviceAcquireByDeviceType(&id, synDeviceGaudi2), "synDeviceAcquireByDeviceType(Gaudi2)");

@@ -14,6 +14,7 @@
 #pragma once
 
 #include "g2e/dspine.hpp"
+#include "g2e/dspeed.hpp"
 #include "g2e/qwen35.hpp"
 #include "g2e/runtime.hpp"
 
@@ -38,7 +39,7 @@ public:
 
     // host_bytes: budget of host memory; disk_dir empty = no disk tier
     PrefixCache(const Device& dev, Qwen35& model, DSpine* drafter, uint64_t host_bytes, std::string disk_dir,
-                uint64_t disk_bytes);
+                uint64_t disk_bytes, DSpeed* dspeed = nullptr);
     ~PrefixCache();
 
     // the longest cached proper prefix of `prompt` loaded into the model (and drafter), after a reset; its length or
@@ -51,9 +52,14 @@ public:
     void snapshot(const std::vector<int32_t>& tokens, uint32_t n);
     // hint the background pinner to keep at least `count` chunk buffers pinned ahead (for a long prefill in flight)
     void prepare_chunks(size_t count);
+    // dynamically update host pinned RAM budget (bytes; 0 = disable and immediately evict & unpin all host buffers).
+    // Must be called on the same thread as restore()/save()/snapshot().
+    void set_host_budget(uint64_t bytes);
+    uint64_t host_budget() const { return host_budget_; }
 
     struct Stats {
         uint64_t host_bytes = 0, disk_bytes = 0;
+        uint64_t host_budget = 0;
         size_t chunks = 0, snapshots = 0;
         uint64_t hits = 0, misses = 0, restored_tokens = 0;
         double alloc_ms = 0;      // pinned host allocations on the caller's thread (no spare at hand)
@@ -95,6 +101,7 @@ private:
     const Device& dev_;
     Qwen35& model_;
     DSpine* drafter_;
+    DSpeed* dspeed_ = nullptr;
     uint64_t host_budget_, disk_budget_;
     std::string disk_dir_;
     std::unordered_map<uint64_t, std::unique_ptr<Item>> items_;  // by item_id

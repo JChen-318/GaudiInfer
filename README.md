@@ -10,7 +10,7 @@ Native C++ on SynapseAI · Direct MME + SRAM · Custom TPC kernels · LLM/VLM ·
 [![Language](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#build)
 [![SDK](https://img.shields.io/badge/SynapseAI-1.24-6E40C9)](#requirements)
 [![API](https://img.shields.io/badge/API-OpenAI%20%2F%20ComfyUI-10A37F)](#api)
-[![Models](https://img.shields.io/badge/models-Qwen3.8--27B%20%7C%20Qwen--Image--2.1%20%7C%20MiniMax--H3-FF6A00)](#models)
+[![Models](https://img.shields.io/badge/models-Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next%20%7C%20Qwen3.8--27B%20%7C%20H3-FF6A00)](#models)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -18,13 +18,16 @@ Native C++ on SynapseAI · Direct MME + SRAM · Custom TPC kernels · LLM/VLM ·
 
 ---
 
-GaudiInfer (`g2e` in the code) runs four native C++ inference engines on a **single Intel Gaudi2 (96 GiB HBM2E)** card — directly on SynapseAI + custom TPC-C kernels + Direct MME/SRAM execution, with zero PyTorch or Python on the inference path:
+GaudiInfer (`g2e` in the code) runs native C++ LLM/VLM and multimodal diffusion inference engines on a **single Intel Gaudi2 (96 GiB HBM2E)** card — directly on SynapseAI + custom TPC-C kernels + Direct MME/SRAM execution, with zero PyTorch or Python on the inference path:
 
-- **Qwen3.8-27B (FP8 + DSpine-b16 + Vision)** — 262K-context LLM/VLM with speculative decoding and continuous batching (`g2e_server`).
+- **Qwen4-35B-A3B-FP8 (40L MoE 256E top-8 + Hybrid-4/8 MTP+DFlash2 + Vision)** — up to **1M-token context**, Rolling-SRAM sparse QSA prefill (`25.8K tok/s` @ 256K, `24.6K tok/s` @ 512K, `352 MiB` Synapse workspace enabling 1M + 512K coexistence in HBM), lossless Hybrid-4/8 speculative decoding (`11.6–14.2 ms` ITL, `152–202 tok/s` across 512–512K over OpenAI API; up to `270–377 tok/s` on code/math), and 5s SSE prefill keep-alive (`g2e_server`).
+- **Qwen3.8-Flash-Next (48L MoE 512E top-10 NVFP4 + Host-RAM PLE + DFlash2 + Vision)** — up to **256K-token context**, native NVFP4 Rolling-SRAM MoE with `12.4K tok/s` prefill and flat `134.4 tok/s` 6-workload average decode through 128K (`g2e_server`).
+- **Qwen3.8-27B (FP8 + DSpeed / DSpine-b16 + Vision)** — 262K-context LLM/VLM with R=32 tree / DSpine speculative decoding and continuous batching (`g2e_server`).
+- **Inkling-2-Mini (Looped NVFP4/MXFP8 MoE + DSpark + Vision)** — up to 1M-token context with configurable on-device BF16 caching (`g2e_server`, see [docs/inkling2.md](docs/inkling2.md)).
 - **Qwen-Image-2.1-Turbo (FP8 DiT + BF16 VAE/VLM)** — 8-step text-to-image & 1–4 reference image editing (`g2e_qwen21_server`).
 - **MiniMax-H3-Image (33.1B FP8 DiT + 2D VAE)** — 6-step PDD 2K / 4K (16 MP) text-to-image & 1–16 reference image editing (`g2e_h3_image_server`).
 - **MiniMax-H3 Video + Stereo Audio (FP8 DiT + 3D VideoVAE + AudioVAE)** — T2VA / I2VA / FL2VA video-audio generation with runtime-swappable 4-step & 8-step Turbo LoRA (`g2e_h3_server`, `g2e_h3_cli`).
-- **GaudiInfer Studio & Monitor WebUI (`:8002`)** — unified bilingual (中文 / English) workbench with real-time Gaudi2 hardware telemetry, one-click single-card engine switching, persistent media gallery, and cross-model handoff.
+- **GaudiInfer Studio & Monitor WebUI (`:8002`)** — unified bilingual (中文 / English) workbench with real-time Gaudi2 hardware telemetry, live Host-RAM prefix-cache budget control, one-click single-card engine switching, persistent media gallery, and cross-model handoff.
 
 ## Highlights
 
@@ -38,6 +41,183 @@ GaudiInfer (`g2e` in the code) runs four native C++ inference engines on a **sin
 | 🌐 **OpenAI-compatible server** | `/v1/chat/completions` and `/v1/completions` with streaming, a C++ tokenizer and Jinja chat template (identical to HF), the Qwen3 tool-call parser, an optional reasoning parser, usage stats with `cached_tokens`, and image input. |
 
 ## Performance
+
+### Qwen4-35B-A3B-FP8 (512 to 512K, up to 1M Context)
+
+Measured with **[llm_speedtest](https://github.com/gengchaogit/llm_speedtest)** on a single Gaudi2 card over the OpenAI-compatible API (`qwen4-35b-a3b`, Hybrid-4/8 MTP+DFlash2 adaptive speculation, Rolling-SRAM sparse QSA prefill, concurrency 1, 11 prompt lengths from 512 to 524,288 tokens). **All 11 runs succeeded.** Raw CSV: [docs/benchmarks/qwen4-35b-a3b_llm_speedtest_512-512k.csv](docs/benchmarks/qwen4-35b-a3b_llm_speedtest_512-512k.csv).
+
+| Peak prefill | 128K TTFT | 512K TTFT | Decode (512–512K) | Inter-token latency (mean) |
+|:---:|:---:|:---:|:---:|:---:|
+| **25,830 tok/s**<br><sub>256K prompt</sub> | **5.26 s**<br><sub>25,656 tok/s</sub> | **22.28 s**<br><sub>24,560 tok/s</sub> | **179.5 tok/s**<br><sub>152.5–201.6 across 512–512K</sub> | **13.1 ms**<br><sub>11.6–14.2 ms through 512K</sub> |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/q4m-prefill-dark.svg">
+  <img alt="Qwen4-35B-A3B prefill throughput from 512 to 512K" src="docs/images/q4m-prefill-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/q4m-decode-dark.svg">
+  <img alt="Qwen4-35B-A3B decode throughput from 512 to 512K" src="docs/images/q4m-decode-light.svg" width="760">
+</picture>
+
+- **Ultra-flat long-context prefill**: Rolling-SRAM QSA indexing + VPU 128-bit lane-mask BF16 tile selection sustains **24.2K–25.8K tok/s** across 64K–512K over HTTP, while keeping the Synapse QSA workspace at **352 MiB** (enabling a 1M slot + 512K slot to coexist in 96 GiB HBM with zero evictions and 5/5 Passkey recall up to 1M tokens in `38.5 s` warm TTFT).
+- **Consistent low-latency decoding**: Hybrid-4/8 joint draft tree (MTP root + DFlash2 long chain) keeps ITL within **11.6–14.2 ms** from 512 to 512K (`152.5 tok/s` at 512K) and reaches **246–270 tok/s** on code and **349–377 tok/s** on math reasoning.
+
+| Prompt (tokens) | TTFT | Inter-token | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 512 | 499 ms | 12.14 ms | 1,039.53 | 198.32 |
+| 1,024 | 511 ms | 11.58 ms | 2,046.53 | 201.62 |
+| 2,048 | 538 ms | 13.06 ms | 3,876.15 | 193.86 |
+| 4,096 | 612 ms | 13.08 ms | 6,834.18 | 172.74 |
+| 8,192 | 749 ms | 13.36 ms | 11,231.15 | 181.24 |
+| 16,384 | 995 ms | 12.76 ms | 17,004.32 | 176.07 |
+| 32,768 | 1,621 ms | 12.82 ms | 21,381.08 | 161.13 |
+| 65,536 | 2,795 ms | 12.87 ms | 24,186.24 | 187.72 |
+| 131,072 | 5,258 ms | 13.53 ms | 25,655.62 | 177.76 |
+| 262,144 | 10.66 s | 14.24 ms | 25,829.67 | 171.98 |
+| 524,288 | 22.28 s | 14.23 ms | 24,559.69 | 152.48 |
+
+### Qwen3.8-Flash-Next (NVFP4 MoE + DFlash2, 54-Run All-Workloads Suite)
+
+Measured with the all-workloads sequence test of **[llm_speedtest](https://github.com/gengchaogit/llm_speedtest)** on one Gaudi2 card (`qwen3.8-flash-next`, 48L 512E NVFP4 MoE + Host-RAM PLE + DFlash2 drafter, concurrency 1, 6 workloads × 9 prompt lengths from 512 to 131,072 tokens). **All 54 runs succeeded.** Raw CSV: [docs/benchmarks/qwen3.8-flash-next_llm_speedtest_54runs.csv](docs/benchmarks/qwen3.8-flash-next_llm_speedtest_54runs.csv).
+
+| Decode, single stream | Inter-token latency (mean) | Peak prefill | 128K-token prompt, first token |
+|:---:|:---:|:---:|:---:|
+| **134.4 tok/s**<br><sub>6-workload average, 124–160 (peak 207)</sub> | **25.1 ms**<br><sub>24.8–25.5 across workloads</sub> | **12,390 tok/s**<br><sub>32K prompt</sub> | **11.8 s**<br><sub>General workload (11,276 tok/s)</sub> |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/q4e-prefill-dark.svg">
+  <img alt="Qwen3.8-Flash-Next prefill throughput by prompt length" src="docs/images/q4e-prefill-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/q4e-decode-workload-dark.svg">
+  <img alt="Qwen3.8-Flash-Next decode throughput by workload" src="docs/images/q4e-decode-workload-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/q4e-decode-length-dark.svg">
+  <img alt="Qwen3.8-Flash-Next decode throughput by prompt length" src="docs/images/q4e-decode-length-light.svg" width="760">
+</picture>
+
+- **Flat long-context decoding**: sparse QSA attention + Direct MME/SRAM execution keeps median decode throughput flat at **137.8–145.2 tok/s** from 4K all the way to **128K** (`139.9 tok/s` median at 128K).
+- **Fast long prefill**: tiled sparse QSA sustains **10.8K–12.0K tok/s** across 16K–128K (peaking at **12,390 tok/s** at 32K) — **2.2× faster** at 128K than dense 27B attention.
+
+**By workload**
+
+| Workload | Decode (tok/s) | vs General | TTFT mean | Inter-token mean |
+|---|---:|---:|---:|---:|
+| General | 131.21 | baseline | 2,585 ms | 25.04 ms |
+| Code | 125.50 | -4.4% | 2,659 ms | 24.82 ms |
+| Structured JSON | 160.49 | +22.3% | 2,663 ms | 25.47 ms |
+| Prose & QA | 133.88 | +2.0% | 3,509 ms | 25.46 ms |
+| Doc QA | 124.19 | -5.3% | 3,493 ms | 25.03 ms |
+| Math & Logic | 130.98 | -0.2% | 2,662 ms | 24.99 ms |
+
+**By prompt length** (mean of the 6 workloads; decode: median)
+
+| Prompt (tokens) | TTFT | Inter-token | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 512 | 328 ms | 23.25 ms | 1,865 | 149.6 |
+| 1,024 | 407 ms | 22.79 ms | 3,190 | 113.0 |
+| 2,048 | 462 ms | 23.99 ms | 4,955 | 126.9 |
+| 4,096 | 690 ms | 24.23 ms | 6,984 | 137.8 |
+| 8,192 | 1,035 ms | 25.05 ms | 8,875 | 140.9 |
+| 16,384 | 1,654 ms | 25.21 ms | 10,754 | 145.2 |
+| 32,768 | 3,357 ms | 25.91 ms | 10,808 | 130.9 |
+| 65,536 | 5,786 ms | 27.28 ms | 11,971 | 137.8 |
+| 131,072 | 12.64 s | 28.48 ms | 10,931 | 139.9 |
+
+<details>
+<summary><b>All 54 runs (Qwen3.8-Flash-Next)</b></summary>
+
+**General**
+
+| Prompt | TTFT (ms) | Inter-token (ms) | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 512 | 245.79 | 23.22 | 2,133.07 | 141.48 |
+| 1,024 | 221.56 | 23.67 | 4,771.00 | 145.36 |
+| 2,048 | 347.61 | 24.12 | 6,044.15 | 129.50 |
+| 4,096 | 443.07 | 24.57 | 9,527.58 | 129.34 |
+| 8,192 | 788.18 | 24.97 | 10,530.92 | 129.39 |
+| 16,384 | 1353.78 | 25.28 | 12,358.75 | 119.84 |
+| 32,768 | 2697.20 | 24.92 | 12,390.30 | 125.71 |
+| 65,536 | 5380.73 | 26.82 | 12,378.06 | 114.00 |
+| 131,072 | 11783.44 | 27.76 | 11,276.41 | 146.27 |
+
+**Code**
+
+| Prompt | TTFT (ms) | Inter-token (ms) | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 512 | 332.03 | 22.42 | 1,703.22 | 104.15 |
+| 1,024 | 298.98 | 23.39 | 3,653.02 | 129.77 |
+| 2,048 | 437.80 | 24.11 | 4,875.71 | 124.36 |
+| 4,096 | 550.42 | 22.82 | 7,679.03 | 81.28 |
+| 8,192 | 871.57 | 23.69 | 9,641.76 | 125.66 |
+| 16,384 | 1448.19 | 25.50 | 11,608.92 | 144.66 |
+| 32,768 | 2813.18 | 25.93 | 11,995.63 | 157.38 |
+| 65,536 | 5420.85 | 27.73 | 12,303.82 | 136.53 |
+| 131,072 | 11755.35 | 27.76 | 11,308.98 | 125.72 |
+
+**Structured JSON**
+
+| Prompt | TTFT (ms) | Inter-token (ms) | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 512 | 302.36 | 24.09 | 2,011.69 | 207.04 |
+| 1,024 | 363.81 | 22.25 | 3,459.35 | 119.88 |
+| 2,048 | 439.19 | 24.64 | 4,861.48 | 142.18 |
+| 4,096 | 532.89 | 24.85 | 7,971.18 | 205.78 |
+| 8,192 | 894.53 | 25.76 | 9,418.90 | 181.58 |
+| 16,384 | 1448.62 | 24.78 | 11,636.11 | 145.81 |
+| 32,768 | 2796.38 | 26.41 | 12,000.12 | 136.12 |
+| 65,536 | 5437.92 | 27.80 | 12,268.85 | 148.44 |
+| 131,072 | 11752.79 | 28.64 | 11,263.20 | 157.55 |
+
+**Prose & QA**
+
+| Prompt | TTFT (ms) | Inter-token (ms) | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 512 | 384.44 | 23.32 | 1,721.41 | 157.79 |
+| 1,024 | 669.12 | 22.33 | 1,778.10 | 106.17 |
+| 2,048 | 555.19 | 24.34 | 4,329.25 | 129.50 |
+| 4,096 | 1121.13 | 24.62 | 4,217.22 | 146.29 |
+| 8,192 | 1182.74 | 25.39 | 7,924.73 | 161.17 |
+| 16,384 | 2199.86 | 26.24 | 8,524.28 | 159.47 |
+| 32,768 | 4736.56 | 25.96 | 7,897.69 | 107.43 |
+| 65,536 | 6367.19 | 27.10 | 11,825.08 | 139.14 |
+| 131,072 | 14363.15 | 29.80 | 10,400.62 | 97.99 |
+
+**Doc QA**
+
+| Prompt | TTFT (ms) | Inter-token (ms) | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 512 | 398.56 | 23.96 | 1,605.20 | 168.18 |
+| 1,024 | 522.74 | 23.18 | 2,496.82 | 97.46 |
+| 2,048 | 603.39 | 23.87 | 4,092.33 | 120.67 |
+| 4,096 | 905.47 | 24.94 | 5,284.32 | 153.99 |
+| 8,192 | 1651.12 | 25.32 | 5,433.07 | 118.68 |
+| 16,384 | 1965.10 | 24.22 | 9,193.72 | 125.87 |
+| 32,768 | 4362.14 | 25.49 | 8,245.94 | 102.76 |
+| 65,536 | 6601.63 | 26.24 | 10,844.22 | 96.58 |
+| 131,072 | 14427.69 | 28.01 | 9,975.96 | 133.53 |
+
+**Math & Logic**
+
+| Prompt | TTFT (ms) | Inter-token (ms) | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 512 | 301.88 | 22.47 | 2,015.26 | 99.93 |
+| 1,024 | 364.00 | 21.92 | 2,983.23 | 102.48 |
+| 2,048 | 387.54 | 22.86 | 5,528.05 | 102.54 |
+| 4,096 | 587.17 | 23.61 | 7,225.07 | 80.78 |
+| 8,192 | 823.83 | 25.15 | 10,300.94 | 152.46 |
+| 16,384 | 1509.50 | 25.22 | 11,202.89 | 148.91 |
+| 32,768 | 2734.12 | 26.77 | 12,319.34 | 178.46 |
+| 65,536 | 5509.07 | 27.97 | 12,207.22 | 145.32 |
+| 131,072 | 11743.05 | 28.92 | 11,360.39 | 167.97 |
+
+</details>
+
+### Qwen3.8-27B (FP8 + DSpine-b16, 54-Run All-Workloads Suite)
 
 Measured with the all-workloads sequence test of **[llm_speedtest](https://github.com/gengchaogit/llm_speedtest)** on one Gaudi2 card: Qwen3.8-27B FP8 with the DSpine-b16 drafter, one request at a time over the OpenAI-compatible API, 6 workloads × 9 prompt lengths from 512 to 131,072 tokens. **All 54 runs succeeded.**
 
@@ -205,14 +385,14 @@ All diffusion servers expose OpenAI-compatible (`/v1/images/generations`, `/v1/i
 
 ### Unified Studio & Monitor WebUI
 
-A zero-dependency Python 3 stdlib workbench (`monitor/server.py`, port `8002`) integrates all four engines and real-time `hl-smi` telemetry:
+A zero-dependency Python 3 stdlib workbench (`monitor/server.py`, port `8002`) integrates all LLM/VLM and media engines with real-time `hl-smi` telemetry:
 
 ```bash
 ./monitor/studio_ctl.sh start   # opens on http://<host>:8002
 ```
 
-- **Monitor-first landing page**: real-time Gaudi2 AIP utilization, HBM, 54V+12V power, temperature, SoC clock, live throughput charts, engine logs, and one-click single-card engine switcher.
-- **Multimodal creation workspaces**: 27B Chat + Vision, Qwen-Image-2.1 T2I/Edit, MiniMax-H3-Image 2K/4K & Multi-Ref Edit, MiniMax-H3 T2VA/I2VA/FL2VA Video+Audio, and a persistent Gallery with one-click cross-model handoff (image → edit / video first-frame / 27B vision analysis).
+- **Monitor-first landing page**: real-time Gaudi2 AIP utilization, HBM, 54V+12V power, temperature, SoC clock, live throughput charts, live Host-RAM prefix-cache budget control, engine logs, and one-click single-card engine switcher.
+- **Multimodal creation workspaces**: Qwen4 / Qwen3.8 / Inkling-2-Mini Chat + Vision, Qwen-Image-2.1 T2I/Edit, MiniMax-H3-Image 2K/4K & Multi-Ref Edit, MiniMax-H3 T2VA/I2VA/FL2VA Video+Audio, and a persistent Gallery with one-click cross-model handoff (image → edit / video first-frame / VLM vision analysis).
 - **Bilingual UI & Light/Dark themes**: instant **中 / EN** toggle in the top bar.
 
 ## Architecture
@@ -263,14 +443,20 @@ This builds the engine library, the custom TPC kernel library (`tpc/flashinfer_g
 Convert the checkpoints into `.g2w` weight packs once:
 
 ```bash
-# target: Qwen3.8-27B FP8 (128x128 block scales -> per-row FP8 scales, fused projections)
-python3 tools/convert_qwen35.py  /models/qwen3.8-27b-fp8  packs/qwen3.8-27b.g2w
+# Qwen4-35B-A3B-FP8 (40L MoE, 1M context) + DFlash2 + Vision
+python3 tools/convert_qwen4_moe.py      /models/Qwen4-35B-A3B-FP8          packs/qwen4-35b-a3b-fp8.g2w
+python3 tools/convert_qwen4_dflash2.py  /models/Qwen4-35B-A3B-DFlash2      packs/qwen4-35b-a3b-dflash2.g2w
+python3 tools/convert_vision.py         /models/Qwen4-35B-A3B-FP8          packs/qwen4-35b-a3b-vision.g2w
 
-# speculative drafter: DSpine-b16 (BF16)
+# Qwen3.8-Flash-Next (48L NVFP4 MoE, 256K context) + DFlash2 + Vision
+python3 tools/convert_qwen4_exp.py      /models/qwen3.8-flash-next-nvfp4   packs/qwen3.8-flash-next-nvfp4.g2w
+python3 tools/convert_qwen4_dflash2.py  /models/qwen3.8-flash-next-dflash2 packs/qwen3.8-flash-next-dflash2.g2w
+
+# Qwen3.8-27B FP8 + DSpeed / DSpine-b16 + Vision
+python3 tools/convert_qwen35.py  /models/qwen3.8-27b-fp8         packs/qwen3.8-27b.g2w
+python3 tools/convert_dspeed.py  /models/qwen3.8-27b-dspeed      packs/qwen3.8-dspeed.g2w
 python3 tools/convert_dspine.py  /models/qwen3.8-27b-dspine-b16  packs/dspine-b16.g2w
-
-# optional: vision encoder, for image input
-python3 tools/convert_vision.py  /models/qwen3.8-27b-fp8  packs/vision.g2w
+python3 tools/convert_vision.py  /models/qwen3.8-27b-fp8         packs/vision.g2w
 ```
 
 Keeping the packs on a RAM disk (for example `/dev/shm`) brings server start-up down to about 30 seconds.
@@ -282,6 +468,17 @@ Keeping the packs on a RAM disk (for example `/dev/shm`) brings server start-up 
 ## Run
 
 ```bash
+# Qwen4-35B-A3B-FP8 (1M context, Hybrid-4/8 MTP+DFlash2 auto speculation)
+sudo ./build/g2e_server \
+    --model-dir    /models/Qwen4-35B-A3B-FP8 \
+    --target-pack  packs/qwen4-35b-a3b-fp8.g2w \
+    --draft-pack   packs/qwen4-35b-a3b-dflash2.g2w \
+    --vision-pack  packs/qwen4-35b-a3b-vision.g2w \
+    --served-model-name qwen4-35b-a3b \
+    --port 8000 --max-model-len 1048576 --slots 8 \
+    --spec-mode auto --reasoning-parser qwen3
+
+# Qwen3.8-27B FP8 (262K context, DSpeed / DSpine speculation)
 sudo ./build/g2e_server \
     --model-dir    /models/qwen3.8-27b-fp8 \
     --target-pack  packs/qwen3.8-27b.g2w \
@@ -307,10 +504,10 @@ Override host paths or serving options via environment variables (`G2E_HOST_MODE
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--max-model-len` | 32768 | Longest prompt + completion (up to 262144) |
+| `--max-model-len` | 32768 | Longest prompt + completion (up to 1048576 on Qwen4-35B-A3B / Inkling-2-Mini; 262144 on Qwen3.8-27B / Qwen3.8-Flash-Next) |
 | `--slots` | 8 | Requests resident at once |
 | `--kv-cache-gib` | 0 (auto) | KV budget shared by all slots |
-| `--draft-pack` | none | Enables DSpine speculative decoding |
+| `--draft-pack` | none | Enables DFlash2 / DSpeed / DSpine / DSpark speculative decoding |
 | `--vision-pack` | none | Enables image input (`data:` URLs) |
 | `--reasoning-parser` | none | `qwen3`: splits `<think>` into `reasoning_content` |
 | `--api-key` | none | Require `Authorization: Bearer <key>` |
@@ -347,12 +544,14 @@ Requests and responses follow vLLM's OpenAI-compatible server, so existing clien
 ## Repository layout
 
 ```
-apps/                 g2e_server (27B LLM/VLM), g2e_qwen21_server, g2e_h3_image_server,
-                      g2e_h3_server, g2e_h3_cli
-include/g2e/, src/    core SynapseAI + Direct MME/SRAM engines (Qwen3.8-27B + GDN + DSpine,
+apps/                 g2e_server (Qwen4-35B-A3B / Qwen3.8-Flash-Next / Qwen3.8-27B / Inkling-2-Mini),
+                      g2e_qwen21_server, g2e_h3_image_server, g2e_h3_server, g2e_h3_cli
+include/g2e/, src/    core SynapseAI + Direct MME/SRAM engines (Qwen4 MoE + Rolling-SRAM QSA + Hybrid-4/8,
+                      Qwen3.8-Flash-Next NVFP4 MoE, Qwen3.8-27B + GDN + DSpeed/DSpine, Inkling-2-Mini + DSpark,
                       Qwen-Image-2.1, MiniMax-H3-Image, MiniMax-H3 Video & Audio)
-tpc/flashinfer_gaudi/ custom TPC-C kernels (GDN, norm+quant, softmax, H3 AdaLN/RoPE/DirectAttn)
+tpc/flashinfer_gaudi/ custom TPC-C kernels (GDN, QSA, MoE FP8/NVFP4/MXFP8, norm+quant, softmax, H3 AdaLN/RoPE/DirectAttn)
 monitor/              GaudiInfer Studio & Monitor WebUI (bilingual ZH/EN, zero pip deps)
+docs/                 benchmark CSVs (docs/benchmarks/), SVG charts (docs/images/), model docs
 tools/                weight converters (.g2w packs), MME descriptors, and launchers
 third_party/          cpp-httplib, nlohmann/json, stb_image, llama.cpp unicode / jinja (vendored)
 ```
@@ -361,12 +560,15 @@ third_party/          cpp-httplib, nlohmann/json, stb_image, llama.cpp unicode /
 
 GaudiInfer is under active development and targets single-card Gaudi2 deployments.
 
-- [x] Qwen3.8-27B FP8 target, DSpine speculation (greedy and sampled), 262K context, continuous batching, prefix cache, vision input, optional FP8 KV cache
+- [x] Qwen4-35B-A3B-FP8 (1M context, Rolling-SRAM QSA prefill `25.8K tok/s`, Hybrid-4/8 MTP+DFlash2 lossless tree speculation, `352 MiB` QSA workspace, 5s SSE keep-alive)
+- [x] Qwen3.8-Flash-Next (48L 512E NVFP4 MoE + Host-RAM PLE + DFlash2, `12.4K tok/s` prefill, flat `134–140 tok/s` through 128K)
+- [x] Qwen3.8-27B FP8 target, DSpeed (R=32 Direct tree) & DSpine speculation (greedy and sampled), 262K context, continuous batching, prefix cache, vision input, optional FP8 KV cache
+- [x] Inkling-2-Mini looped NVFP4/MXFP8 MoE + DSpark + 1M context
 - [x] Fused long-context attention (Direct MME + SRAM engine, scores and probabilities kept in SRAM)
 - [x] Native MiniMax-H3 Video + Stereo Audio engine (DirectH3Attn, streaming VideoVAE, runtime 4/8-step Turbo LoRA, FL2VA)
 - [x] Native Qwen-Image-2.1-Turbo (1024² in 2.34 s) & MiniMax-H3-Image (2K in 4.67 s, 4K 16 MP in 22.4 s)
-- [x] Unified bilingual (ZH/EN) Studio & Monitor WebUI with single-card engine switching and persistent gallery
-- [ ] Tree speculation (several draft branches per round)
+- [x] Unified bilingual (ZH/EN) Studio & Monitor WebUI with single-card engine switching, live Host-RAM prefix-cache control, and persistent gallery
+- [x] Tree speculation (Hybrid-4/8 joint MTP+DFlash2, DFlash2 0Tr-FGCB-Tree, and DSpeed R=32 Direct tree)
 - [ ] ≥ 1000 tok/s aggregate decoding with 8 lanes
 
 ## Acknowledgements

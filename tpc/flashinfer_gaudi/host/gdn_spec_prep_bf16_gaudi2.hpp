@@ -119,3 +119,33 @@ struct DSpineQkvPrepBf16Gaudi2 {
     tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
                                                  tpc_lib_api::HabanaKernelInstantiation* out);
 };
+
+struct Q35Topk64StatsF32Gaudi2 {
+    static constexpr const char* name = "flashinfer_gaudi_q35_topk64_stats_f32_gaudi2";
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out);
+};
+
+struct DSpeedAttnSmBf16Gaudi2 {
+    static constexpr const char* name = "flashinfer_gaudi_dspeed_attn_sm_bf16_gaudi2";
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out);
+};
+
+struct DSpeedAttnMergeQ8Bf16Gaudi2 {
+    static constexpr const char* name = "flashinfer_gaudi_dspeed_attn_merge_q8_bf16_gaudi2";
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out);
+};
+
+struct DSpeedBridgeGateBf16Gaudi2 {
+    static constexpr const char* name = "flashinfer_gaudi_dspeed_bridge_gate_bf16_gaudi2";
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out);
+};
+
+struct DSpeedBridgePostQ8Bf16Gaudi2 {
+    static constexpr const char* name = "flashinfer_gaudi_dspeed_bridge_post_q8_bf16_gaudi2";
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out);
+};
