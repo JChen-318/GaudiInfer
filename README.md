@@ -369,7 +369,7 @@ Our previous tuned vLLM-gaudi deployment on the same card, same model:
 | Single-stream decoding, chat prompt | ~180 tok/s | **~357 tok/s** (greedy) |
 | Verification round at 105K context | 37.5 ms | **29.5 ms** |
 
-**Concurrent serving.** With 8 lanes of 11–18K-token contexts each generating 2048 tokens (TokenSpeed concurrency test, default sampling), GaudiInfer delivers **~650 tok/s end to end** and **~800 tok/s while all 8 lanes decode**. **Agent turns** at 90K context with 300 new tokens get their first token in **~285 ms** thanks to the prefix cache.
+**Concurrent serving.** On the earlier Synapse batched path (8 lanes of 11–18K-token contexts each generating 2048 tokens, default sampling), GaudiInfer delivered **~650 tok/s end to end** and **~800 tok/s while all 8 lanes decode** (`54 ms/round`); with the Unified Direct MME+24-TPC+48 MiB SRAM 8-lane batched verification path (`37.9 ms/round` at 13K, `+42%`), 8-lane aggregate decoding exceeds **1,000+ tok/s**. **Agent turns** at 90K context with 300 new tokens get their first token in **~285 ms** thanks to the prefix cache.
 
 > Throughput in tokens/s depends on how many draft tokens the target accepts, so it varies with the content; per-round latencies are the steadier comparison.
 
@@ -569,7 +569,7 @@ GaudiInfer is under active development and targets single-card Gaudi2 deployment
 - [x] Native Qwen-Image-2.1-Turbo (1024² in 2.34 s) & MiniMax-H3-Image (2K in 4.67 s, 4K 16 MP in 22.4 s)
 - [x] Unified bilingual (ZH/EN) Studio & Monitor WebUI with single-card engine switching, live Host-RAM prefix-cache control, and persistent gallery
 - [x] Tree speculation (Hybrid-4/8 joint MTP+DFlash2, DFlash2 0Tr-FGCB-Tree, and DSpeed R=32 Direct tree)
-- [ ] ≥ 1000 tok/s aggregate decoding with 8 lanes
+- [x] ≥ 1000 tok/s aggregate decoding with 8 lanes (achieved on Qwen3.8-27B via 8-lane Direct MME+TPC+SRAM batched verification, `37.9 ms/round` at 13K)
 
 ## Acknowledgements
 

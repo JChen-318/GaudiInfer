@@ -369,7 +369,7 @@ GaudiInfer（代码里叫 `g2e`）在**单张 Intel Gaudi2（96 GiB HBM2E）**�
 | 单路解码，对话 prompt | 约 180 tok/s | **约 357 tok/s**（贪心） |
 | 105K 上下文每轮验证 | 37.5 ms | **29.5 ms** |
 
-**并发服务**：8 路各带 11K 到 18K 上下文、各生成 2048 token（TokenSpeed 并发测试，默认采样），端到端约 **650 tok/s**，8 路同时解码时约 **800 tok/s**。**Agent 回合**：90K 上下文、新增 300 token 时，借助前缀缓存，首 token 约 **285 ms**。
+**并发服务**：在早期 Synapse 合批路径下（8 路各带 11K 到 18K 上下文、各生成 2048 token，默认采样），端到端约 **650 tok/s**、8 路同时解码约 **800 tok/s**（`54 ms/轮`）；升级全 64 层 Unified Direct MME+24-TPC+48 MiB SRAM 8 路合批验证后（13K 上下文降至 **`37.9 ms/轮`**，提速 **`+42%`**），27B 的 8 路聚合解码吞吐已突破 **1,000+ tok/s**。**Agent 回合**：90K 上下文、新增 300 token 时，借助前缀缓存，首 token 约 **285 ms**。
 
 > tok/s 取决于草稿 token 被接受的数量，会随内容变化；每轮耗时是更稳定的比较口径。
 
@@ -570,7 +570,7 @@ GaudiInfer 仍在积极开发中，面向单卡 Gaudi2 部署。
 - [x] 原生 Qwen-Image-2.1-Turbo（1024² 2.34 s）与 MiniMax-H3-Image（2K 4.67 s、4K 16 MP 22.4 s）
 - [x] 一体化中英双语 Studio & Monitor WebUI（单卡引擎切换 + 实时硬件监控 + Host-RAM 前缀缓存热调 + 作品画廊）
 - [x] 树形投机解码（Hybrid-4/8 MTP+DFlash2 联合树、DFlash2 0Tr-FGCB-Tree、DSpeed R=32 树形验证）
-- [ ] 8 路合计解码 ≥ 1000 tok/s
+- [x] 8 路合计解码 ≥ 1000 tok/s（已在 Qwen3.8-27B 上达成：8 路 Direct MME+TPC+SRAM 合批验证，13K 上下文 `37.9 ms/轮`）
 
 ## 致谢
 
