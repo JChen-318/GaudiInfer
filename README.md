@@ -540,6 +540,9 @@ Requests and responses follow vLLM's OpenAI-compatible server, so existing clien
 | `G2E_NO_BATCH=1` | Run requests' rounds one by one instead of batched |
 | `G2E_BATCH_PROF=1`, `G2E_VERIFY_PROF=1` | Per-part timings of batched rounds |
 | `G2E_PREFILL_LOG=1` | Timing of every prefill forward pass and state snapshot |
+| `G2E_Q4M_QSA_LONG_STRIDE` | Qwen4 QSA prefill query stride (`1` default = full-resolution, zero subsampling; `auto`/`2`/`4`/`8` opt-in for extra 512K–1M prefill speed) |
+| `G2E_Q4M_QSA_FAST_SM` | Qwen4 SDPA softmax mode (`0` default = standard `SDPA_DEFAULT_SOFTMAX`; `1` opt-in `SDPA_SOFTMAX_HF8_1C`) |
+| `G2E_Q4M_QSA_QTILE`, `G2E_Q4M_QSA_MSEL` | Qwen4 QSA prefill tile size (`256` default, or `128`) and selected blocks per tile (`640` default, up to `1024`) |
 
 ## Repository layout
 

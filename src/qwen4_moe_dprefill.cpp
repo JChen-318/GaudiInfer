@@ -2046,9 +2046,10 @@ void Qwen4MoeDirect::prefill_qsa_tile_select(uint32_t T, uint32_t qt, uint32_t N
     sram_w_dirty_ = true;
     static const int env_long_stride = []() {
         const char* e = std::getenv("G2E_Q4M_QSA_LONG_STRIDE");
-        if (!e || !*e) return 0;  // 0 = progressive default (s1 <=64K, s2 @128K/final, s4 @256K, s8 >=384K)
+        if (!e || !*e) return 1;  // Default: full-resolution stride=1 across 16K..1M (zero query subsampling)
+        if (std::string(e) == "auto" || std::string(e) == "0") return 0;  // opt-in progressive (s2@128K, s4@256K, s8@384K+)
         const int v = std::atoi(e);
-        return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 0;
+        return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 1;
     }();
     static const bool pf_prof = (std::getenv("G2E_Q4M_PF_PROF") && std::string(std::getenv("G2E_Q4M_PF_PROF")) == "1");
     uint32_t t_step = 1u;

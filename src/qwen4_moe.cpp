@@ -1318,8 +1318,8 @@ Recipe& Qwen4Moe::qsa_post_dense_recipe(uint32_t T, uint32_t Sb, bool fp8, bool 
     const TensorId mask = is_causal_zero ? kNoTensor : g.input("mask", DType::BF16, {1, 1, T, Sb});
 
     const auto qh = o.split(o.transpose(q_in, {1, 0, 2}, "qt"), 0, std::vector<uint64_t>(KV, G), "qsp");
-    static const bool use_fast_sm = !(std::getenv("G2E_Q4M_QSA_FAST_SM") &&
-                                      std::string(std::getenv("G2E_Q4M_QSA_FAST_SM")) == "0");
+    static const bool use_fast_sm = (std::getenv("G2E_Q4M_QSA_FAST_SM") &&
+                                     std::string(std::getenv("G2E_Q4M_QSA_FAST_SM")) == "1");
     ns_Sdpa::ParamsV7 sp{};
     sp.scale = float(1.0 / std::sqrt(double(D)));
     sp.is_causal = is_causal_zero;
@@ -1423,8 +1423,8 @@ Recipe& Qwen4Moe::qsa_post_sparse_prefill_recipe(uint32_t T, uint32_t NB, uint32
     const auto pos0  = g.input("pos0",      DType::I32,  {1});
 
     const auto qh = o.split(o.transpose(q_in, {1, 0, 2}, "qt"), 0, {G, G}, "qsp");
-    static const bool use_fast_sm = !(std::getenv("G2E_Q4M_QSA_FAST_SM") &&
-                                      std::string(std::getenv("G2E_Q4M_QSA_FAST_SM")) == "0");
+    static const bool use_fast_sm = (std::getenv("G2E_Q4M_QSA_FAST_SM") &&
+                                     std::string(std::getenv("G2E_Q4M_QSA_FAST_SM")) == "1");
     std::vector<TensorId> outs;
     auto run_sdpa = [&](TensorId q4, TensorId k4, TensorId v4, TensorId m4, uint64_t bsz, uint64_t qt_len,
                         bool causal, const std::string& nm) {
@@ -1579,7 +1579,7 @@ Recipe& Qwen4Moe::qsa_post_sparse_prefill_recipe(uint32_t T, uint32_t NB, uint32
             // Single-read NB-chunked indexer for 128K..1M context: reads blk_k ONCE (never re-reads 64 MiB blk_k along T!)
             static const int env_long_stride = []() {
                 const char* e = std::getenv("G2E_Q4M_QSA_LONG_STRIDE");
-                return (e && *e) ? std::atoi(e) : 2;
+                return (e && *e) ? std::atoi(e) : 1;
             }();
             const bool use_s2 = (env_long_stride == 2) && (T >= 2048u) && (qt == 256u) && (NB >= 32768u);
             const uint32_t T_q = use_s2 ? (T / 2u) : T;
@@ -1699,8 +1699,8 @@ Recipe& Qwen4Moe::qsa_post_sparse_prefill_recipe(uint32_t T, uint32_t NB, uint32
     output_m(g, "h_out", h_mid);
     output_m(g, "hn_out", hn_mid);
 
-    static const bool use_ls2_tag = !(std::getenv("G2E_Q4M_QSA_LONG_STRIDE") &&
-                                      std::atoi(std::getenv("G2E_Q4M_QSA_LONG_STRIDE")) != 2);
+    static const bool use_ls2_tag = (std::getenv("G2E_Q4M_QSA_LONG_STRIDE") &&
+                                     std::atoi(std::getenv("G2E_Q4M_QSA_LONG_STRIDE")) == 2);
     auto r = g.compile(std::string(ext_sel ? "q4m_qsa_sppre_ext_v11_T" : "q4m_qsa_sppre_v10k_T") + std::to_string(T) +
                        (ext_sel ? "" : ("_B" + std::to_string(NB))) +
                        (uses_cap ? ("_C" + std::to_string(cap_) + "_tm" + std::to_string(env_msel) + "_qt" + std::to_string(env_qt))

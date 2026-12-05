@@ -541,6 +541,9 @@ curl http://localhost:8000/v1/chat/completions -H 'Content-Type: application/jso
 | `G2E_NO_BATCH=1` | 各请求逐个跑，不合批 |
 | `G2E_BATCH_PROF=1`、`G2E_VERIFY_PROF=1` | 批量轮各部分的耗时 |
 | `G2E_PREFILL_LOG=1` | 每次 prefill 前向和状态快照的耗时 |
+| `G2E_Q4M_QSA_LONG_STRIDE` | Qwen4 QSA prefill 查询步长（默认 `1` = 全量无抽样；可选 `auto`/`2`/`4`/`8` 换取更高 512K–1M prefill 吞吐） |
+| `G2E_Q4M_QSA_FAST_SM` | Qwen4 SDPA Softmax 模式（默认 `0` = 标准 `SDPA_DEFAULT_SOFTMAX`；可选 `1` 开启 `SDPA_SOFTMAX_HF8_1C`） |
+| `G2E_Q4M_QSA_QTILE`、`G2E_Q4M_QSA_MSEL` | Qwen4 QSA prefill Tile 大小（默认 `256`，可选 `128`）与每 Tile 选块数（默认 `640`，最高 `1024`） |
 
 ## 目录结构
 
