@@ -190,6 +190,18 @@ std::pair<TensorId, TensorId> gdn_chunks(Ops& o, const std::string& n, uint32_t 
     return {core, S};
 }
 
+std::vector<std::string> gdn_chunks_fast_const_names(const GdnChunkDims& d, bool bf16_u) {
+    static const bool env_vlm_inv = (std::getenv("G2E_GDN_VLM_INV") && std::string(std::getenv("G2E_GDN_VLM_INV")) == "1");
+    static const bool env_blk16   = (std::getenv("G2E_GDN_BLK16")   && std::string(std::getenv("G2E_GDN_BLK16"))   == "1");
+    const bool use_vlm_inv = d.use_vlm_inv || env_vlm_inv;
+    const bool use_blk16   = !use_vlm_inv && env_blk16 && bf16_u;
+    std::vector<std::string> names = {"upper"};
+    if (!use_vlm_inv && !use_blk16) {
+        for (uint32_t sz = 16; sz < 64; sz *= 2) names.push_back("ll" + std::to_string(sz));
+    }
+    return names;
+}
+
 GdnChunkPrep gdn_chunks_prep(Ops& o, const std::string& n, uint32_t nc, const GdnChunkDims& d,
                              const std::function<TensorId(const std::string&, Shape)>& cst,
                              TensorId qc, TensorId kc, TensorId vc, TensorId g, TensorId beta,

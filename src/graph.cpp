@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -51,21 +52,40 @@ struct Hash128 {
     }
 };
 
-// SDK version + every TPC kernel library on GC_KERNEL_PATH (path, size, mtime): any change invalidates recipes.
+// SDK version + content hash of every TPC kernel library on GC_KERNEL_PATH:
+// hashing file bytes (instead of mtime) avoids spurious recipe invalidation on identical rebuilds,
+// while still invalidating immediately whenever a kernel binary actually changes.
 const std::string& environment_salt() {
     static std::string salt = [] {
         std::ostringstream s;
         char driver[256] = {};
         (void)synDriverGetVersion(driver, sizeof(driver));
-        s << "g2e-recipe-v2 driver=" << driver;
+        s << "g2e-recipe-v3 driver=" << driver;
         const char* path = std::getenv("GC_KERNEL_PATH");
         std::istringstream libs(path ? path : "");
         std::string item;
+        std::vector<char> buf(1u << 20);
         while (std::getline(libs, item, ':')) {
             if (item.empty()) continue;
             struct stat st {};
-            if (stat(item.c_str(), &st) == 0) s << " " << item << ":" << st.st_size << ":" << st.st_mtime;
-            else s << " " << item << ":missing";
+            if (stat(item.c_str(), &st) != 0) {
+                s << " " << item << ":missing";
+                continue;
+            }
+            const auto slash = item.find_last_of('/');
+            const std::string base = (slash == std::string::npos) ? item : item.substr(slash + 1);
+            std::ifstream f(item, std::ios::binary);
+            if (!f) {
+                s << " " << base << ":" << st.st_size << ":" << st.st_mtime;
+                continue;
+            }
+            Hash128 h;
+            while (f) {
+                f.read(buf.data(), std::streamsize(buf.size()));
+                const auto got = f.gcount();
+                if (got > 0) h.add(buf.data(), size_t(got));
+            }
+            s << " " << base << ":" << st.st_size << ":" << h.hex();
         }
         return s.str();
     }();

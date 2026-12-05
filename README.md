@@ -436,7 +436,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-This builds the engine library, the custom TPC kernel library (`tpc/flashinfer_gaudi`) and the server `build/g2e_server`. Set `SYNAPSEAI_ROOT` if the SDK is not installed under `/usr`.
+This builds the isolated per-model engine libraries, per-model custom TPC kernel libraries (`libg2e_tpc_{qwen35,qwen4_moe,qwen4_exp,inkling,h3}.so`), dedicated model servers (`build/g2e_qwen35_server`, `build/g2e_qwen4_moe_server`, `build/g2e_qwen4_exp_server`, `build/g2e_inkling2_server`, `build/g2e_qwen21_server`, `build/g2e_h3_image_server`, `build/g2e_h3_server`), and the auto-dispatching wrapper `build/g2e_server`. You can also build a single model in isolation (e.g. `cmake --build build --target g2e_qwen4_moe_server`) without rebuilding or invalidating other models' TPC libraries or recipe caches. Set `SYNAPSEAI_ROOT` if the SDK is not installed under `/usr`.
 
 ## Models
 
@@ -547,12 +547,12 @@ Requests and responses follow vLLM's OpenAI-compatible server, so existing clien
 ## Repository layout
 
 ```
-apps/                 g2e_server (Qwen4-35B-A3B / Qwen3.8-Flash-Next / Qwen3.8-27B / Inkling-2-Mini),
+apps/                 per-model OpenAI servers (g2e_qwen35_server, g2e_qwen4_moe_server, g2e_qwen4_exp_server,
+                      g2e_inkling2_server) + shared HTTP frontend (apps/server/) + auto-dispatching g2e_server,
                       g2e_qwen21_server, g2e_h3_image_server, g2e_h3_server, g2e_h3_cli
-include/g2e/, src/    core SynapseAI + Direct MME/SRAM engines (Qwen4 MoE + Rolling-SRAM QSA + Hybrid-4/8,
-                      Qwen3.8-Flash-Next NVFP4 MoE, Qwen3.8-27B + GDN + DSpeed/DSpine, Inkling-2-Mini + DSpark,
-                      Qwen-Image-2.1, MiniMax-H3-Image, MiniMax-H3 Video & Audio)
-tpc/flashinfer_gaudi/ custom TPC-C kernels (GDN, QSA, MoE FP8/NVFP4/MXFP8, norm+quant, softmax, H3 AdaLN/RoPE/DirectAttn)
+include/g2e/, src/    isolated per-model SynapseAI + Direct MME/SRAM modules (g2e_base + g2e_qwen35, g2e_qwen4_moe,
+                      g2e_qwen4_exp, g2e_inkling2, g2e_h3, g2e_qwen21) with content-hashed recipe caching
+tpc/flashinfer_gaudi/ per-model custom TPC-C kernel libraries (libg2e_tpc_{qwen35,qwen4_moe,qwen4_exp,inkling,h3}.so)
 monitor/              GaudiInfer Studio & Monitor WebUI (bilingual ZH/EN, zero pip deps)
 docs/                 benchmark CSVs (docs/benchmarks/), SVG charts (docs/images/), model docs
 tools/                weight converters (.g2w packs), MME descriptors, and launchers

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "gc_interface.h"
+#include "gdn_prefill_shared_gaudi2.hpp"
 #include "tpc_kernel_lib_interface.h"
 
 struct GdnSpecPrepBf16Gaudi2 {
@@ -60,18 +61,6 @@ struct GdnSpecPrepBatchBf16Gaudi2 {
                                                  tpc_lib_api::HabanaKernelInstantiation* out);
 };
 
-struct AttnQkvPrepBf16Gaudi2 {
-    static constexpr const char* name = "flashinfer_gaudi_attn_qkv_prep_bf16_gaudi2";
-    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
-                                                 tpc_lib_api::HabanaKernelInstantiation* out);
-};
-
-struct AttnQkvPrepF8Gaudi2 {
-    static constexpr const char* name = "flashinfer_gaudi_attn_qkv_prep_f8_gaudi2";
-    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
-                                                 tpc_lib_api::HabanaKernelInstantiation* out);
-};
-
 struct GdnPrefillConvPrepBf16Gaudi2 {
     static constexpr const char* name = "flashinfer_gaudi_gdn_prefill_conv_prep_bf16_gaudi2";
     tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
@@ -80,12 +69,6 @@ struct GdnPrefillConvPrepBf16Gaudi2 {
 
 struct GdnPrefillGateQuantBf16Gaudi2 {
     static constexpr const char* name = "flashinfer_gaudi_gdn_prefill_gate_quant_bf16_gaudi2";
-    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
-                                                 tpc_lib_api::HabanaKernelInstantiation* out);
-};
-
-struct GdnPrefillDecayPrepBf16Gaudi2 {
-    static constexpr const char* name = "flashinfer_gaudi_gdn_prefill_decay_prep_bf16_gaudi2";
     tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in,
                                                  tpc_lib_api::HabanaKernelInstantiation* out);
 };

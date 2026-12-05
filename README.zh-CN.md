@@ -436,7 +436,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-会编译引擎库、自研 TPC 内核库（`tpc/flashinfer_gaudi`）和服务器 `build/g2e_server`。SDK 不在 `/usr` 下时，设置 `SYNAPSEAI_ROOT`。
+会编译完全解耦的各模型独立引擎库、各自独立的 TPC 内核库（`libg2e_tpc_{qwen35,qwen4_moe,qwen4_exp,inkling,h3}.so`）、各模型专用服务器（`build/g2e_qwen35_server`、`build/g2e_qwen4_moe_server`、`build/g2e_qwen4_exp_server`、`build/g2e_inkling2_server`、`build/g2e_qwen21_server`、`build/g2e_h3_image_server`、`build/g2e_h3_server`）以及自动路由封装 `build/g2e_server`。也支持单模型增量编译（如 `cmake --build build --target g2e_qwen4_moe_server`），不会触发其他模型的重新链接或 Synapse recipe 缓存失效。SDK 不在 `/usr` 下时，设置 `SYNAPSEAI_ROOT`。
 
 ## 模型准备
 
@@ -548,12 +548,12 @@ curl http://localhost:8000/v1/chat/completions -H 'Content-Type: application/jso
 ## 目录结构
 
 ```
-apps/                 g2e_server（Qwen4-35B-A3B / Qwen3.8-Flash-Next / Qwen3.8-27B / Inkling-2-Mini）、
+apps/                 各模型独立 OpenAI 服务器（g2e_qwen35_server、g2e_qwen4_moe_server、g2e_qwen4_exp_server、
+                      g2e_inkling2_server）+ 公共 HTTP 前端（apps/server/）+ 自动路由 g2e_server、
                       g2e_qwen21_server、g2e_h3_image_server、g2e_h3_server、g2e_h3_cli
-include/g2e/, src/    核心 SynapseAI + Direct MME/SRAM 引擎（Qwen4 MoE + Rolling-SRAM QSA + Hybrid-4/8、
-                      Qwen3.8-Flash-Next NVFP4 MoE、Qwen3.8-27B + GDN + DSpeed/DSpine、Inkling-2-Mini + DSpark、
-                      Qwen-Image-2.1、MiniMax-H3-Image、MiniMax-H3 音视频）
-tpc/flashinfer_gaudi/ 自研 TPC-C 内核（GDN、QSA、MoE FP8/NVFP4/MXFP8、融合归一化量化、Softmax、H3 AdaLN/RoPE/DirectAttn）
+include/g2e/, src/    解耦的独立模型引擎模块（g2e_base + g2e_qwen35、g2e_qwen4_moe、g2e_qwen4_exp、g2e_inkling2、
+                      g2e_h3、g2e_qwen21）与基于 .so 内容哈希的 recipe 缓存隔离
+tpc/flashinfer_gaudi/ 按模型拆分的自研 TPC-C 内核库（libg2e_tpc_{qwen35,qwen4_moe,qwen4_exp,inkling,h3}.so）
 monitor/              GaudiInfer Studio & Monitor 一体化工作台（中英双语、零 pip 依赖）
 docs/                 实测原始 CSV（docs/benchmarks/）、SVG 图表（docs/images/）、模型说明文档
 tools/                权重转换（生成 .g2w 权重包）、MME 描述符与启动脚本

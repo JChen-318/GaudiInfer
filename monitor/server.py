@@ -85,7 +85,8 @@ ENGINE_SPECS = {
         "subtitle": "FP8 + DSpine-b16 + Vision · 256K 上下文",
         "kind": "chat",
         "port": int(os.environ.get("G2E_LLM_PORT", "8001")),
-        "binary": "g2e_server",
+        "binary": "g2e_qwen35_server",
+        "fallback_binary": "g2e_server",
         "hbm_est": "~33 GiB + 动态 KV",
         "speed_hint": "~180–210 tok/s · 看图 + 思考",
     },
@@ -96,7 +97,8 @@ ENGINE_SPECS = {
         "subtitle": "FP8 256E MoE + DFlash2 / 原生 MTP 投机解码 + QSA 稀疏 + PLE · 1M 上下文 · Vision",
         "kind": "chat",
         "port": int(os.environ.get("G2E_Q4M_PORT", "8005")),
-        "binary": "g2e_server",
+        "binary": "g2e_qwen4_moe_server",
+        "fallback_binary": "g2e_server",
         "hbm_est": "~39 GiB 权重/引擎 + 动态 KV (~50 GiB · 8 槽位 / 满 1M 仅 22.7 GiB)",
         "speed_hint": "Prefill 30.1K+ (1M 均值 ~24K) · Decode 200–367 tok/s · 1M 上下文 · 看图",
     },
@@ -107,7 +109,8 @@ ENGINE_SPECS = {
         "subtitle": "NVFP4 512E MoE + DFlash2 投机解码 + QSA 稀疏 + PLE · Vision",
         "kind": "chat",
         "port": int(os.environ.get("G2E_Q4E_PORT", "8004")),
-        "binary": "g2e_server",
+        "binary": "g2e_qwen4_exp_server",
+        "fallback_binary": "g2e_server",
         "hbm_est": "~76.6 GiB 权重/引擎 + 剩余全部 KV (~16.8 GiB · 双并发满 256K)",
         "speed_hint": "单路 ~145–260 tok/s (2×8 ~263 tok/s) · Prefill 12.5K–15.3K · 双并发 256K · 看图",
     },
@@ -118,7 +121,8 @@ ENGINE_SPECS = {
         "subtitle": "Looped MoE + DSpark + Vision · 1M 上下文",
         "kind": "chat",
         "port": int(os.environ.get("G2E_INK_PORT", "8003")),
-        "binary": "g2e_server",
+        "binary": "g2e_inkling2_server",
+        "fallback_binary": "g2e_server",
         "hbm_est": "~50 GiB（含 BF16 权重缓存）+ 动态 KV",
         "speed_hint": "~90–170 tok/s · 8 槽位批量解码",
     },
@@ -174,6 +178,18 @@ def pick_existing(*candidates) -> str:
     return str(candidates[-1])
 
 
+def resolve_engine_binary(spec: dict) -> pathlib.Path:
+    primary = BUILD_DIR / spec["binary"]
+    if primary.is_file():
+        return primary
+    fb = spec.get("fallback_binary")
+    if fb:
+        alt = BUILD_DIR / fb
+        if alt.is_file():
+            return alt
+    return primary
+
+
 def discover_h3_loras():
     loras = []
     candidates = [
@@ -209,7 +225,7 @@ def build_engine_command(engine_id: str):
         env["SCAL_CFG_FILE_PATH"] = scal_cfg
 
     spec = ENGINE_SPECS[engine_id]
-    bin_path = str(BUILD_DIR / spec["binary"])
+    bin_path = str(resolve_engine_binary(spec))
     port = str(spec["port"])
 
     if engine_id == "llm":
@@ -774,7 +790,7 @@ class EngineManager:
         self.started_ts = None
         self.status_msg = "空闲"
         self._switch_seq = 0
-        self.can_manage = BUILD_DIR.is_dir() and any((BUILD_DIR / s["binary"]).is_file() for s in ENGINE_SPECS.values())
+        self.can_manage = BUILD_DIR.is_dir() and any(resolve_engine_binary(s).is_file() for s in ENGINE_SPECS.values())
         LOG_DIR.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
@@ -868,7 +884,7 @@ class EngineManager:
                 pass
 
         # 3. Stop any externally launched host g2e_*_server processes holding /dev/accel/accel0
-        bins = [s["binary"] for s in ENGINE_SPECS.values()]
+        bins = sorted({b for s in ENGINE_SPECS.values() for b in (s["binary"], s.get("fallback_binary")) if b})
         for sig in (signal.SIGTERM, signal.SIGKILL):
             pids = []
             for b in bins:
@@ -931,7 +947,7 @@ class EngineManager:
         if not self.can_manage:
             return False, "当前环境未挂载宿主机编译目录，无法自动切换引擎"
         spec = ENGINE_SPECS[engine_id]
-        bin_path = BUILD_DIR / spec["binary"]
+        bin_path = resolve_engine_binary(spec)
         if not bin_path.is_file():
             return False, f"未找到可执行文件: {bin_path}"
 
@@ -1100,7 +1116,7 @@ class EngineManager:
                     "url": f"http://127.0.0.1:{sp['port']}",
                     "healthy": bool(healthy_map.get(eid)),
                     "loading": st == "loading" and tgt == eid and not healthy_map.get(eid),
-                    "installed": (BUILD_DIR / sp["binary"]).is_file(),
+                    "installed": resolve_engine_binary(sp).is_file(),
                 }
             )
         return {

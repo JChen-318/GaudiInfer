@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "row_quant_f8_gaudi2.hpp"
 #include "tpc_kernel_lib_interface.h"
 
 #define Q4E_DECL(Class, Guid) \
@@ -26,7 +27,6 @@ Q4E_DECL(Q4eQsaMaskBf16Gaudi2,       "custom_q4e_qsa_mask_bf16_gaudi2")
 Q4E_DECL(Q4eKvCommitBf16Gaudi2,      "custom_q4e_kv_commit_bf16_gaudi2")
 Q4E_DECL(Q4eHcMeanBf16Gaudi2,        "custom_q4e_hc_mean_bf16_gaudi2")
 Q4E_DECL(Q4eGdnDecayInv64Bf16Gaudi2, "custom_q4e_gdn_decay_inv64_bf16_gaudi2")
-Q4E_DECL(Q4eRowQuantF8Gaudi2,        "custom_q4e_row_quant_f8_gaudi2")
 Q4E_DECL(Q4eGdnDeltaSubBf16Gaudi2,   "custom_q4e_gdn_delta_sub_bf16_gaudi2")
 Q4E_DECL(Q4eGdnStateUpdF32Bf16Gaudi2,"custom_q4e_gdn_state_upd_f32_bf16_gaudi2")
 Q4E_DECL(Q4eGdnBaPrepF32Gaudi2,      "custom_q4e_gdn_ba_prep_f32_gaudi2")

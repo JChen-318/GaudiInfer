@@ -3469,11 +3469,13 @@ std::vector<std::vector<float>> Qwen35::prefill_batch(std::span<const uint32_t> 
                 const std::string cp = "chunk" + std::to_string(gdn_chunk()) + ".";
                 const bool fg = gdn_prefill_fast_enabled() && gdn_chunk() == 64 && cfg_.lin_k_dim == 128 && cfg_.lin_v_dim == 128 &&
                                 cfg_.lin_v_heads <= 64 && (cfg_.lin_v_heads % 4) == 0 && fused_gate_quant();
-                static const bool vlm_inv = (std::getenv("G2E_GDN_VLM_INV") && std::string(std::getenv("G2E_GDN_VLM_INV")) == "1");
-                std::vector<std::string> names = fg ? std::vector<std::string>{"upper"}
-                                                    : std::vector<std::string>{"upper", "strict", "inclusive", "lower", "eye", "diag8"};
-                if (!(fg && vlm_inv))
+                std::vector<std::string> names;
+                if (fg) {
+                    names = gdn_chunks_fast_const_names({cfg_.lin_k_heads, cfg_.lin_v_heads, cfg_.lin_k_dim, cfg_.lin_v_dim, B}, true);
+                } else {
+                    names = {"upper", "strict", "inclusive", "lower", "eye", "diag8"};
                     for (uint32_t sz = 8; sz < gdn_chunk(); sz *= 2) names.push_back("ll" + std::to_string(sz));
+                }
                 for (const auto& nm : names) gb.push_back({cp + nm, &aux_, aux_off_.at(cp + nm)});
             }
             gdn_prefill_batch_recipe(B, T).enqueue(stream_, gb);
@@ -4903,11 +4905,13 @@ void Qwen35::run_layers(std::span<const int32_t> tokens, bool spec, std::vector<
             const bool fg = !spec && T >= 64 && (T % 64) == 0 && gdn_chunk() == 64 && gdn_prefill_fast_enabled() &&
                             fused_gate_quant() && debug_layer_ < 0 && cfg_.lin_k_dim == 128 && cfg_.lin_v_dim == 128 &&
                             cfg_.lin_v_heads <= 64 && (cfg_.lin_v_heads % 4) == 0;
-            static const bool vlm_inv = (std::getenv("G2E_GDN_VLM_INV") && std::string(std::getenv("G2E_GDN_VLM_INV")) == "1");
-            std::vector<std::string> names = fg ? std::vector<std::string>{"upper"}
-                                                : std::vector<std::string>{"upper", "strict", "inclusive", "lower", "eye", "diag8"};
-            if (!(fg && vlm_inv))
+            std::vector<std::string> names;
+            if (fg) {
+                names = gdn_chunks_fast_const_names({cfg_.lin_k_heads, cfg_.lin_v_heads, cfg_.lin_k_dim, cfg_.lin_v_dim, 1u}, true);
+            } else {
+                names = {"upper", "strict", "inclusive", "lower", "eye", "diag8"};
                 for (uint32_t sz = 8; sz < ck; sz *= 2) names.push_back("ll" + std::to_string(sz));
+            }
             for (const auto& nm : names) b.push_back({cp + nm, &aux_, aux_off_.at(cp + nm)});
         }
         if (T == 1 && std::getenv("G2E_T1_BF16_GDN") != nullptr && !flip_conv.empty()) {

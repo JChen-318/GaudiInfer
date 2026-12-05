@@ -10,6 +10,7 @@
 //   DELETE /v1/videos/{id}
 #include "g2e/direct_mme.hpp"
 #include "g2e/h3_pipeline.hpp"
+#include "g2e/runtime.hpp"
 
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -225,6 +226,9 @@ json job_to_json(const VideoJob& j, const std::string& model_name) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef G2E_TPC_LIB
+    g2e::set_default_tpc_lib(G2E_TPC_LIB);
+#endif
     try {
         std::string host = "0.0.0.0";
         int port = 8097;

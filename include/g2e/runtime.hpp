@@ -13,6 +13,10 @@ namespace g2e {
 // Throws std::runtime_error with the SDK's description when `status` is not synSuccess.
 void check(synStatus status, const char* operation);
 
+// Set the process's model-specific custom TPC kernel library path before constructing `Device`
+// (still overridden if the user explicitly exports G2E_TPC_LIB in the environment).
+void set_default_tpc_lib(std::string path);
+
 enum class DType : uint8_t { F32, BF16, F16, F8, I32, I64, I16, I8, U8 };
 uint64_t dtype_bytes(DType type);
 // device memory held by DeviceBuffers (bytes): now and the peak since start

@@ -37,6 +37,10 @@ std::vector<GdnConstant> gdn_chunk_constants(uint32_t C);
 // opt-out via G2E_OLD_PREFILL_GDN=1).
 bool gdn_prefill_fast_enabled();
 
+// Exact set of chunk64 constant names consumed by gdn_chunks_fast / gdn_chunks_prep for `d`
+// (single source of truth so callers never drift out of sync with the graph's launch tensors).
+std::vector<std::string> gdn_chunks_fast_const_names(const GdnChunkDims& d, bool bf16_u = true);
+
 // Fast BF16-MME chunked GDN for C == 64 (inputs qc/kc [nc*HK, 64, 128] bf16, vc [nc*HV, 64, 128] bf16,
 // g/beta [nc*64, HV] f32, state S [HV, 128, 128] f32). Returns (out_c [nc*HV, 64, 128] bf16, S' [HV, 128, 128] f32).
 std::pair<TensorId, TensorId> gdn_chunks_fast(Ops& o, const std::string& prefix, uint32_t nc, const GdnChunkDims& d,

@@ -22,7 +22,6 @@ Q4E_ELF(q4e_qsa_mask_bf16_gaudi2)
 Q4E_ELF(q4e_kv_commit_bf16_gaudi2)
 Q4E_ELF(q4e_hc_mean_bf16_gaudi2)
 Q4E_ELF(q4e_gdn_decay_inv64_bf16_gaudi2)
-Q4E_ELF(q4e_row_quant_f8_gaudi2)
 Q4E_ELF(q4e_gdn_delta_sub_bf16_gaudi2)
 Q4E_ELF(q4e_gdn_state_upd_f32_bf16_gaudi2)
 Q4E_ELF(q4e_gdn_ba_prep_f32_gaudi2)
@@ -41,15 +40,19 @@ Q4E_ELF(q4e_qsa_tile_select_gaudi2)
 Q4E_ELF(q4e_qsa_tile_mask_bf16_gaudi2)
 Q4E_ELF(q4e_qsa_tile_gather_kv_bf16_gaudi2)
 Q4E_ELF(q4e_hc_inject_norm_bf16_gaudi2)
+#ifndef G2E_TPC_NO_Q4M
 Q4E_ELF(q4m_hc_inject_norm_q8_bf16_gaudi2)
 Q4E_ELF(q4m_gdn_widen_vb_bf16_gaudi2)
 Q4E_ELF(q4m_gdn_state_upd_bf16_gaudi2)
 Q4E_ELF(q4m_qsa_score_bf16_gaudi2)
 Q4E_ELF(q4m_qsa_score_tilemax_bf16_gaudi2)
 Q4E_ELF(q4m_gdn_decay_x16_bf16_gaudi2)
+#endif
 Q4E_ELF(q4e_hc_silu_qtr_f8s_q8_bf16_gaudi2)
 Q4E_ELF(q4e_hc_mix_q8_f8s_bf16_gaudi2)
+#ifndef G2E_TPC_NO_Q4M
 Q4E_ELF(q4m_hc_inject_norm_f8s_q8_bf16_gaudi2)
+#endif
 
 namespace {
 using namespace tpc_lib_api;
@@ -351,6 +354,7 @@ GlueCodeReturn Q4eGdnDecayInv64Bf16Gaudi2::GetGcDefinitions(HabanaKernelParams* 
     return GLUE_SUCCESS;
 }
 
+#ifndef G2E_TPC_NO_Q4M
 GlueCodeReturn Q4mGdnDecayX16Bf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out) {
     static const TensorDataType it[] = {B, B, F, F};
     static const TensorDataType ot[] = {B, B, B, B, B, B, B, B, F};
@@ -398,25 +402,7 @@ GlueCodeReturn Q4mGdnDecayX16Bf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in
     Map(out->outputTensorAccessPattern[8], 2, 0, 1, 0, 0);
     return GLUE_SUCCESS;
 }
-
-GlueCodeReturn Q4eRowQuantF8Gaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out) {
-    static const TensorDataType it[] = {B}, ot[] = {F8, F};
-    const Spec s{1, 2, it, ot, 0, &_binary_q4e_row_quant_f8_gaudi2_o_start, &_binary_q4e_row_quant_f8_gaudi2_o_end};
-    if (!in || in->inputTensorNr < 1) return GLUE_FAILED;
-    const auto& x = in->inputTensors[0].geometry;
-    if (x.dims != 2 || x.maxSizes[0] == 0 || (x.maxSizes[0] % 64) != 0) return GLUE_INCOMPATIBLE_INPUT_SIZE;
-    const uint64_t K = x.maxSizes[0], M = x.maxSizes[1];
-    const uint64_t idx[1] = {M};
-    const auto rc = glue(in, out, s, 1, idx);
-    if (rc != GLUE_SUCCESS) return rc;
-    Map(out->inputTensorAccessPattern[0], 0, 0, 0, 0, int(K - 1));
-    Map(out->inputTensorAccessPattern[0], 1, 0, 1, 0, 0);
-    Map(out->outputTensorAccessPattern[0], 0, 0, 0, 0, int(K - 1));
-    Map(out->outputTensorAccessPattern[0], 1, 0, 1, 0, 0);
-    Map(out->outputTensorAccessPattern[1], 0, 0, 0, 0, int(in->outputTensors[1].geometry.maxSizes[0] - 1));
-    Map(out->outputTensorAccessPattern[1], 1, 0, 1, 0, 0);
-    return GLUE_SUCCESS;
-}
+#endif
 
 GlueCodeReturn Q4eGdnDeltaSubBf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out) {
     static const TensorDataType it[] = {F, F}, ot[] = {B};
@@ -821,6 +807,7 @@ GlueCodeReturn Q4eHcInjectNormBf16Gaudi2::GetGcDefinitions(HabanaKernelParams* i
     return GLUE_SUCCESS;
 }
 
+#ifndef G2E_TPC_NO_Q4M
 GlueCodeReturn Q4mHcInjectNormQ8Bf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out) {
     static const TensorDataType it[] = {B, B, B, B}, ot[] = {B, B, F8, F};
     const Spec s{4, 4, it, ot, 4, &_binary_q4m_hc_inject_norm_q8_bf16_gaudi2_o_start, &_binary_q4m_hc_inject_norm_q8_bf16_gaudi2_o_end};
@@ -946,6 +933,7 @@ GlueCodeReturn Q4mQsaScoreTilemaxBf16Gaudi2::GetGcDefinitions(HabanaKernelParams
     Map(out->outputTensorAccessPattern[0], 1, 1, 1, 0, 0);
     return GLUE_SUCCESS;
 }
+#endif
 
 GlueCodeReturn Q4eHcSiluQtrF8sQ8Bf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out) {
     static const TensorDataType it[] = {B, F, F}, ot[] = {F8, F};
@@ -998,6 +986,7 @@ GlueCodeReturn Q4eHcMixQ8F8sBf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in,
     return GLUE_SUCCESS;
 }
 
+#ifndef G2E_TPC_NO_Q4M
 GlueCodeReturn Q4mHcInjectNormF8sQ8Bf16Gaudi2::GetGcDefinitions(HabanaKernelParams* in, HabanaKernelInstantiation* out) {
     static const TensorDataType it[] = {B, B, B, B, F, B}, ot[] = {B, B, F8, F};
     const Spec s{6, 4, it, ot, 4, &_binary_q4m_hc_inject_norm_f8s_q8_bf16_gaudi2_o_start, &_binary_q4m_hc_inject_norm_f8s_q8_bf16_gaudi2_o_end};
@@ -1027,3 +1016,4 @@ GlueCodeReturn Q4mHcInjectNormF8sQ8Bf16Gaudi2::GetGcDefinitions(HabanaKernelPara
     Map(out->outputTensorAccessPattern[3], 1, 1, 1, 0, 0);
     return GLUE_SUCCESS;
 }
+#endif

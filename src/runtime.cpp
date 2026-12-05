@@ -55,22 +55,32 @@ const char* dtype_name(DType type) {
 namespace {
 std::mutex lifecycle_mutex;
 bool acquired = false;
+std::string configured_tpc_lib;
 void cleanup(synStatus status, const char* operation) noexcept {
     if (status != synSuccess) std::fprintf(stderr, "g2e: cleanup %s failed (status %d)\n", operation, status);
 }
-// GC_KERNEL_PATH: the SDK's TPC kernel library plus ours (built next to the engine; G2E_TPC_LIB overrides).
+// GC_KERNEL_PATH: the SDK's TPC kernel library plus ours (per-model library via set_default_tpc_lib,
+// falling back to G2E_TPC_LIB compile-time default; G2E_TPC_LIB env var always overrides).
 void default_kernel_path() {
     std::string path;
     const char* existing = std::getenv("GC_KERNEL_PATH");
     path = existing && *existing ? existing : "/usr/lib/habanalabs/libtpc_kernels.so";
-#ifdef G2E_TPC_LIB
     const char* override_lib = std::getenv("G2E_TPC_LIB");
-    const std::string ours = override_lib ? override_lib : G2E_TPC_LIB;
-    if (!ours.empty() && path.find(ours) == std::string::npos) path += ":" + ours;
+    std::string ours;
+    if (override_lib && *override_lib) ours = override_lib;
+    else if (!configured_tpc_lib.empty()) ours = configured_tpc_lib;
+#ifdef G2E_TPC_LIB
+    else ours = G2E_TPC_LIB;
 #endif
+    if (!ours.empty() && path.find(ours) == std::string::npos) path += ":" + ours;
     setenv("GC_KERNEL_PATH", path.c_str(), 1);
 }
 }  // namespace
+
+void set_default_tpc_lib(std::string path) {
+    std::lock_guard lock(lifecycle_mutex);
+    configured_tpc_lib = std::move(path);
+}
 
 namespace detail {
 struct DeviceState {

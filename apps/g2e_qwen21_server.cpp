@@ -6,6 +6,7 @@
 //   POST /v1/images/generations  (application/json -> {"created":..., "data":[{"b64_json":"..."}]})
 //   POST /v1/images/edits        (multipart/form-data -> {"created":..., "data":[{"b64_json":"..."}]})
 #include "g2e/qwen21_pipeline.hpp"
+#include "g2e/runtime.hpp"
 
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -62,6 +63,9 @@ bool parse_bool_str(const std::string& v) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef G2E_TPC_LIB
+    g2e::set_default_tpc_lib(G2E_TPC_LIB);
+#endif
     try {
         std::string host = "0.0.0.0";
         int port = 8098;

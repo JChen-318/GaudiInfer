@@ -41,14 +41,14 @@ WORKDIR /src
 COPY . .
 
 RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build build --target g2e_server g2e_h3_server g2e_h3_cli g2e_qwen21_server g2e_h3_image_server -j"$(nproc)" \
+    && cmake --build build --target g2e_qwen35_server g2e_qwen4_moe_server g2e_qwen4_exp_server g2e_inkling2_server g2e_server g2e_h3_server g2e_h3_cli g2e_qwen21_server g2e_h3_image_server flashinfer_gaudi_kernels -j"$(nproc)" \
     && mkdir -p /stage/opt/gaudiinfer/bin /stage/opt/gaudiinfer/lib /stage/opt/gaudiinfer/tools \
-    && cp build/g2e_server build/g2e_h3_server build/g2e_h3_cli build/g2e_qwen21_server build/g2e_h3_image_server /stage/opt/gaudiinfer/bin/ \
-    && cp build/tpc/flashinfer_gaudi/libflashinfer_gaudi_kernels.so /stage/opt/gaudiinfer/lib/ \
+    && cp build/g2e_qwen35_server build/g2e_qwen4_moe_server build/g2e_qwen4_exp_server build/g2e_inkling2_server build/g2e_server build/g2e_h3_server build/g2e_h3_cli build/g2e_qwen21_server build/g2e_h3_image_server /stage/opt/gaudiinfer/bin/ \
+    && cp build/tpc/flashinfer_gaudi/libg2e_tpc_*.so build/tpc/flashinfer_gaudi/libflashinfer_gaudi_kernels.so /stage/opt/gaudiinfer/lib/ \
     && find build/tpc/flashinfer_gaudi -maxdepth 1 -name '*.o' ! -name '*_embedded.o' \
         -exec cp {} /stage/opt/gaudiinfer/lib/ \; \
     && cp tools/scal-g2e-direct.json tools/scal-g2e-ink.json /stage/opt/gaudiinfer/tools/ \
-    && cp -r tools/mme_descs_R128 tools/mme_descs_R16 tools/mme_descs_h3 tools/mme_descs_ink /stage/opt/gaudiinfer/tools/ \
+    && cp -r tools/mme_descs_R128 tools/mme_descs_R16 tools/mme_descs_R32 tools/mme_descs_h3 tools/mme_descs_ink tools/mme_descs_q4e tools/mme_descs_q4m /stage/opt/gaudiinfer/tools/ \
     && cp docker/entrypoint.sh /stage/opt/gaudiinfer/entrypoint.sh \
     && sed -i 's/\r$//' /stage/opt/gaudiinfer/entrypoint.sh \
     && chmod +x /stage/opt/gaudiinfer/entrypoint.sh

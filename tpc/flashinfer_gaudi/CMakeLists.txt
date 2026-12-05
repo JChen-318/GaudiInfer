@@ -12,6 +12,11 @@ set(TPC_INCLUDE_DIR "/usr/lib/habanatools/include" CACHE PATH "TPC compiler incl
 set(HABANA_INCLUDE_DIR "/usr/include/habanalabs" CACHE PATH "Gaudi host API include directory")
 
 set(TPC_EMBEDDED_OBJECTS)
+set(TPC_DIRECT_QWEN35)
+set(TPC_DIRECT_QWEN4_MOE)
+set(TPC_DIRECT_QWEN4_EXP)
+set(TPC_DIRECT_INKLING)
+set(TPC_DIRECT_H3)
 set(WY_EXTRA "" CACHE STRING "extra tpc-clang flags for experiments")
 separate_arguments(WY_EXTRA)
 foreach(KERNEL
@@ -538,7 +543,229 @@ foreach(KERNEL
     )
     set_source_files_properties("${TPC_EMBEDDED_OBJECT}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
     list(APPEND TPC_EMBEDDED_OBJECTS "${TPC_EMBEDDED_OBJECT}")
+    if(KERNEL MATCHES "^direct_" OR KERNEL MATCHES "^q35_" OR
+       KERNEL STREQUAL "gdn_mtp_wyod_f32_gaudi2" OR KERNEL STREQUAL "gdn_state_commit_f32_gaudi2" OR
+       KERNEL STREQUAL "gdn_tree_commit_f32_gaudi2" OR KERNEL STREQUAL "gdn_tree_wyod_f32_gaudi2")
+        list(APPEND TPC_DIRECT_QWEN35 "${TPC_OBJECT}")
+    endif()
+    if(KERNEL MATCHES "^q4e_" OR KERNEL STREQUAL "attn_qkv_prep_bf16_gaudi2")
+        list(APPEND TPC_DIRECT_QWEN4_EXP "${TPC_OBJECT}")
+        list(APPEND TPC_DIRECT_QWEN4_MOE "${TPC_OBJECT}")
+    endif()
+    if(KERNEL MATCHES "^q4m_")
+        list(APPEND TPC_DIRECT_QWEN4_MOE "${TPC_OBJECT}")
+    endif()
+    if(KERNEL MATCHES "^ink_")
+        list(APPEND TPC_DIRECT_INKLING "${TPC_OBJECT}")
+    endif()
+    if(KERNEL MATCHES "^h3_")
+        list(APPEND TPC_DIRECT_H3 "${TPC_OBJECT}")
+    endif()
 endforeach()
+
+# Per-model DirectRuntime .o dependency targets so building one model only compiles its own TPC kernels.
+add_custom_target(g2e_tpc_qwen35_objs    DEPENDS ${TPC_DIRECT_QWEN35})
+add_custom_target(g2e_tpc_qwen4_moe_objs DEPENDS ${TPC_DIRECT_QWEN4_MOE})
+add_custom_target(g2e_tpc_qwen4_exp_objs DEPENDS ${TPC_DIRECT_QWEN4_EXP})
+add_custom_target(g2e_tpc_inkling_objs   DEPENDS ${TPC_DIRECT_INKLING})
+add_custom_target(g2e_tpc_h3_objs        DEPENDS ${TPC_DIRECT_H3})
+
+function(g2e_add_tpc_module TARGET_NAME MOD_MACRO)
+    cmake_parse_arguments(MOD "" "" "SOURCES;KERNELS" ${ARGN})
+    set(MOD_EMB_OBJS)
+    foreach(K ${MOD_KERNELS})
+        list(APPEND MOD_EMB_OBJS "${CMAKE_CURRENT_BINARY_DIR}/${K}_embedded.o")
+    endforeach()
+    add_library(${TARGET_NAME} SHARED
+        host/entry_points_modular.cpp
+        host/add_rmsnorm_quant_bf16_gaudi2.cpp
+        host/silu_mul_quant_bf16_gaudi2.cpp
+        host/row_quant_f8_gaudi2.cpp
+        ${MOD_SOURCES}
+        "${CMAKE_CURRENT_BINARY_DIR}/add_rmsnorm_quant_bf16_gaudi2_embedded.o"
+        "${CMAKE_CURRENT_BINARY_DIR}/add_rmsnorm_quant_bf16_gaudi2_small_embedded.o"
+        "${CMAKE_CURRENT_BINARY_DIR}/add_rmsnorm_quant_bf16_gaudi2_no_norm_embedded.o"
+        "${CMAKE_CURRENT_BINARY_DIR}/add_rmsnorm_quant_bf16_gaudi2_dq_embedded.o"
+        "${CMAKE_CURRENT_BINARY_DIR}/silu_mul_quant_bf16_gaudi2_embedded.o"
+        "${CMAKE_CURRENT_BINARY_DIR}/silu_mul_quant_dq_bf16_gaudi2_embedded.o"
+        "${CMAKE_CURRENT_BINARY_DIR}/q4e_row_quant_f8_gaudi2_embedded.o"
+        ${MOD_EMB_OBJS}
+    )
+    target_compile_definitions(${TARGET_NAME} PRIVATE ${MOD_MACRO}=1)
+    target_include_directories(${TARGET_NAME} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/host"
+        "${TPC_INCLUDE_DIR}"
+        "${HABANA_INCLUDE_DIR}"
+    )
+    target_compile_options(${TARGET_NAME} PRIVATE -Wall -Wextra -Werror -fno-strict-aliasing)
+    target_link_options(${TARGET_NAME} PRIVATE -Wl,-z,noexecstack)
+endfunction()
+
+# Isolated per-model TPC shared libraries (loaded via g2e::set_default_tpc_lib):
+# editing/relinking any model family leaves all other families' .so bytes and recipe caches untouched.
+g2e_add_tpc_module(g2e_tpc_qwen35 G2E_TPC_MOD_QWEN35
+    SOURCES
+        host/gdn_packed_decode_f32_gaudi2.cpp
+        host/gdn_prefill_shared_gaudi2.cpp
+        host/gdn_spec_prep_bf16_gaudi2.cpp
+        host/gdn_tree_f32_gaudi2.cpp
+        host/gated_norm_quant_bf16_gaudi2.cpp
+        host/masked_softmax_bf16_gaudi2.cpp
+        host/silu_and_mul_bf16_gaudi2.cpp
+        host/spec_conv_bf16_gaudi2.cpp
+    KERNELS
+        gdn_packed_decode_f32_gaudi2
+        attn_qkv_prep_bf16_gaudi2
+        attn_qkv_prep_f8_gaudi2
+        gdn_prefill_decay_prep_bf16_gaudi2
+        gdn_spec_prep_bf16_gaudi2
+        gdn_spec_prep_batch_bf16_gaudi2
+        gdn_mtp_wyo_f32_gaudi2
+        gdn_mtp_wyo8_f32_gaudi2
+        gdn_mtp_wyod_f32_gaudi2
+        gdn_mtp_wyod8_f32_gaudi2
+        gdn_state_commit_f32_gaudi2
+        row_softmax_stats_f32_gaudi2
+        row_softmax_stats_cmax_f32_gaudi2
+        gdn_prefill_conv_prep_bf16_gaudi2
+        gdn_prefill_gate_quant_bf16_gaudi2
+        dspine_bridge_norm_bf16_gaudi2
+        dspine_bridge_codes_bf16_gaudi2
+        dspine_bridge_gate_bf16_gaudi2
+        dspine_bridge_post_bf16_gaudi2
+        dspine_qkv_prep_bf16_gaudi2
+        q35_topk64_stats_f32_gaudi2
+        dspeed_attn_sm_bf16_gaudi2
+        dspeed_attn_merge_q8_bf16_gaudi2
+        dspeed_bridge_gate_bf16_gaudi2
+        dspeed_bridge_post_q8_bf16_gaudi2
+        gdn_tree_conv_prep_bf16_gaudi2
+        gdn_tree_verify_f32_gaudi2
+        gdn_tree_wyod_f32_gaudi2
+        gdn_tree_commit_f32_gaudi2
+        gated_norm_quant_bf16_gaudi2
+        row_quant_bf16_gaudi2
+        masked_softmax_bf16_gaudi2
+        masked_softmax_bf16m_gaudi2
+        masked_softmax_bf16_f8_gaudi2
+        masked_softmax_f16_gaudi2
+        silu_and_mul_bf16_gaudi2
+        spec_conv_bf16_gaudi2
+)
+
+set(G2E_QWEN4_EXP_KERNELS
+    gdn_packed_decode_f32_gaudi2
+    attn_qkv_prep_bf16_gaudi2
+    attn_qkv_prep_f8_gaudi2
+    gdn_prefill_decay_prep_bf16_gaudi2
+    spec_conv_bf16_gaudi2
+    q4e_gdn_ba_prep_f32_gaudi2
+    q4e_gdn_conv_qkvz_bf16_gaudi2
+    q4e_gdn_conv_qkvz_f8s_bf16_gaudi2
+    q4e_gdn_decay_inv64_bf16_gaudi2
+    q4e_gdn_delta_sub_bf16_gaudi2
+    q4e_gdn_norm_sig_bf16_gaudi2
+    q4e_gdn_norm_sig_q8_f8s_gaudi2
+    q4e_gdn_norm_sig_q8_gaudi2
+    q4e_gdn_state_upd_f32_bf16_gaudi2
+    q4e_hc_inj_v8_bf16_gaudi2
+    q4e_hc_inject_bf16_gaudi2
+    q4e_hc_inject_f8s_bf16_gaudi2
+    q4e_hc_inject_norm_bf16_gaudi2
+    q4e_hc_mean_bf16_gaudi2
+    q4e_hc_mix_bf16_gaudi2
+    q4e_hc_mix_q8_bf16_gaudi2
+    q4e_hc_mix_q8_f8s_bf16_gaudi2
+    q4e_hc_norm_bf16_gaudi2
+    q4e_hc_silu_qtr_bf16_gaudi2
+    q4e_hc_silu_qtr_f8s_q8_bf16_gaudi2
+    q4e_kv_commit_bf16_gaudi2
+    q4e_moe_combine_hc_bf16_gaudi2
+    q4e_moe_dn_nvf4_gaudi2
+    q4e_moe_up_nvf4_gaudi2
+    q4e_ple_conv_bf16_gaudi2
+    q4e_ple_gate_bf16_gaudi2
+    q4e_qsa_bsc_to_mask_bf16_gaudi2
+    q4e_qsa_gate_q8_gaudi2
+    q4e_qsa_gather_kv_bf16_gaudi2
+    q4e_qsa_idx_prep_bf16_gaudi2
+    q4e_qsa_mask_bf16_gaudi2
+    q4e_qsa_row_thr_gaudi2
+    q4e_qsa_score_gaudi2
+    q4e_qsa_tile_gather_kv_bf16_gaudi2
+    q4e_qsa_tile_mask_bf16_gaudi2
+    q4e_qsa_tile_select_gaudi2
+    q4e_route512_gaudi2
+)
+
+g2e_add_tpc_module(g2e_tpc_qwen4_exp G2E_TPC_MOD_QWEN4_EXP
+    SOURCES
+        host/gdn_packed_decode_f32_gaudi2.cpp
+        host/gdn_prefill_shared_gaudi2.cpp
+        host/spec_conv_bf16_gaudi2.cpp
+        host/q4e_gaudi2.cpp
+    KERNELS ${G2E_QWEN4_EXP_KERNELS}
+)
+target_compile_definitions(g2e_tpc_qwen4_exp PRIVATE G2E_TPC_NO_Q4M=1)
+
+g2e_add_tpc_module(g2e_tpc_qwen4_moe G2E_TPC_MOD_QWEN4_MOE
+    SOURCES
+        host/gdn_packed_decode_f32_gaudi2.cpp
+        host/gdn_prefill_shared_gaudi2.cpp
+        host/spec_conv_bf16_gaudi2.cpp
+        host/q4e_gaudi2.cpp
+    KERNELS
+        ${G2E_QWEN4_EXP_KERNELS}
+        q4m_gdn_decay_x16_bf16_gaudi2
+        q4m_gdn_state_upd_bf16_gaudi2
+        q4m_gdn_widen_vb_bf16_gaudi2
+        q4m_hc_inject_norm_f8s_q8_bf16_gaudi2
+        q4m_hc_inject_norm_q8_bf16_gaudi2
+        q4m_qsa_score_bf16_gaudi2
+        q4m_qsa_score_tilemax_bf16_gaudi2
+)
+
+g2e_add_tpc_module(g2e_tpc_inkling G2E_TPC_MOD_INKLING
+    SOURCES
+        host/inkling_gaudi2.cpp
+    KERNELS
+        ink_attn_sm16_gaudi2
+        ink_attn_sm16f_gaudi2
+        ink_conv_bf16_gaudi2
+        ink_conv_dyn_bf16_gaudi2
+        ink_kv_commit_bf16_gaudi2
+        ink_mg_gaudi2
+        ink_mg_out_gaudi2
+        ink_mg_out_lut_gaudi2
+        ink_mix_f32p_gaudi2
+        ink_mix_gaudi2
+        ink_mxfp8_deq_bf16_gaudi2
+        ink_nvf4_deq_bf16_gaudi2
+        ink_qprep_bf16_gaudi2
+        ink_qprep_tau_bf16_gaudi2
+        ink_route_gaudi2
+)
+
+g2e_add_tpc_module(g2e_tpc_h3 G2E_TPC_MOD_H3
+    SOURCES
+        host/h3_adaln_bf16_gaudi2.cpp
+    KERNELS
+        h3_adaln_rmsnorm_quant_bf16_gaudi2
+        h3_fast_softmax_fp8_gaudi2
+        h3_gate_adaln_rmsnorm_quant_bf16_gaudi2
+        h3_gate_residual_bf16_gaudi2
+        h3_maxfree_exp_bf16_gaudi2
+        h3_qk_norm_rope_bf16_gaudi2
+        h3_qk_norm_rope_prep_bf16_gaudi2
+        h3_quant_v256_bf16_gaudi2
+        h3_row_quant_bf16_gaudi2
+        h3_silu_mul_quant_dual_bf16_gaudi2
+        h3_silu_mul_quant_dual_dq_bf16_gaudi2
+        h3_vvae_bias_silu_mul_quant_dq_bf16_gaudi2
+        h3_vvae_qk_norm_rope_bf16_gaudi2
+        h3_vvae_rmsnorm_quant_bf16_gaudi2
+        h3_vvae_scale_add_norm_quant_bf16_gaudi2
+)
 
 add_library(
     flashinfer_gaudi_kernels
@@ -547,12 +774,14 @@ add_library(
     host/add_rmsnorm_quant_bf16_gaudi2.cpp
     host/gated_norm_quant_bf16_gaudi2.cpp
     host/gdn_packed_decode_f32_gaudi2.cpp
+    host/gdn_prefill_shared_gaudi2.cpp
     host/gdn_spec_prep_bf16_gaudi2.cpp
     host/gdn_tree_f32_gaudi2.cpp
     host/h3_adaln_bf16_gaudi2.cpp
     host/inkling_gaudi2.cpp
     host/masked_softmax_bf16_gaudi2.cpp
     host/q4e_gaudi2.cpp
+    host/row_quant_f8_gaudi2.cpp
     host/silu_and_mul_bf16_gaudi2.cpp
     host/silu_mul_quant_bf16_gaudi2.cpp
     host/spec_conv_bf16_gaudi2.cpp

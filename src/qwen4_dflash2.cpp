@@ -1,7 +1,5 @@
-// Native Direct MME + TPC + SRAM DFlash2 speculative drafter for Qwen3.8-Flash-Next (Qwen4Exp).
+// Native Direct MME + TPC + SRAM DFlash2 speculative drafter (decoupled from any target model via DFlash2TargetView).
 #include "g2e/qwen4_dflash2.hpp"
-#include "g2e/qwen4_exp.hpp"
-#include "g2e/qwen4_exp_direct.hpp"
 #include "g2e/numeric.hpp"
 
 #include <nlohmann/json.hpp>
@@ -67,29 +65,6 @@ Qwen4DFlash2Config Qwen4DFlash2Config::from_pack(const WeightPack& pack) {
     }
     return c;
 }
-
-namespace {
-DFlash2TargetView make_q4e_view(Qwen4Exp& target) {
-    DFlash2TargetView v{};
-    v.dev = &target.device();
-    v.stream = &target.stream();
-    v.weights = &target.weights();
-    const char* dd = std::getenv("G2E_Q4E_MME_DIR");
-    v.mme_dir = (dd && *dd) ? dd : std::string(G2E_SOURCE_DIR) + "/tools/mme_descs_q4e";
-    if (auto* dir = target.direct(); dir && dir->fp8_dense_ready()) {
-        v.fp8_ready = true;
-        v.lm_head_f8_q = dir->fp8_q_addr("lm_head");
-        v.lm_head_f8_snat = dir->fp8_snat_addr("lm_head");
-        v.isa_row_quant_f8 = dir->tpc_isa("q4e_row_quant_f8_gaudi2");
-        v.isa_fp8_rescale_bf16 = dir->tpc_isa("q4e_fp8_rescale_bf16_gaudi2");
-        v.isa_fp8_rescale_f32 = dir->tpc_isa("q4e_fp8_rescale_f32_gaudi2");
-    }
-    return v;
-}
-}  // namespace
-
-Qwen4ExpDFlash2::Qwen4ExpDFlash2(Qwen4Exp& target, DirectRuntime& rt, const WeightPack& draft_pack, uint32_t max_slots)
-    : Qwen4ExpDFlash2(make_q4e_view(target), rt, draft_pack, max_slots) {}
 
 Qwen4ExpDFlash2::Qwen4ExpDFlash2(const DFlash2TargetView& view, DirectRuntime& rt, const WeightPack& draft_pack, uint32_t max_slots)
     : view_(view), rt_(rt), w_(draft_pack), cfg_(Qwen4DFlash2Config::from_pack(draft_pack)) {

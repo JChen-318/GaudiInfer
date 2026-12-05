@@ -7,6 +7,7 @@
 //   POST /v1/images/edits        (multipart/form-data, 1..16 images -> {"created":..., "data":[{"b64_json":"..."}]})
 #include "g2e/direct_mme.hpp"
 #include "g2e/h3_image_pipeline.hpp"
+#include "g2e/runtime.hpp"
 
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -59,6 +60,9 @@ void parse_size_str(const std::string& s, uint32_t& w, uint32_t& h) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef G2E_TPC_LIB
+    g2e::set_default_tpc_lib(G2E_TPC_LIB);
+#endif
     try {
         std::string host = "0.0.0.0";
         int port = 8099;

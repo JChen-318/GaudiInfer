@@ -1,6 +1,7 @@
 // Native Gaudi2 MiniMax-H3 Audio-Video generation CLI.
 #include "g2e/direct_mme.hpp"
 #include "g2e/h3_pipeline.hpp"
+#include "g2e/runtime.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -22,6 +23,9 @@ static std::vector<uint8_t> read_file_bytes(const std::string& p) {
 }
 
 int main(int argc, char** argv) {
+#ifdef G2E_TPC_LIB
+    g2e::set_default_tpc_lib(G2E_TPC_LIB);
+#endif
     try {
         H3PipelinePaths paths;
         paths.tokenizer_json = "/mnt/sas/models/minimax-h3/FL2VA/tokenizer/tokenizer.json";
