@@ -69,6 +69,7 @@ void main(tensor qkv_raw, tensor sa, tensor swb, tensor q_norm, tensor k_norm,
 {
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
+    const int T = get_dim_size(gate_out, 1);
     const int all_dg = SW_WR_LOWER_GROUP0 | SW_WR_UPPER_GROUP0 | SW_WR_LOWER_GROUP1 | SW_WR_UPPER_GROUP1 |
                        SW_WR_LOWER_GROUP2 | SW_WR_UPPER_GROUP2 | SW_WR_LOWER_GROUP3 | SW_WR_UPPER_GROUP3;
 
@@ -137,7 +138,7 @@ void main(tensor qkv_raw, tensor sa, tensor swb, tensor q_norm, tensor k_norm,
 
             const int h_kv = nh / 6;
             const int g = nh - h_kv * 6;
-            const int rem = g * 32 + t;
+            const int rem = g * T + t;
             int5 qc0 = {0, rem, h_kv, 0, 0};
 #ifdef KV_FP8
             st_256_f8(qc0, q_out, r0, f1);

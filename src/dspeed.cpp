@@ -1286,14 +1286,19 @@ DSpeed::PreFGCBOut DSpeed::run_pre_fgcb(int32_t anchor, uint32_t pos) {
     return out;
 }
 
-void DSpeed::build_tree_metadata(const std::array<int32_t, kBlock>& parents,
-                                 const std::array<int32_t, kBlock>& depths,
-                                 const std::array<int32_t, kBlock>& ranks,
-                                 std::array<std::vector<int32_t>, kBlock>& children,
-                                 std::array<int32_t, 7 * kBlock>& meta_i32,
-                                 std::array<float, kBlock * kBlock>& anc_mask) {
-    constexpr int N = int(kBlock);
-    for (int u = 0; u < N; ++u) children[u].clear();
+void DSpeed::build_tree_metadata(std::span<const int32_t> parents,
+                                 std::span<const int32_t> depths,
+                                 std::span<const int32_t> ranks,
+                                 std::vector<std::vector<int32_t>>& children,
+                                 std::vector<int32_t>& meta_i32,
+                                 std::vector<float>& anc_mask) {
+    const int N = int(parents.size());
+    if (N < 1 || N > int(kMaxTree) || int(depths.size()) != N || int(ranks.size()) != N)
+        throw std::invalid_argument("dspeed: build_tree_metadata invalid node count");
+    children.assign(size_t(N), {});
+    meta_i32.assign(size_t(7 * N), 0);
+    anc_mask.assign(size_t(N * N), -1.0e30f);
+
     for (int u = 1; u < N; ++u) children[parents[u]].push_back(u);
     for (int u = 0; u < N; ++u) {
         if (children[u].size() > 1) {
@@ -1302,21 +1307,21 @@ void DSpeed::build_tree_metadata(const std::array<int32_t, kBlock>& parents,
         }
     }
 
-    int sub_sz[N];
+    int sub_sz[kMaxTree];
     for (int u = 0; u < N; ++u) sub_sz[u] = 1;
     for (int u = N - 1; u >= 1; --u) sub_sz[parents[u]] += sub_sz[u];
 
-    // Lightest-first DFS guarantees at most floor(log2(N)) <= 4 active stack slots for ANY N=32 tree!
+    // Lightest-first DFS guarantees at most floor(log2(N)) <= 6 active stack slots for ANY N<=64 tree!
     // Heaviest child is pushed FIRST (with free_sl = sl) so it runs LAST and frees sl before descending.
     // Lightest child is pushed LAST (with ls = -1) so it inherits live register state with zero load.
-    int32_t dfs_order[N], load_slot[N], save_slot[N];
+    int32_t dfs_order[kMaxTree], load_slot[kMaxTree], save_slot[kMaxTree];
     std::vector<int32_t> free_slots;
     free_slots.reserve(kMaxDfsSlots);
     for (int s = int(kMaxDfsSlots) - 1; s >= 0; --s) free_slots.push_back(s);
 
     struct Frame { int32_t u, ls, free_sl; };
     std::vector<Frame> stack;
-    stack.reserve(N);
+    stack.reserve(size_t(N));
     stack.push_back({0, -1, -1});
     int step_idx = 0;
     while (!stack.empty()) {
@@ -1375,13 +1380,29 @@ void DSpeed::build_tree_metadata(const std::array<int32_t, kBlock>& parents,
     }
 
     // Exact ancestor mask [N, N] (0.0f if k is ancestor of u or k == u, else -1e30f)
-    uint32_t anc_bits[N];
+    uint64_t anc_bits[kMaxTree];
     for (int u = 0; u < N; ++u) {
-        anc_bits[u] = (1u << u);
+        anc_bits[u] = (1ull << u);
         if (parents[u] >= 0) anc_bits[u] |= anc_bits[parents[u]];
         for (int k = 0; k < N; ++k)
-            anc_mask[u * N + k] = ((anc_bits[u] >> k) & 1u) ? 0.0f : -1e30f;
+            anc_mask[u * N + k] = ((anc_bits[u] >> k) & 1ull) ? 0.0f : -1e30f;
     }
+}
+
+void DSpeed::build_tree_metadata(const std::array<int32_t, kBlock>& parents,
+                                 const std::array<int32_t, kBlock>& depths,
+                                 const std::array<int32_t, kBlock>& ranks,
+                                 std::array<std::vector<int32_t>, kBlock>& children,
+                                 std::array<int32_t, 7 * kBlock>& meta_i32,
+                                 std::array<float, kBlock * kBlock>& anc_mask) {
+    std::vector<std::vector<int32_t>> ch_v;
+    std::vector<int32_t> meta_v;
+    std::vector<float> anc_v;
+    build_tree_metadata(std::span<const int32_t>(parents), std::span<const int32_t>(depths),
+                        std::span<const int32_t>(ranks), ch_v, meta_v, anc_v);
+    for (size_t u = 0; u < kBlock; ++u) children[u] = std::move(ch_v[u]);
+    std::copy(meta_v.begin(), meta_v.end(), meta_i32.begin());
+    std::copy(anc_v.begin(), anc_v.end(), anc_mask.begin());
 }
 
 static inline float ld1_to_f32(float v) { return v; }
@@ -1502,10 +1523,15 @@ DSpeed::TreeDraft DSpeed::build_tree_from_raw(int32_t anchor, const int32_t* can
                                               const float* bn2, const float* bw4_all,
                                               bool sample_mode, float temperature,
                                               std::mt19937_64* rng, const float* explicit_rand_u,
-                                              int top_k, float top_p, float min_p) const {
+                                              int top_k, float top_p, float min_p,
+                                              uint32_t tree_nodes) const {
     const auto t0 = std::chrono::steady_clock::now();
     static const bool no_filter = std::getenv("G2E_DSPEED_NO_FILTER") != nullptr;
-    constexpr uint32_t N = kBlock, S_MAX = kSMax, K = kTopK, M = kMTop, MF = kMaxF;
+    if (tree_nodes < 1 || tree_nodes > kMaxTree)
+        throw std::invalid_argument("dspeed: tree_nodes out of range [1..64]");
+    const uint32_t N = tree_nodes;
+    constexpr uint32_t S_MAX = kSMax, K = kTopK, M = kMTop;
+    const uint32_t MF = N * M;
     const uint32_t R = rank_;
     const float inv_t = sample_mode ? (1.0f / std::max(temperature, 1e-5f)) : 1.0f;
     const float br_dec = branch_decay_;
@@ -1517,25 +1543,30 @@ DSpeed::TreeDraft DSpeed::build_tree_from_raw(int32_t anchor, const int32_t* can
 #endif
 
     // Frontier arrays
-    float f_score[MF];
-    int32_t f_tok[MF], f_par[MF], f_dep[MF], f_ontr[MF], f_rank[MF];
+    float f_score[kMaxF];
+    int32_t f_tok[kMaxF], f_par[kMaxF], f_dep[kMaxF], f_ontr[kMaxF], f_rank[kMaxF];
     std::fill(f_score, f_score + MF, -1.0f);
 
     // Random draws for sample_mode
-    float ru_buf[N * M];
+    float ru_buf[kMaxF];
     const float* ru = explicit_rand_u;
     if (sample_mode && !ru) {
         std::uniform_real_distribution<float> dist(0.0f, 1.0f);
         if (rng) {
-            for (uint32_t i = 0; i < N * M; ++i) ru_buf[i] = dist(*rng);
+            for (uint32_t i = 0; i < MF; ++i) ru_buf[i] = dist(*rng);
         } else {
             thread_local std::mt19937_64 fallback_rng(42);
-            for (uint32_t i = 0; i < N * M; ++i) ru_buf[i] = dist(fallback_rng);
+            for (uint32_t i = 0; i < MF; ++i) ru_buf[i] = dist(fallback_rng);
         }
         ru = ru_buf;
     }
 
     TreeDraft out;
+    out.nodes = N;
+    out.tokens.assign(N, 0);
+    out.parents.assign(N, -1);
+    out.depths.assign(N, 0);
+    out.ranks.assign(N, 0);
     out.cand_g.assign(cand_g, cand_g + S_MAX * K);
     out.out_q.assign(N * K, 0.0f);
     out.tokens[0] = anchor;
@@ -1697,9 +1728,10 @@ DSpeed::TreeDraft DSpeed::build_tree_from_raw(int32_t anchor, const int32_t* can
         }
 
         if (step < N - 1) {
+            const uint32_t f_lim = (step + 1) * M;
             uint32_t best_f = 0;
             float best_sc = f_score[0];
-            for (uint32_t i = 1; i < MF; ++i) {
+            for (uint32_t i = 1; i < f_lim; ++i) {
                 if (f_score[i] > best_sc) {
                     best_sc = f_score[i];
                     best_f = i;
@@ -1729,14 +1761,16 @@ DSpeed::TreeDraft DSpeed::build_tree_from_raw(int32_t anchor, const int32_t* can
 DSpeed::TreeDraft DSpeed::build_tree_from_pre(int32_t anchor, const PreFGCBOut& pre, bool sample_mode,
                                               float temperature, std::mt19937_64* rng,
                                               const float* explicit_rand_u,
-                                              int top_k, float top_p, float min_p) const {
+                                              int top_k, float top_p, float min_p,
+                                              uint32_t tree_nodes) const {
     return build_tree_from_raw(anchor, pre.cand_g.data(), pre.q_last.data(), pre.rms_last.data(),
                                pre.A.data(), pre.B_f32.data(), pre.bn2.data(), pre.bw4.data(),
-                               sample_mode, temperature, rng, explicit_rand_u, top_k, top_p, min_p);
+                               sample_mode, temperature, rng, explicit_rand_u, top_k, top_p, min_p, tree_nodes);
 }
 
 DSpeed::TreeDraft DSpeed::draft_tree(int32_t anchor, uint32_t pos, bool sample_mode, float temperature,
-                                     std::mt19937_64* rng, int top_k, float top_p, float min_p) {
+                                     std::mt19937_64* rng, int top_k, float top_p, float min_p,
+                                     uint32_t tree_nodes) {
     run_pre_fgcb_to_staging(anchor, pos);
     const auto pre_lay = PreOutLayout::make(kSMax, kTopK, rank_);
     const uint8_t* base = staging_.as<uint8_t>() + pre_out_stage_off(active_);
@@ -1749,7 +1783,7 @@ DSpeed::TreeDraft DSpeed::draft_tree(int32_t anchor, uint32_t pos, bool sample_m
         reinterpret_cast<const uint16_t*>(base + pre_lay.off_B),
         reinterpret_cast<const float*>(base + pre_lay.off_bn2),
         reinterpret_cast<const float*>(base + pre_lay.off_bw4),
-        sample_mode, temperature, rng, nullptr, top_k, top_p, min_p);
+        sample_mode, temperature, rng, nullptr, top_k, top_p, min_p, tree_nodes);
 }
 
 }  // namespace g2e

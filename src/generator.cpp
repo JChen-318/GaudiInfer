@@ -318,6 +318,7 @@ void Generator::start(const std::vector<int32_t>& prompt, const SamplingParams& 
     if (task_) throw std::logic_error("generator: a request is running");
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
     round_ema_ = 4.0;
+    dspeed_bal_.reset_for_request(uint32_t(prompt.size()), model_.kv8());
     auto t = std::make_unique<Task>();
     t->prompt = prompt;
     t->params = params;
@@ -631,12 +632,159 @@ uint32_t Generator::plan_round(Task& t, uint32_t pos, const std::vector<int32_t>
     return committed;
 }
 
+void Generator::DSpeedBalancer::reset_for_request(uint32_t /*pos*/, bool /*kv8*/) {
+    // Start Round 0 at R=24 (1 exact 24-TPC wave on Gaudi2!):
+    // - Observes BOTH AL(16) and AL(24) on round 1 at near-R16 latency (+0.7ms at short ctx).
+    // - Immediately promotes 24 -> 32 if saturated (acc >= 22, e.g. long-ctx copy / structured boilerplate).
+    // - Smoothly drops 24 -> 16 when AL(24)/AL(16) < T(24)/T(16) (especially at 64K-256K BF16 KV!).
+    cur_b = 1u;
+    rounds_at_cur = 0;
+    probe_pending_b = 3u;
+    total_rounds = 0;
+    ema_al0 = 5.0;
+    obs_al0 = 0;
+    // Light 1-round pseudo-count prior (r24/16 = 1.08, r32/24 = 1.05) prevents single-round noise spikes.
+    pair_num[0] = 1.0; pair_den[0] = 1.0; obs_pair[0] = 0;
+    pair_num[1] = 6.5; pair_den[1] = 6.0; obs_pair[1] = 0;
+    pair_num[2] = 6.3; pair_den[2] = 6.0; obs_pair[2] = 0;
+}
+
+double Generator::DSpeedBalancer::prior_round_ms(uint32_t b, uint32_t pos, bool sample_mode, bool kv8) {
+    // Anchored directly to HL-225 steady-state full-round timings (DirectTree verify + overlapped draft/accept/append):
+    //   BF16 KV: R16: 17.9 + 0.0445*pos_k, R24: 18.6 + 0.0595*pos_k, R32: 19.6 + 0.0745*pos_k
+    //   FP8  KV: ~0.62x attention slope
+    static constexpr double kBase[3] = {17.9, 18.6, 19.6};
+    static constexpr double kSlope[3] = {0.0445, 0.0595, 0.0745};
+    const double pos_k = double(pos) * (1.0 / 1024.0);
+    const double slope_mul = kv8 ? 0.62 : 1.0;
+    const double samp_add = sample_mode ? 0.95 : 0.0;
+    return kBase[b] + samp_add + kSlope[b] * slope_mul * pos_k;
+}
+
+double Generator::DSpeedBalancer::est_round_ms(uint32_t b, uint32_t pos, bool sample_mode, bool kv8) const {
+    return prior_round_ms(b, pos, sample_mode, kv8) * time_scale;
+}
+
+uint32_t Generator::DSpeedBalancer::choose_bucket(uint32_t pos, uint32_t cap, uint32_t fixed_r) const {
+    uint32_t b = cur_b;
+    if (fixed_r == 16u) b = 0u;
+    else if (fixed_r == 24u) b = 1u;
+    else if (fixed_r == 32u) b = 2u;
+    else if (probe_pending_b < 3u) b = probe_pending_b;
+    while (b > 0u && pos + kBuckets[b] > cap) --b;
+    return b;
+}
+
+void Generator::DSpeedBalancer::observe(uint32_t ran_b, std::span<const int32_t> acc_nodes, double round_ms,
+                                        uint32_t pos, bool sample_mode, bool kv8, bool log_on) {
+    ++total_rounds;
+    // 1) Shared global hardware timing calibration (ignore cold-build outliers > 1.6x prior)
+    const double prior = prior_round_ms(ran_b, pos, sample_mode, kv8);
+    if (round_ms > 0.6 * prior && round_ms < 1.6 * prior) {
+        const double sc = round_ms / prior;
+        ++obs_time;
+        const double alpha_t = (obs_time <= 4u) ? (1.0 / double(obs_time)) : 0.15;
+        time_scale = (1.0 - alpha_t) * time_scale + alpha_t * sc;
+    }
+
+    // 2) Exact zero-cost FGCB prefix counterfactual observation for all b <= ran_b!
+    uint32_t al_obs[3] = {0, 0, 0};
+    for (uint32_t b = 0; b <= ran_b; ++b) {
+        uint32_t al = 0;
+        while (al < acc_nodes.size() && uint32_t(acc_nodes[al]) < kBuckets[b]) ++al;
+        al_obs[b] = std::max<uint32_t>(al, 1u);
+    }
+    ++obs_al0;
+    const double alpha0 = (obs_al0 <= 4u) ? (1.0 / double(obs_al0)) : 0.25;
+    ema_al0 = (obs_al0 == 1u) ? double(al_obs[0]) : ((1.0 - alpha0) * ema_al0 + alpha0 * double(al_obs[0]));
+
+    for (uint32_t b = 1; b <= ran_b; ++b) {
+        ++obs_pair[b];
+        // Decaying token-weighted paired ratio (~6-round window: responsive yet immune to 1-round noise)
+        constexpr double decay = 0.85;
+        pair_num[b] = pair_num[b] * decay + double(al_obs[b]);
+        pair_den[b] = pair_den[b] * decay + double(al_obs[b - 1]);
+    }
+
+    // 3) Coherent throughput estimates AL_hat(b) / T_est(b, pos) for R in {16, 24, 32}
+    const double r24_16 = std::max(1.0, pair_num[1] / std::max(pair_den[1], 1e-6));
+    const double r32_24 = std::max(1.0, pair_num[2] / std::max(pair_den[2], 1e-6));
+    double al_hat[3];
+    al_hat[0] = std::min(double(kBuckets[0]), ema_al0);
+    al_hat[1] = std::min(double(kBuckets[1]), al_hat[0] * r24_16);
+    al_hat[2] = std::min(double(kBuckets[2]), al_hat[1] * r32_24);
+
+    double tps[3];
+    for (uint32_t b = 0; b < 3; ++b) {
+        tps[b] = al_hat[b] / std::max(est_round_ms(b, pos, sample_mode, kv8), 1.0);
+    }
+
+    // 4) Saturation fast-promotion + dwell/hysteresis switching + periodic upward probe
+    const bool was_probe = (probe_pending_b == ran_b);
+    probe_pending_b = 3u;
+    const bool hit_ceil = (ran_b < 2u && acc_nodes.size() >= kBuckets[ran_b] - 2u);
+    const bool can_sat_promote = hit_ceil && (ran_b == 0u || obs_pair[2] == 0u || rounds_at_cur >= 3u);
+    if (can_sat_promote) {
+        cur_b = ran_b + 1u;
+        rounds_at_cur = 0;
+        // Boost marginal prior so we evaluate the higher ceiling cleanly for at least 2 rounds
+        pair_num[cur_b] = std::max(pair_num[cur_b], pair_den[cur_b] * 1.18);
+    } else {
+        const bool fast_long_drop = (!kv8 && pos >= 49152u && ran_b == 1u && al_obs[1] == al_obs[0]);
+        uint32_t best_b = cur_b;
+        double best_tps = tps[cur_b];
+        if (rounds_at_cur >= 2u || was_probe || fast_long_drop) {
+            for (uint32_t b = 0; b < 3; ++b) {
+                if (b == cur_b) continue;
+                // Require >= 3% throughput gain (1.5% on probe hit) to switch -> zero thrashing
+                const double thresh = (was_probe && b == ran_b) ? 1.015 : 1.030;
+                if (tps[b] > best_tps * thresh) {
+                    best_b = b;
+                    best_tps = tps[b];
+                }
+            }
+        }
+        if (best_b != cur_b) {
+            cur_b = best_b;
+            rounds_at_cur = 0;
+        } else {
+            ++rounds_at_cur;
+            if (cur_b < 2u && rounds_at_cur >= 14u) {
+                probe_pending_b = cur_b + 1u;
+                rounds_at_cur = 0;
+            }
+        }
+    }
+
+    if (log_on) {
+        std::fprintf(stderr,
+                     "[dspeed-bal] rd=%u pos=%u R=%u ms=%.2f(est=%.2f) obs=%u/%u/%u r=%.3f/%.3f "
+                     "tps=%.0f/%.0f/%.0f -> next=%u%s\n",
+                     total_rounds, pos, kBuckets[ran_b], round_ms,
+                     est_round_ms(ran_b, pos, sample_mode, kv8),
+                     al_obs[0], al_obs[1], al_obs[2], r24_16, r32_24,
+                     tps[0] * 1000.0, tps[1] * 1000.0, tps[2] * 1000.0,
+                     kBuckets[probe_pending_b < 3u ? probe_pending_b : cur_b],
+                     probe_pending_b < 3u ? "(probe)" : (can_sat_promote ? "(sat)" : ""));
+    }
+}
+
 void Generator::dspeed_round(Task& t, uint32_t pos) {
     GenerationResult& r = t.r;
     const SamplingParams& p = t.params;
     const bool sample_mode = !p.greedy();
+    static const uint32_t fixed_r = [] {
+        const char* e = std::getenv("G2E_DSPEED_FIXED_R");
+        const uint32_t v = e ? uint32_t(std::atoi(e)) : 0u;
+        return (v == 16u || v == 24u || v == 32u) ? v : 0u;
+    }();
+    static const bool bal_log = std::getenv("G2E_DSPEED_BAL_LOG") != nullptr;
+
+    const uint32_t ran_b = dspeed_bal_.choose_bucket(pos, cap(), fixed_r);
+    const uint32_t tree_R = DSpeedBalancer::kBuckets[ran_b];
+    const auto t_rd0 = std::chrono::steady_clock::now();
     const auto td = dspeed_->draft_tree(t.anchor, pos, sample_mode, p.temperature, &rng_,
-                                        p.top_k, p.top_p, p.min_p);
+                                        p.top_k, p.top_p, p.min_p, tree_R);
 
     std::vector<int32_t> acc_nodes{0};
     std::vector<int32_t> emitted;
@@ -763,20 +911,24 @@ void Generator::dspeed_round(Task& t, uint32_t pos) {
 
     model_.accept_tree(commit_nodes);
     dspeed_->append_context_indexed(model_.features(), model_.feature_stride(), commit_nodes, pos);
+    const double rd_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rd0).count();
+    if (fixed_r == 0u || bal_log) {
+        dspeed_bal_.observe(ran_b, acc_nodes, rd_ms, pos, sample_mode, model_.kv8(), bal_log);
+    }
 
     // Queue next round's PreFGCB right behind append_context_indexed so device executes them back-to-back
     // while host streams `keep` (SSE/JSON/scheduler) in parallel!
     static const bool no_predraft = std::getenv("G2E_DSPEED_NO_PREDRAFT") != nullptr;
     const bool stops = c + 1 < emitted.size() || stop_token(t, emitted[c]);
     const uint32_t next_pos = pos + committed_n;
-    if (!no_predraft && !stops && r.tokens.size() + c + 1 < t.max_new && next_pos + DSpeed::kBlock <= cap()) {
+    if (!no_predraft && !stops && r.tokens.size() + c + 1 < t.max_new && next_pos + 16u <= cap()) {
         dspeed_->enqueue_pre_fgcb(emitted[c], next_pos);
     }
 
     history_.push_back(t.anchor);
     history_.insert(history_.end(), emitted.begin(), emitted.begin() + long(c));
     ++r.rounds;
-    r.drafts_offered += DSpeed::kSMax;
+    r.drafts_offered += (tree_R - 1u);
     r.drafts_accepted += uint32_t(c);
     round_ema_ = 0.8 * round_ema_ + 0.2 * double(committed_n);
 
@@ -789,7 +941,7 @@ void Generator::decode_round(Task& t) {
     const SamplingParams& params = t.params;
     if (!room_for_round(t)) return;
     const uint32_t pos = model_.position();
-    if (dspeed_ && pos + DSpeed::kBlock <= cap()) {
+    if (dspeed_ && pos + 16u <= cap()) {
         dspeed_round(t, pos);
         return;
     }

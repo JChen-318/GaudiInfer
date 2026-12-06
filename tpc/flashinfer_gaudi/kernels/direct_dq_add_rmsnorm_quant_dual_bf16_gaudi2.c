@@ -132,16 +132,23 @@ void main(tensor raw, tensor sa, tensor swb, tensor residual, tensor norm_weight
         const float64 maximum = bf16_round(row_max(v_f32_max_b(mf.v1, mf.v2)) * rrms);
         const float64 scale = bf16_round(bf16_round(maximum + 1.0e-8f) * inverse_range);
         const float64 inverse = bf16_round(positive_reciprocal(scale));
-        float64_pair_t rp = {rrms, rrms}, ip = {inverse, inverse};
-        const bfloat128 rrms_bf = v_convert_f32_to_bf16_all_b(rp);
+        float64_pair_t ip = {inverse, inverse};
         const bfloat128 inv_bf = v_convert_f32_to_bf16_all_b(ip);
         v_f32_st_tnsr(sc, scales, scale);
 
         for (int tile = 0; tile < tiles; tile += 4) {
-            const bfloat128 xn0 = cached[tile]     * rrms_bf;
-            const bfloat128 xn1 = cached[tile + 1] * rrms_bf;
-            const bfloat128 xn2 = cached[tile + 2] * rrms_bf;
-            const bfloat128 xn3 = cached[tile + 3] * rrms_bf;
+            float64_pair_t v0 = v_convert_bf16_to_f32_all_b(cached[tile]);
+            float64_pair_t v1 = v_convert_bf16_to_f32_all_b(cached[tile + 1]);
+            float64_pair_t v2 = v_convert_bf16_to_f32_all_b(cached[tile + 2]);
+            float64_pair_t v3 = v_convert_bf16_to_f32_all_b(cached[tile + 3]);
+            v0.v1 *= rrms; v0.v2 *= rrms;
+            v1.v1 *= rrms; v1.v2 *= rrms;
+            v2.v1 *= rrms; v2.v2 *= rrms;
+            v3.v1 *= rrms; v3.v2 *= rrms;
+            const bfloat128 xn0 = v_convert_f32_to_bf16_all_b(v0);
+            const bfloat128 xn1 = v_convert_f32_to_bf16_all_b(v1);
+            const bfloat128 xn2 = v_convert_f32_to_bf16_all_b(v2);
+            const bfloat128 xn3 = v_convert_f32_to_bf16_all_b(v3);
             int5 c0 = {tile * 128,       row, 0, 0, 0};
             int5 c1 = {(tile + 1) * 128, row, 0, 0, 0};
             int5 c2 = {(tile + 2) * 128, row, 0, 0, 0};

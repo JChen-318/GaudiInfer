@@ -182,7 +182,7 @@ struct Qwen35::DirectShared {
     uint32_t built_limit = 0;
     std::unique_ptr<DirectRuntime> rt;
     DirectAttnAssets attn_assets;
-    std::unique_ptr<DirectTreeAssets> tree_assets;
+    std::map<uint32_t, std::unique_ptr<DirectTreeAssets>> tree_assets;
     DeviceBuffer scales_buf;
     DeviceBuffer ones_buf;
     std::map<std::string, uint64_t> sc_off;
@@ -217,6 +217,7 @@ struct Qwen35::DirectTreeState {
         DirectTreeAttnCore* active_attn = nullptr;
     };
     bool failed = false;
+    uint32_t R = 32;
     uint32_t built_limit = 0;
     std::vector<Span> spans;
     std::unique_ptr<DirectTreeCommit> commit;
@@ -367,6 +368,7 @@ void Qwen35::load_state(const HostBuffer& src, uint64_t off, uint32_t pos) {
     pos_ = pos;
     pending_T_ = 0;
     pending_tree_ = false;
+    pending_tree_R_ = 0;
     rope_delta_ = 0;
 }
 
@@ -388,6 +390,7 @@ void Qwen35::swap_seq(Seq& q) {
     std::swap(stash_b_, q.stash_b);
     std::swap(pending_wy_, q.pending_wy);
     std::swap(pending_tree_, q.pending_tree);
+    std::swap(pending_tree_R_, q.pending_tree_R);
 }
 
 uint32_t Qwen35::add_slot(uint32_t capacity) {
@@ -508,6 +511,7 @@ void Qwen35::reset() {
     pos_ = 0;
     pending_T_ = 0;
     pending_tree_ = false;
+    pending_tree_R_ = 0;
     rope_delta_ = 0;
     rope_explicit_ = false;
     inject_.clear();
@@ -2058,10 +2062,12 @@ void Qwen35::precompile(const std::function<void(size_t, size_t)>& progress) {
     head_recipe();
     tick();
     verify_head_recipe(kSpecMaxT);
-    if (std::getenv("G2E_FAST_VTOP") != nullptr && (cfg_.vocab % 256) == 0 && cfg_.vocab >= 768)
-        verify_topk_fast_recipe(kSpecMaxT);
-    else
-        verify_topk_recipe(kSpecMaxT);
+    for (uint32_t R_tree : {16u, 24u, 32u}) {
+        if (std::getenv("G2E_FAST_VTOP") != nullptr && (cfg_.vocab % 256) == 0 && cfg_.vocab >= 768)
+            verify_topk_fast_recipe(R_tree);
+        else
+            verify_topk_recipe(R_tree);
+    }
     spec_commit_recipe(kSpecMaxT, spec_wy(kSpecMaxT));
     tick();
     if (batched) {  // widths 16 and 8 (the batched rounds of many slots)
@@ -2085,6 +2091,9 @@ void Qwen35::precompile(const std::function<void(size_t, size_t)>& progress) {
         }
     }
     ensure_direct_b1(max_ctx_);
+    ensure_direct_tree(16);
+    ensure_direct_tree(24);
+    ensure_direct_tree(32);
 }
 
 Recipe& Qwen35::commit_recipe(uint32_t T) {
@@ -2131,7 +2140,7 @@ void Qwen35::set_capture(std::vector<uint32_t> layers) {
     if (!capture_.empty()) feats_ = DeviceBuffer(dev_, capture_.size() * feature_stride());
     direct_b8_.reset();
     direct_b1_.reset();
-    direct_tree_.reset();
+    direct_tree_.clear();
 }
 
 std::vector<float> Qwen35::prefill(std::span<const int32_t> tokens, const std::function<void(uint32_t, uint32_t)>& on_chunk) {
@@ -3832,36 +3841,41 @@ void Qwen35::clear_direct_attn_caches() {
     };
     clear_state(direct_b1_.get());
     clear_state(direct_b8_.get());
-    if (direct_tree_) {
-        for (auto& sp : direct_tree_->spans) {
+    for (auto& [r_key, st] : direct_tree_) {
+        if (!st) continue;
+        for (auto& sp : st->spans) {
             sp.active_attn = nullptr;
             sp.attn_cache.clear();
         }
     }
 }
 
-Qwen35::DirectTreeState* Qwen35::ensure_direct_tree() {
+Qwen35::DirectTreeState* Qwen35::ensure_direct_tree(uint32_t R) {
     static const bool off = std::getenv("G2E_NO_DIRECT_TREE") != nullptr;
-    if (off) return nullptr;
+    if (off || (R != 16 && R != 24 && R != 32)) return nullptr;
     const uint32_t nl = layer_limit_ ? std::min(layer_limit_, cfg_.layers) : cfg_.layers;
     if (!ensure_direct_shared(nl)) return nullptr;
     ensure_tree_bufs();
-    if (direct_tree_ && direct_tree_->built_limit == nl) return direct_tree_->failed ? nullptr : direct_tree_.get();
-    direct_tree_ = std::make_unique<DirectTreeState>();
-    direct_tree_->built_limit = nl;
+    auto& dt = direct_tree_[R];
+    if (dt && dt->built_limit == nl) return dt->failed ? nullptr : dt.get();
+    dt = std::make_unique<DirectTreeState>();
+    dt->R = R;
+    dt->built_limit = nl;
     try {
-        if (!direct_shared_->tree_assets) {
-            const char* dd = std::getenv("G2E_MME_DESC_DIR_R32");
+        auto& ta_slot = direct_shared_->tree_assets[R];
+        if (!ta_slot) {
+            const std::string env_key = "G2E_MME_DESC_DIR_R" + std::to_string(R);
+            const char* dd = std::getenv(env_key.c_str());
             const char* td = std::getenv("G2E_TPC_OBJ_DIR");
-            const std::string desc_dir = (dd && *dd) ? dd : (std::string(G2E_SOURCE_DIR) + "/tools/mme_descs_R32");
+            const std::string desc_dir = (dd && *dd) ? dd : (std::string(G2E_SOURCE_DIR) + "/tools/mme_descs_R" + std::to_string(R));
             const std::string tpc_dir = (td && *td) ? td : std::string(G2E_TPC_OBJ_DIR);
-            direct_shared_->tree_assets = std::make_unique<DirectTreeAssets>(
-                DirectTreeAssets::load(*direct_shared_->rt, desc_dir, tpc_dir));
+            ta_slot = std::make_unique<DirectTreeAssets>(
+                DirectTreeAssets::load(*direct_shared_->rt, desc_dir, tpc_dir, R));
         }
-        const auto& tassets = *direct_shared_->tree_assets;
+        const auto& tassets = *ta_slot;
 
         const uint64_t H = cfg_.hidden, F = cfg_.intermediate, C = cfg_.conv_channels();
-        const uint64_t D = cfg_.head_dim, KV = cfg_.kv_heads, N = kTreeMaxT;
+        const uint64_t D = cfg_.head_dim, KV = cfg_.kv_heads, N = R;
         const uint64_t tree_kv_stride = 2 * KV * N * D * 2;
         const auto& sc_off = direct_shared_->sc_off;
         auto feat_for = [&](uint32_t layer_idx) -> uint64_t {
@@ -3869,7 +3883,7 @@ Qwen35::DirectTreeState* Qwen35::ensure_direct_tree() {
                 if (capture_[k] == layer_idx) return feats_.address() + uint64_t(k) * feature_stride();
             return 0;
         };
-        const auto Ls = tree_stash_layout();
+        const auto Ls = tree_stash_layout(R);
 
         auto make_gdn_w = [&](uint32_t i) {
             DirectGdnLayerWeights dw{};
@@ -3959,7 +3973,7 @@ Qwen35::DirectTreeState* Qwen35::ensure_direct_tree() {
             if (sp.apost_layer < 0 && sp.gdn_layers.empty()) continue;
 
             const size_t ng = sp.gdn_layers.size();
-            if (sp.apost_layer < 0 && direct_tree_->spans.empty()) {
+            if (sp.apost_layer < 0 && dt->spans.empty()) {
                 sp.args.embed_ids = ids_.address();
                 sp.args.embed_table = embed_table_addr;
                 sp.args.embed_vocab = cfg_.vocab;
@@ -4013,29 +4027,29 @@ Qwen35::DirectTreeState* Qwen35::ensure_direct_tree() {
             sp.block = std::make_unique<DirectTreeGdnBlock>(*direct_shared_->rt, tassets,
                                                             direct_shared_->ones_buf.address(), gws, sp.args, 0xa,
                                                             aw_ptr, apw_ptr, kDirectSramWorkOff);
-            direct_tree_->spans.push_back(std::move(sp));
+            dt->spans.push_back(std::move(sp));
         }
         if (std::getenv("G2E_NO_DIRECT_TREE_HEAD") == nullptr &&
             lm8_on_ && tassets.has_lm_head_f8) {
-            ensure_vtop_logits(N);
-            direct_tree_->head_out = std::make_unique<DeviceBuffer>(dev_, uint64_t(N) * 64ull * 4ull);
+            ensure_vtop_logits(R);
+            dt->head_out = std::make_unique<DeviceBuffer>(dev_, uint64_t(N) * 64ull * 4ull);
             const auto lm_b = w_.bind("lm_head", "lm_head");
             const uint64_t lm_bf16_addr = lm_b.buffer->address() + lm_b.offset;
             const uint64_t fn_addr = aux_.address() + aux_off_.at("final_norm1p");
-            direct_tree_->head_greedy = std::make_unique<DirectTreeHeadGreedy>(
+            dt->head_greedy = std::make_unique<DirectTreeHeadGreedy>(
                 *direct_shared_->rt, tassets, direct_shared_->ones_buf.address(),
                 res_[1].address(), delta_[1].address(), fn_addr,
                 lm8_.address(), lm8s_.address(), lm_bf16_addr,
-                vtop_logits_->address(), direct_tree_->head_out->address(),
+                vtop_logits_->address(), dt->head_out->address(),
                 cfg_.vocab, kDirectSramWorkOff, 0xa);
         }
-        std::fprintf(stderr, "[g2e] Unified 64-layer Direct MME+SRAM Tree engine active (R=32): %zu spans (%u layers, kv=%s, head_g=%d)\n",
-                     direct_tree_->spans.size(), nl, kv8_ ? "FP8" : "BF16",
-                     int(direct_tree_->head_greedy != nullptr));
-        return direct_tree_.get();
+        std::fprintf(stderr, "[g2e] Unified 64-layer Direct MME+SRAM Tree engine active (R=%u): %zu spans (%u layers, kv=%s, head_g=%d)\n",
+                     R, dt->spans.size(), nl, kv8_ ? "FP8" : "BF16",
+                     int(dt->head_greedy != nullptr));
+        return dt.get();
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "[g2e] Direct MME+SRAM Tree (R=32) fallback to Synapse (%s)\n", e.what());
-        direct_tree_->failed = true;
+        std::fprintf(stderr, "[g2e] Direct MME+SRAM Tree (R=%u) fallback to Synapse (%s)\n", R, e.what());
+        dt->failed = true;
         return nullptr;
     }
 }
@@ -4169,9 +4183,14 @@ Qwen35::BatchOut Qwen35::batch_verify(std::span<const uint32_t> slots, std::span
                             }
                         }
                         DirectAttnCore* core = nullptr;
-                        for (auto& entry : sp.attn_cache) {
-                            if (entry.first == need_rows) {
-                                core = entry.second.get();
+                        for (size_t ei = 0; ei < sp.attn_cache.size(); ++ei) {
+                            if (sp.attn_cache[ei].first == need_rows) {
+                                core = sp.attn_cache[ei].second.get();
+                                if (ei + 1 < sp.attn_cache.size()) {
+                                    auto hit = std::move(sp.attn_cache[ei]);
+                                    sp.attn_cache.erase(sp.attn_cache.begin() + long(ei));
+                                    sp.attn_cache.push_back(std::move(hit));
+                                }
                                 break;
                             }
                         }
@@ -4530,16 +4549,27 @@ void Qwen35::run_layers(std::span<const int32_t> tokens, bool spec, std::vector<
                             aargs.v_cache[0][h] = va;
                         }
                         DirectAttnCore* core = nullptr;
-                        for (auto& entry : sp.attn_cache) {
-                            if (entry.first == need_rows) {
-                                core = entry.second.get();
+                        for (size_t ei = 0; ei < sp.attn_cache.size(); ++ei) {
+                            if (sp.attn_cache[ei].first == need_rows) {
+                                core = sp.attn_cache[ei].second.get();
+                                if (ei + 1 < sp.attn_cache.size()) {
+                                    auto hit = std::move(sp.attn_cache[ei]);
+                                    sp.attn_cache.erase(sp.attn_cache.begin() + long(ei));
+                                    sp.attn_cache.push_back(std::move(hit));
+                                }
                                 break;
                             }
                         }
                         if (!core) {
-                            // Keep at most 1 active DirectAttnCore per span to stay well within SCAL 256 MiB hbm_shared!
-                            sp.active_attn = nullptr;
-                            sp.attn_cache.clear();
+                            // Small LRU (up to 2 distinct lengths per span; outer catch clears on SCAL hbm_shared OOM).
+                            static const size_t max_b1_cache = [] {
+                                const char* e = std::getenv("G2E_DIRECT_B1_ATTN_CACHE");
+                                return e ? std::max<size_t>(1, size_t(std::atoi(e))) : size_t(2);
+                            }();
+                            if (sp.attn_cache.size() >= max_b1_cache) {
+                                sp.active_attn = nullptr;
+                                sp.attn_cache.erase(sp.attn_cache.begin());
+                            }
                             auto created = std::make_unique<DirectAttnCore>(*direct_shared_->rt, direct_shared_->attn_assets, kv8_,
                                                                             /*pack_q_from_hbm=*/false, need_rows, aargs,
                                                                             kDirectSramWorkOff, 0xa);
@@ -5010,13 +5040,13 @@ void Qwen35::run_layers(std::span<const int32_t> tokens, bool spec, std::vector<
 // Arbitrary-Tree Speculative Verification & 1-Launch Path Commit (DSpeed FGCB-Tree32)
 // ============================================================================================================
 
-Qwen35::TreeStashLayout Qwen35::tree_stash_layout() const {
+Qwen35::TreeStashLayout Qwen35::tree_stash_layout(uint32_t N) const {
     TreeStashLayout L{};
-    const uint64_t NG = std::max(num_gdn_, 1u), N = kTreeMaxT;
-    L.size[0] = 2 * N * cfg_.lin_k_heads * cfg_.lin_k_dim * 4;               // X=[k;q] [16, 2N, 128] f32
-    L.size[1] = N * cfg_.lin_v_heads * cfg_.lin_v_dim * 4;                   // ds [N, 48, 128] f32
-    L.size[2] = N * cfg_.lin_v_heads * 4;                                    // g [N, 48] f32
-    L.size[3] = (N + cfg_.conv_kernel - 1) * cfg_.conv_channels() * 2;       // seq [N+3, C] bf16
+    const uint64_t NG = std::max(num_gdn_, 1u);
+    L.size[0] = 2 * uint64_t(N) * cfg_.lin_k_heads * cfg_.lin_k_dim * 4;     // X=[k;q] [16, 2N, 128] f32
+    L.size[1] = uint64_t(N) * cfg_.lin_v_heads * cfg_.lin_v_dim * 4;         // ds [N, 48, 128] f32
+    L.size[2] = uint64_t(N) * cfg_.lin_v_heads * 4;                          // g [N, 48] f32
+    L.size[3] = (uint64_t(N) + cfg_.conv_kernel - 1) * cfg_.conv_channels() * 2;  // seq [N+3, C] bf16
     uint64_t off = 0;
     for (int f = 0; f < 4; ++f) {
         L.base[f] = off;
@@ -5030,16 +5060,16 @@ void Qwen35::ensure_tree_bufs() {
     tree_ctl_ = std::make_unique<DeviceBuffer>(dev_, kTreeCtlBytes);
     const uint64_t na = std::max<size_t>(k_cache_.size(), 1);
     tree_kv_ = std::make_unique<DeviceBuffer>(dev_, na * 2 * cfg_.kv_heads * kTreeMaxT * cfg_.head_dim * 2);
-    const auto L = tree_stash_layout();
+    const auto L = tree_stash_layout(kTreeMaxT);
     const uint64_t NG = std::max(num_gdn_, 1u);
     tree_stash_ = std::make_unique<DeviceBuffer>(dev_, L.base[3] + NG * L.size[3] + 128);
 }
 
-Recipe& Qwen35::gdn_tree_recipe() {
-    const std::string key = "qwen35_gdn_tree_wy_T" + std::to_string(kTreeMaxT) +
+Recipe& Qwen35::gdn_tree_recipe(uint32_t N_in) {
+    const std::string key = "qwen35_gdn_tree_wy_T" + std::to_string(N_in) +
                             (fused_gate_quant() ? "_mq" : "") + (gated_kernel() ? "_gk2" : "");
     if (auto it = recipes_.find(key); it != recipes_.end()) return *it->second;
-    const uint64_t N = kTreeMaxT, H = cfg_.hidden, HK = cfg_.lin_k_heads, HV = cfg_.lin_v_heads,
+    const uint64_t N = N_in, H = cfg_.hidden, HK = cfg_.lin_k_heads, HV = cfg_.lin_v_heads,
                    DK = cfg_.lin_k_dim, DV = cfg_.lin_v_dim, C = cfg_.conv_channels(), KC = cfg_.conv_kernel,
                    REP = HV / HK;
     const uint32_t j = 0;
@@ -5123,8 +5153,8 @@ Recipe& Qwen35::gdn_tree_recipe() {
     return *(recipes_[key] = std::move(r));
 }
 
-Recipe& Qwen35::attn_tree_pre_recipe() {
-    const uint64_t N = kTreeMaxT, H = cfg_.hidden, NH = cfg_.heads, KV = cfg_.kv_heads,
+Recipe& Qwen35::attn_tree_pre_recipe(uint32_t N_in) {
+    const uint64_t N = N_in, H = cfg_.hidden, NH = cfg_.heads, KV = cfg_.kv_heads,
                    D = cfg_.head_dim, R2 = cfg_.rotary_dim / 2;
     const bool ak = fast_apre() && D == 256 && R2 == 32;
     const std::string key = "qwen35_atree_pre_T" + std::to_string(N) + (ak ? "_ak" : "");
@@ -5182,12 +5212,12 @@ Recipe& Qwen35::attn_tree_pre_recipe() {
     return *(recipes_[key] = std::move(r));
 }
 
-Recipe& Qwen35::attn_tree_post_recipe(uint32_t Sb) {
+Recipe& Qwen35::attn_tree_post_recipe(uint32_t N_in, uint32_t Sb) {
     const bool use_kernel = (Sb >= 2048 && (Sb % 1024) == 0);
-    const std::string key = "qwen35_atree_post_T" + std::to_string(kTreeMaxT) + "_S" + std::to_string(Sb) +
+    const std::string key = "qwen35_atree_post_T" + std::to_string(N_in) + "_S" + std::to_string(Sb) +
                             (kv8_ ? "_kv8" : "") + (use_kernel ? "_km" : "") + (fused_gate_quant() ? "_mq" : "");
     if (auto it = recipes_.find(key); it != recipes_.end()) return *it->second;
-    const uint64_t N = kTreeMaxT, H = cfg_.hidden, NH = cfg_.heads, KV = cfg_.kv_heads,
+    const uint64_t N = N_in, H = cfg_.hidden, NH = cfg_.heads, KV = cfg_.kv_heads,
                    D = cfg_.head_dim, G = NH / KV, R = G * N;
     const uint32_t j = 0;
     const float scale = float(1.0 / std::sqrt(double(D)));
@@ -5317,10 +5347,10 @@ Recipe& Qwen35::attn_tree_post_recipe(uint32_t Sb) {
     return *(recipes_[key] = std::move(r));
 }
 
-Recipe& Qwen35::tree_commit_recipe() {
-    const std::string key = "qwen35_tree_commit_wy_T" + std::to_string(kTreeMaxT) + (kv8_ ? "_kv8" : "");
+Recipe& Qwen35::tree_commit_recipe(uint32_t N_in) {
+    const std::string key = "qwen35_tree_commit_wy_T" + std::to_string(N_in) + (kv8_ ? "_kv8" : "");
     if (auto it = recipes_.find(key); it != recipes_.end()) return *it->second;
-    const uint64_t N = kTreeMaxT, HK = cfg_.lin_k_heads, HV = cfg_.lin_v_heads, DK = cfg_.lin_k_dim, DV = cfg_.lin_v_dim,
+    const uint64_t N = N_in, HK = cfg_.lin_k_heads, HV = cfg_.lin_v_heads, DK = cfg_.lin_k_dim, DV = cfg_.lin_v_dim,
                    C = cfg_.conv_channels(), KC = cfg_.conv_kernel, NG = num_gdn_,
                    KV = cfg_.kv_heads, D = cfg_.head_dim, NA = k_cache_.size();
     GraphBuilder g(dev_);
@@ -5365,9 +5395,9 @@ Recipe& Qwen35::tree_commit_recipe() {
 
 bool Qwen35::run_tree_layers(std::span<const int32_t> tokens, std::span<const int32_t> meta_i32,
                              std::span<const float> anc_mask, int direct_head_mode, float inv_temp) {
-    const uint32_t N = kTreeMaxT;
-    if (tokens.size() != N || meta_i32.size() != 7 * N || anc_mask.size() != N * N)
-        throw std::invalid_argument("qwen35: verify_tree expects N=32 tokens, [7,32] meta, [32,32] anc_mask");
+    const uint32_t N = uint32_t(tokens.size());
+    if ((N != 16 && N != 24 && N != 32) || meta_i32.size() != 7 * N || anc_mask.size() != N * N)
+        throw std::invalid_argument("qwen35: verify_tree expects N in {16,24,32}, [7,N] meta, [N,N] anc_mask");
     if (pos_ + N > cap_) throw std::out_of_range("qwen35: context full");
     ensure_tree_bufs();
     last_used_direct_b1_ = false;
@@ -5404,7 +5434,7 @@ bool Qwen35::run_tree_layers(std::span<const int32_t> tokens, std::span<const in
     }
     DirectTreeState* tstate = (!rope_explicit_ && inject_.empty() && !trace_path_tree && debug_layer_ < 0 &&
                                block_ == 1 && !k_cache_.empty() && ctx_rows <= cap_ && ctx_rows <= tree_max_rows)
-                                  ? ensure_direct_tree()
+                                  ? ensure_direct_tree(N)
                                   : nullptr;
     if (tstate) {
         using clk = std::chrono::steady_clock;
@@ -5438,16 +5468,28 @@ bool Qwen35::run_tree_layers(std::span<const int32_t> tokens, std::span<const in
                             aargs.v_cache[h] = v_cache_[s].address() + head;
                         }
                         DirectTreeAttnCore* core = nullptr;
-                        for (auto& entry : sp.attn_cache) {
-                            if (entry.first == ctx_rows) {
-                                core = entry.second.get();
+                        for (size_t ei = 0; ei < sp.attn_cache.size(); ++ei) {
+                            if (sp.attn_cache[ei].first == ctx_rows) {
+                                core = sp.attn_cache[ei].second.get();
+                                if (ei + 1 < sp.attn_cache.size()) {
+                                    auto hit = std::move(sp.attn_cache[ei]);
+                                    sp.attn_cache.erase(sp.attn_cache.begin() + long(ei));
+                                    sp.attn_cache.push_back(std::move(hit));
+                                }
                                 break;
                             }
                         }
                         if (!core) {
-                            sp.active_attn = nullptr;
-                            sp.attn_cache.clear();
-                            auto created = std::make_unique<DirectTreeAttnCore>(*direct_shared_->rt, *direct_shared_->tree_assets, kv8_,
+                            // 4-entry LRU per span prevents multi-slot ctx_rows thrashing; outer catch clears on SCAL hbm_shared OOM.
+                            static const size_t max_tree_cache = [] {
+                                const char* e = std::getenv("G2E_DIRECT_TREE_ATTN_CACHE");
+                                return e ? std::max<size_t>(1, size_t(std::atoi(e))) : size_t(4);
+                            }();
+                            if (sp.attn_cache.size() >= max_tree_cache) {
+                                sp.active_attn = nullptr;
+                                sp.attn_cache.erase(sp.attn_cache.begin());
+                            }
+                            auto created = std::make_unique<DirectTreeAttnCore>(*direct_shared_->rt, *direct_shared_->tree_assets.at(N), kv8_,
                                                                                 ctx_rows, aargs, kDirectSramWorkOff, 0xa);
                             core = created.get();
                             sp.attn_cache.emplace_back(ctx_rows, std::move(created));
@@ -5503,12 +5545,12 @@ bool Qwen35::run_tree_layers(std::span<const int32_t> tokens, std::span<const in
             }
             if (prof_tree) {
                 if (direct_shared_->rt->chain_enabled())
-                    std::fprintf(stderr, "verify_direct_tree (64L%s chained, ctx=%u): patch %.2f ms  exec %.2f ms  total %.2f ms\n",
-                                 tail_plan ? (direct_head_mode == 1 ? "+headG" : "+headTK") : "",
+                    std::fprintf(stderr, "verify_direct_tree (64L R=%u%s chained, ctx=%u): patch %.2f ms  exec %.2f ms  total %.2f ms\n",
+                                 N, tail_plan ? (direct_head_mode == 1 ? "+headG" : "+headTK") : "",
                                  ctx_rows, patch_ms, exec_ms, patch_ms + exec_ms);
                 else
-                    std::fprintf(stderr, "verify_direct_tree (64L%s, ctx=%u): patch %.2f ms  gdn+apre+apost %.2f ms  attn_core %.2f ms  total %.2f ms\n",
-                                 tail_plan ? (direct_head_mode == 1 ? "+headG" : "+headTK") : "",
+                    std::fprintf(stderr, "verify_direct_tree (64L R=%u%s, ctx=%u): patch %.2f ms  gdn+apre+apost %.2f ms  attn_core %.2f ms  total %.2f ms\n",
+                                 N, tail_plan ? (direct_head_mode == 1 ? "+headG" : "+headTK") : "",
                                  ctx_rows, patch_ms, gdn_ms, attn_ms, patch_ms + gdn_ms + attn_ms);
             }
             cur_ = 1;
@@ -5532,7 +5574,7 @@ bool Qwen35::run_tree_layers(std::span<const int32_t> tokens, std::span<const in
     stage_ev_->record(stream_);
 
     const uint64_t tree_kv_stride = 2 * KV * N * D * 2;
-    const auto Ls = tree_stash_layout();
+    const auto Ls = tree_stash_layout(N);
     const uint32_t nlayers = layer_limit_ ? std::min(layer_limit_, cfg_.layers) : cfg_.layers;
     const uint32_t Sb = (pos_ == 0) ? 0u : (attn_sdpa(bucket_for(pos_)) ? std::min(core_rows(pos_), cap_) : bucket_for(pos_));
 
@@ -5565,7 +5607,7 @@ bool Qwen35::run_tree_layers(std::span<const int32_t> tokens, std::span<const in
             bind_w(pb, "qkv_s", L(i, "qkv.s"));
             bind_w(pb, "q_norm", L(i, "q_norm"));
             bind_w(pb, "k_norm", L(i, "k_norm"));
-            attn_tree_pre_recipe().enqueue(stream_, pb);
+            attn_tree_pre_recipe(N).enqueue(stream_, pb);
 
             std::vector<Binding> qb = {
                 {"q_in", &apre_q_, 0},
@@ -5597,7 +5639,7 @@ bool Qwen35::run_tree_layers(std::span<const int32_t> tokens, std::span<const in
                     qb.push_back({"iota", &aux_, aux_off_.at("iota")});
                 }
             }
-            attn_tree_post_recipe(Sb).enqueue(stream_, qb);
+            attn_tree_post_recipe(N, Sb).enqueue(stream_, qb);
         } else {
             std::vector<Binding> gb = {
                 {"res_in", &res_[cur], 0},
@@ -5627,7 +5669,7 @@ bool Qwen35::run_tree_layers(std::span<const int32_t> tokens, std::span<const in
             bind_w(gb, "gdn_norm", L(i, "gdn_norm"));
             bind_w(gb, "out_w", L(i, "out.w"));
             bind_w(gb, "out_s", L(i, "out.s"));
-            gdn_tree_recipe().enqueue(stream_, gb);
+            gdn_tree_recipe(N).enqueue(stream_, gb);
         }
         for (size_t k = 0; k < capture_.size(); ++k) {
             if (capture_[k] == i) {
@@ -5648,17 +5690,18 @@ bool Qwen35::run_tree_layers(std::span<const int32_t> tokens, std::span<const in
 std::vector<int32_t> Qwen35::verify_tree(std::span<const int32_t> tokens, std::span<const int32_t> meta_i32,
                                          std::span<const float> anc_mask, const std::function<void()>& launched) {
     if (pending_T_ || pending_total_) throw std::logic_error("qwen35: accept() the pending verification first");
-    const uint32_t N = kTreeMaxT;
+    const uint32_t N = uint32_t(tokens.size());
     const auto t0 = std::chrono::steady_clock::now();
     if (run_tree_layers(tokens, meta_i32, anc_mask, 1, 1.0f)) {
         if (launched) launched();
-        direct_shared_->rt->pdma_d2h_sync(direct_tree_->head_out->address(), staging_.data(), uint64_t(N) * 64ull * 4ull);
+        direct_shared_->rt->pdma_d2h_sync(direct_tree_.at(N)->head_out->address(), staging_.data(), uint64_t(N) * 64ull * 4ull);
         last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         pending_T_ = N;
         stash_b_ = 0;
         pending_total_ = 1;
         pending_wy_ = false;
         pending_tree_ = true;
+        pending_tree_R_ = N;
         const auto* p = staging_.as<int32_t>();
         std::vector<int32_t> out(N);
         for (uint32_t t = 0; t < N; ++t) out[t] = p[t * 64];
@@ -5695,6 +5738,7 @@ std::vector<int32_t> Qwen35::verify_tree(std::span<const int32_t> tokens, std::s
     pending_total_ = 1;
     pending_wy_ = false;
     pending_tree_ = true;
+    pending_tree_R_ = N;
     if (lm8_on_) {
         const auto* cand = staging_.as<int32_t>();
         const auto* best = reinterpret_cast<const int32_t*>(staging_.as<uint8_t>() + kBestOff);
@@ -5709,7 +5753,7 @@ Qwen35::VerifyTop Qwen35::verify_tree_topk(std::span<const int32_t> tokens, std:
                                            std::span<const float> anc_mask, float inv_temp,
                                            const std::function<void()>& launched) {
     if (pending_T_ || pending_total_) throw std::logic_error("qwen35: accept() the pending verification first");
-    const uint32_t N = kTreeMaxT;
+    const uint32_t N = uint32_t(tokens.size());
     static const bool fast_vtop = std::getenv("G2E_FAST_VTOP") != nullptr;
     const bool use_fast = fast_vtop && (cfg_.vocab % 256) == 0 && cfg_.vocab >= 768;
     run_tree_layers(tokens, meta_i32, anc_mask);
@@ -5747,6 +5791,7 @@ Qwen35::VerifyTop Qwen35::verify_tree_topk(std::span<const int32_t> tokens, std:
         pending_total_ = 1;
         pending_wy_ = false;
         pending_tree_ = true;
+        pending_tree_R_ = N;
         return decode_topk64_cert(staging_.as<uint8_t>(), N, inv_temp, *vtop_logits_);
     }
     auto& hr = verify_topk_recipe(N);
@@ -5776,6 +5821,7 @@ Qwen35::VerifyTop Qwen35::verify_tree_topk(std::span<const int32_t> tokens, std:
     pending_total_ = 1;
     pending_wy_ = false;
     pending_tree_ = true;
+    pending_tree_R_ = N;
     VerifyTop v;
     const auto* base = staging_.as<uint8_t>();
     const auto* vals = reinterpret_cast<const float*>(base);
@@ -5788,13 +5834,14 @@ Qwen35::VerifyTop Qwen35::verify_tree_topk(std::span<const int32_t> tokens, std:
 }
 
 void Qwen35::accept_tree(std::span<const int32_t> acc_nodes) {
-    if (!pending_tree_ || pending_T_ != kTreeMaxT)
+    if (!pending_tree_ || pending_tree_R_ == 0 || pending_T_ != pending_tree_R_)
         throw std::logic_error("qwen35: accept_tree without a pending verify_tree");
+    const uint32_t N = pending_tree_R_;
     const uint32_t m = uint32_t(acc_nodes.size());
-    if (m < 1 || m > kTreeMaxT) throw std::invalid_argument("qwen35: accept_tree path length out of range");
+    if (m < 1 || m > N) throw std::invalid_argument("qwen35: accept_tree path length out of range");
     last_used_direct_b1_ = false;
 
-    // Pack acc_path [34] (acc_path[33] = pos_), conv_rows [3], pad_idx [32] into staging_
+    // Pack acc_path [34] (acc_path[33] = pos_), conv_rows [3], pad_idx [N] into staging_
     uint8_t* tc = staging_.as<uint8_t>() + kAcceptStage;
     auto* ap = reinterpret_cast<int32_t*>(tc + kTreeAccPathOff);
     ap[0] = int32_t(m);
@@ -5811,15 +5858,17 @@ void Qwen35::accept_tree(std::span<const int32_t> acc_nodes) {
     auto* cr = reinterpret_cast<int32_t*>(tc + kTreeConvRowsOff);
     for (uint32_t k = 0; k < kc1; ++k) cr[k] = vseq[vseq.size() - kc1 + k];
 
-    const auto L = tree_stash_layout();
+    const auto L = tree_stash_layout(N);
     bool same_sides = !ssm_side_.empty();
     for (size_t i = 1; i < ssm_side_.size() && same_sides; ++i)
         if (ssm_side_[i] != ssm_side_[0] || conv_side_[i] != conv_side_[0]) same_sides = false;
 
+    auto it_dt = direct_tree_.find(N);
+    DirectTreeState* dt = (it_dt != direct_tree_.end()) ? it_dt->second.get() : nullptr;
     if (last_used_direct_tree_ && same_sides && direct_shared_ && !direct_shared_->failed &&
-        direct_tree_ && !direct_tree_->failed && cfg_.conv_kernel == 4) {
-        const uint64_t KV = cfg_.kv_heads, D = cfg_.head_dim, N = kTreeMaxT;
-        const uint64_t tree_kv_stride = 2 * KV * N * D * 2;
+        dt && !dt->failed && cfg_.conv_kernel == 4) {
+        const uint64_t KV = cfg_.kv_heads, D = cfg_.head_dim;
+        const uint64_t tree_kv_stride = 2 * KV * uint64_t(N) * D * 2;
         const uint32_t na = uint32_t(k_cache_.size());
         DirectTreeCommitArgs cargs{};
         if (num_gdn_ > 0) {
@@ -5841,37 +5890,38 @@ void Qwen35::accept_tree(std::span<const int32_t> acc_nodes) {
         for (uint32_t s = 0; s < na; ++s) {
             const uint64_t kv_base = tree_kv_->address() + uint64_t(s) * tree_kv_stride;
             cargs.k_tree[s] = kv_base;
-            cargs.v_tree[s] = kv_base + KV * N * D * 2;
+            cargs.v_tree[s] = kv_base + KV * uint64_t(N) * D * 2;
             for (uint64_t h = 0; h < KV; ++h) {
                 const uint64_t head = h * uint64_t(cap_) * D * kv_es();
                 cargs.k_cache[s][h] = k_cache_[s].address() + head;
                 cargs.v_cache[s][h] = v_cache_[s].address() + head;
             }
         }
-        if (!direct_tree_->commit) {
-            direct_tree_->commit = std::make_unique<DirectTreeCommit>(*direct_shared_->rt, *direct_shared_->tree_assets,
-                                                                      num_gdn_, na, kv8_, cargs, 0xa);
+        if (!dt->commit) {
+            dt->commit = std::make_unique<DirectTreeCommit>(*direct_shared_->rt, *direct_shared_->tree_assets.at(N),
+                                                            num_gdn_, na, kv8_, cargs, 0xa);
         } else {
-            direct_tree_->commit->update_args(cargs);
+            dt->commit->update_args(cargs);
         }
         if (!last_used_direct_tree_head_) stream_.synchronize();
-        DirectPlan* cp = direct_tree_->commit->plan();
+        DirectPlan* cp = dt->commit->plan();
         direct_shared_->rt->flush_patches_and_upload({&cp, 1}, tree_ctl_->address() + kTreeAccPathOff,
                                                      tc + kTreeAccPathOff,
                                                      (kTreeConvRowsOff + kc1 * 4) - kTreeAccPathOff);
-        direct_tree_->commit->run();
+        dt->commit->run();
         pending_T_ = 0;
         pending_tree_ = false;
+        pending_tree_R_ = 0;
         if (pending_total_) --pending_total_;
         pos_ += m;
         return;
     }
 
     auto* pi = reinterpret_cast<int32_t*>(tc + kTreePadIdxOff);
-    for (uint32_t i = 0; i < kTreeMaxT; ++i) pi[i] = acc_nodes[std::min(i, m - 1)];
+    for (uint32_t i = 0; i < N; ++i) pi[i] = acc_nodes[std::min(i, m - 1)];
 
     stream_.upload(staging_, kAcceptStage + kTreeAccPathOff, *tree_ctl_, kTreeAccPathOff,
-                   (kTreePadIdxOff + kTreeMaxT * 4) - kTreeAccPathOff);
+                   (kTreePadIdxOff + uint64_t(N) * 4) - kTreeAccPathOff);
 
     std::vector<Binding> b;
     if (num_gdn_ > 0) {
@@ -5886,14 +5936,14 @@ void Qwen35::accept_tree(std::span<const int32_t> acc_nodes) {
         b.push_back({"conv_out", &conv_all_[conv_side_[0] ^ 1], 0});
     }
     if (!k_cache_.empty()) {
-        const uint64_t KV = cfg_.kv_heads, D = cfg_.head_dim, N = kTreeMaxT;
-        const uint64_t tree_kv_stride = 2 * KV * N * D * 2;
+        const uint64_t KV = cfg_.kv_heads, D = cfg_.head_dim;
+        const uint64_t tree_kv_stride = 2 * KV * uint64_t(N) * D * 2;
         b.push_back({"pad_idx", tree_ctl_.get(), kTreePadIdxOff});
         for (size_t s = 0; s < k_cache_.size(); ++s) {
             const auto ss = std::to_string(s);
             const uint64_t kv_base = uint64_t(s) * tree_kv_stride;
             b.push_back({"kt" + ss, tree_kv_.get(), kv_base});
-            b.push_back({"vt" + ss, tree_kv_.get(), kv_base + KV * N * D * 2});
+            b.push_back({"vt" + ss, tree_kv_.get(), kv_base + KV * uint64_t(N) * D * 2});
             for (uint64_t h = 0; h < KV; ++h) {
                 const uint64_t at = (h * uint64_t(cap_) + pos_) * D * kv_es();
                 const auto sh = ss + "_" + std::to_string(h);
@@ -5902,13 +5952,14 @@ void Qwen35::accept_tree(std::span<const int32_t> acc_nodes) {
             }
         }
     }
-    tree_commit_recipe().enqueue(stream_, b);
+    tree_commit_recipe(N).enqueue(stream_, b);
 
     last_used_direct_tree_ = false;
     for (auto& side : ssm_side_) side ^= 1;
     for (auto& side : conv_side_) side ^= 1;
     pending_T_ = 0;
     pending_tree_ = false;
+    pending_tree_R_ = 0;
     if (pending_total_) --pending_total_;
     pos_ += m;
 }

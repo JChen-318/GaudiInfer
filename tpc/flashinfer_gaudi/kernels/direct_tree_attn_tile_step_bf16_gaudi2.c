@@ -349,6 +349,9 @@ void main(tensor s_in, tensor p_out, tensor m_sm, tensor l_sm, tensor r_sm_out,
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
     const int tile_k = get_dim_size(s_in, 0);
+    const int T = get_dim_size(att_out, 1);
+    const unsigned int Tu = (unsigned int)T;
+    const int partial_T = T - 1;
     const int do_sm = flags_sm & 1;
     const int is_first_sm = (flags_sm >> 1) & 1;
     const int is_tree_sm = (flags_sm >> 2) & 1;
@@ -410,13 +413,13 @@ void main(tensor s_in, tensor p_out, tensor m_sm, tensor l_sm, tensor r_sm_out,
                 for (int r = 0; r < 4; ++r) {
                     const int rr = row + r;
                     int5 rrc = {0, rr, 0, 0, 0};
-                    const int h_sm = rr / 192;
-                    const int t_sm = (rr - h_sm * 192) & 31;
+                    const int nh_sm = rr / T;
+                    const int t_sm = rr - nh_sm * T;
                     int5 amc = {0, t_sm, 0, 0, 0};
                     const float64 s_raw = v_f32_ld_tnsr_b(rrc, s_tree);
                     const float64 am = v_f32_ld_tnsr_b(amc, anc_mask);
                     am_v[r] = am;
-                    sm_v[r] = v_f32_sel_less_u32_b(lanes, 32u,
+                    sm_v[r] = v_f32_sel_less_u32_b(lanes, Tu,
                                                    v_f32_sel_less_f32_b(am, -1.0e20f, -1.0e30f, s_raw),
                                                    -1.0e30f);
                 }
@@ -469,10 +472,10 @@ void main(tensor s_in, tensor p_out, tensor m_sm, tensor l_sm, tensor r_sm_out,
                               v_f32_max_b(sm_v[0], sl0), v_f32_max_b(sm_v[1], sl1),
                               v_f32_max_b(sm_v[2], sl2), v_f32_max_b(sm_v[3], sl3),
                               kl, nb0, nb1, nb2, nb3);
-                pv0 = v_f32_sel_less_u32_b(lanes, 32u, pv0, 0.0f);
-                pv1 = v_f32_sel_less_u32_b(lanes, 32u, pv1, 0.0f);
-                pv2 = v_f32_sel_less_u32_b(lanes, 32u, pv2, 0.0f);
-                pv3 = v_f32_sel_less_u32_b(lanes, 32u, pv3, 0.0f);
+                pv0 = v_f32_sel_less_u32_b(lanes, Tu, pv0, 0.0f);
+                pv1 = v_f32_sel_less_u32_b(lanes, Tu, pv1, 0.0f);
+                pv2 = v_f32_sel_less_u32_b(lanes, Tu, pv2, 0.0f);
+                pv3 = v_f32_sel_less_u32_b(lanes, Tu, pv3, 0.0f);
                 pv0 = v_f32_sel_less_f32_b(am_v[0], -1.0e20f, 0.0f, pv0);
                 pv1 = v_f32_sel_less_f32_b(am_v[1], -1.0e20f, 0.0f, pv1);
                 pv2 = v_f32_sel_less_f32_b(am_v[2], -1.0e20f, 0.0f, pv2);
@@ -482,15 +485,15 @@ void main(tensor s_in, tensor p_out, tensor m_sm, tensor l_sm, tensor r_sm_out,
                 pv2 = v_f32_sel_less_f32_b(sm_v[2], sl2, 0.0f, pv2);
                 pv3 = v_f32_sel_less_f32_b(sm_v[3], sl3, 0.0f, pv3);
 #ifdef OUT_FP8
-                v_f8_st_tnsr_partial(rc0, p_out, f32_lo64_to_f8_linear(pv0), 31, 0);
-                v_f8_st_tnsr_partial(rc1, p_out, f32_lo64_to_f8_linear(pv1), 31, 0);
-                v_f8_st_tnsr_partial(rc2, p_out, f32_lo64_to_f8_linear(pv2), 31, 0);
-                v_f8_st_tnsr_partial(rc3, p_out, f32_lo64_to_f8_linear(pv3), 31, 0);
+                v_f8_st_tnsr_partial(rc0, p_out, f32_lo64_to_f8_linear(pv0), partial_T, 0);
+                v_f8_st_tnsr_partial(rc1, p_out, f32_lo64_to_f8_linear(pv1), partial_T, 0);
+                v_f8_st_tnsr_partial(rc2, p_out, f32_lo64_to_f8_linear(pv2), partial_T, 0);
+                v_f8_st_tnsr_partial(rc3, p_out, f32_lo64_to_f8_linear(pv3), partial_T, 0);
 #else
-                v_bf16_st_tnsr_partial(rc0, p_out, f32_to_bf16_lo64(pv0), 31, 0);
-                v_bf16_st_tnsr_partial(rc1, p_out, f32_to_bf16_lo64(pv1), 31, 0);
-                v_bf16_st_tnsr_partial(rc2, p_out, f32_to_bf16_lo64(pv2), 31, 0);
-                v_bf16_st_tnsr_partial(rc3, p_out, f32_to_bf16_lo64(pv3), 31, 0);
+                v_bf16_st_tnsr_partial(rc0, p_out, f32_to_bf16_lo64(pv0), partial_T, 0);
+                v_bf16_st_tnsr_partial(rc1, p_out, f32_to_bf16_lo64(pv1), partial_T, 0);
+                v_bf16_st_tnsr_partial(rc2, p_out, f32_to_bf16_lo64(pv2), partial_T, 0);
+                v_bf16_st_tnsr_partial(rc3, p_out, f32_to_bf16_lo64(pv3), partial_T, 0);
 #endif
                 SUM64_X4(pv0, pv1, pv2, pv3, sh4, sh2, sh1);
                 v_f32_st_tnsr(rc0, l_sm, lp0 + pv0); v_f32_st_tnsr(rc1, l_sm, lp1 + pv1);
@@ -701,11 +704,8 @@ void main(tensor s_in, tensor p_out, tensor m_sm, tensor l_sm, tensor r_sm_out,
                     o0 *= inv_l; o1 *= inv_l; o2 *= inv_l; o3 *= inv_l;
                     const bfloat128 b0 = f32_pair_to_bf16_linear_fast(o0, o1);
                     const bfloat128 b1 = f32_pair_to_bf16_linear_fast(o2, o3);
-                    const int h = rr / 192;
-                    const int rem = rr - h * 192;
-                    const int g = rem >> 5;
-                    const int t = rem & 31;
-                    const int nh = h * 6 + g;
+                    const int nh = rr / T;
+                    const int t = rr - nh * T;
                     int5 ac0 = {nh * 256, t, 0, 0, 0}, ac1 = {nh * 256 + 128, t, 0, 0, 0};
                     v_bf16_st_tnsr(ac0, att_out, b0);
                     v_bf16_st_tnsr(ac1, att_out, b1);
@@ -724,12 +724,12 @@ void main(tensor s_in, tensor p_out, tensor m_sm, tensor l_sm, tensor r_sm_out,
         int5 rc = {0, row, 0, 0, 0};
         if (do_sm) {
             if (is_tree_sm) {
-                const int h_sm = row / 192;
-                const int t_sm = (row - h_sm * 192) & 31;
+                const int nh_sm = row / T;
+                const int t_sm = row - nh_sm * T;
                 int5 amc = {0, t_sm, 0, 0, 0};
                 const float64 s_raw = v_f32_ld_tnsr_b(rc, s_tree);
                 const float64 am = v_f32_ld_tnsr_b(amc, anc_mask);
-                const float64 s_masked = v_f32_sel_less_u32_b(lanes, 32u,
+                const float64 s_masked = v_f32_sel_less_u32_b(lanes, Tu,
                                                               v_f32_sel_less_f32_b(am, -1.0e20f, -1.0e30f, s_raw),
                                                               -1.0e30f);
                 const float64 m_tile = max64(s_masked);
@@ -752,14 +752,14 @@ void main(tensor s_in, tensor p_out, tensor m_sm, tensor l_sm, tensor r_sm_out,
 #endif
                 const float64 s_lo = m_new - 120.0f / kl;
                 float64 p_vec = exp_biased(v_f32_max_b(s_masked, s_lo), kl, nb);
-                p_vec = v_f32_sel_less_u32_b(lanes, 32u, p_vec, 0.0f);
+                p_vec = v_f32_sel_less_u32_b(lanes, Tu, p_vec, 0.0f);
                 p_vec = v_f32_sel_less_f32_b(am, -1.0e20f, 0.0f, p_vec);
                 p_vec = v_f32_sel_less_f32_b(s_masked, s_lo, 0.0f, p_vec);
                 v_f32_st_tnsr(rc, l_sm, l_prev + sum64(p_vec));
 #ifdef OUT_FP8
-                v_f8_st_tnsr_partial(rc, p_out, f32_lo64_to_f8_linear(p_vec), 31, 0);
+                v_f8_st_tnsr_partial(rc, p_out, f32_lo64_to_f8_linear(p_vec), partial_T, 0);
 #else
-                v_bf16_st_tnsr_partial(rc, p_out, f32_to_bf16_lo64(p_vec), 31, 0);
+                v_bf16_st_tnsr_partial(rc, p_out, f32_to_bf16_lo64(p_vec), partial_T, 0);
 #endif
             } else if (visible_ctx == 0) {
                 for (int col = 0; col < tile_k; col += 256) {
@@ -902,11 +902,8 @@ void main(tensor s_in, tensor p_out, tensor m_sm, tensor l_sm, tensor r_sm_out,
                 o0 *= inv_l; o1 *= inv_l; o2 *= inv_l; o3 *= inv_l;
                 const bfloat128 b0 = f32_pair_to_bf16_linear_fast(o0, o1);
                 const bfloat128 b1 = f32_pair_to_bf16_linear_fast(o2, o3);
-                const int h = row / 192;
-                const int rem = row - h * 192;
-                const int g = rem >> 5;
-                const int t = rem & 31;
-                const int nh = h * 6 + g;
+                const int nh = row / T;
+                const int t = row - nh * T;
                 int5 ac0 = {nh * 256, t, 0, 0, 0}, ac1 = {nh * 256 + 128, t, 0, 0, 0};
                 v_bf16_st_tnsr(ac0, att_out, b0);
                 v_bf16_st_tnsr(ac1, att_out, b1);

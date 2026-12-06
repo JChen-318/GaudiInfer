@@ -23,10 +23,11 @@ namespace g2e {
 class DSpeed {
 public:
     static constexpr uint32_t kBlock = 32;
+    static constexpr uint32_t kMaxTree = 64;
     static constexpr uint32_t kSMax = kBlock - 1;  // 31
     static constexpr uint32_t kTopK = 32;
     static constexpr uint32_t kMTop = 4;
-    static constexpr uint32_t kMaxF = 128;
+    static constexpr uint32_t kMaxF = kMaxTree * kMTop;  // 256
     static constexpr uint32_t kTopkChunk = 128;
     static constexpr uint32_t kFeatures = 5;
     static constexpr uint32_t kMaxDfsSlots = 6;
@@ -42,18 +43,19 @@ public:
         std::vector<float> bw4;         // [31, 512]
     };
 
-    // Complete 32-node adaptive tree draft + target-verify metadata.
+    // Complete N-node adaptive tree draft + target-verify metadata (N in [1..kMaxTree], default 32).
     struct TreeDraft {
-        std::array<int32_t, kBlock> tokens{};
-        std::array<int32_t, kBlock> parents{};
-        std::array<int32_t, kBlock> depths{};
-        std::array<int32_t, kBlock> ranks{};
-        std::vector<int32_t> cand_g;    // [31 * 32]
-        std::vector<float> out_q;       // [32 * 32] proposal dist at each expanded node
-        // Tree topology metadata (lightest-first DFS, max active slots <= 4 for N=32)
-        std::array<std::vector<int32_t>, kBlock> children;
-        std::array<int32_t, 7 * kBlock> meta_i32{};   // [7, 32]: depths, w0, w1, w2, dfs_order, load_slot, save_slot
-        std::array<float, kBlock * kBlock> anc_mask{}; // [32, 32]: 0.0f visible, -1e30f masked
+        uint32_t nodes = kBlock;
+        std::vector<int32_t> tokens;     // [N]
+        std::vector<int32_t> parents;    // [N]
+        std::vector<int32_t> depths;     // [N]
+        std::vector<int32_t> ranks;      // [N]
+        std::vector<int32_t> cand_g;     // [31 * 32]
+        std::vector<float> out_q;        // [N * 32] proposal dist at each expanded node
+        // Tree topology metadata (lightest-first DFS, max active slots <= 6 for N<=64)
+        std::vector<std::vector<int32_t>> children; // [N]
+        std::vector<int32_t> meta_i32;   // [7 * N]: depths, w0, w1, w2, dfs_order, load_slot, save_slot
+        std::vector<float> anc_mask;     // [N * N]: 0.0f visible, -1e30f masked
     };
 
     DSpeed(const Device& device, const Stream& stream, const WeightPack& draft, const WeightPack& target,
@@ -93,13 +95,20 @@ public:
     // Run Gaudi2 MS32v1 5L backbone + PreFGCB only (for unit parity checks)
     PreFGCBOut run_pre_fgcb(int32_t anchor, uint32_t pos);
 
-    // Run Host FGCB-Tree32 builder + metadata builder from PreFGCB outputs
+    // Run Host FGCB-Tree builder + metadata builder from PreFGCB outputs (tree_nodes in [1..kMaxTree])
     TreeDraft build_tree_from_pre(int32_t anchor, const PreFGCBOut& pre, bool sample_mode,
                                   float temperature, std::mt19937_64* rng = nullptr,
                                   const float* explicit_rand_u = nullptr,
-                                  int top_k = 0, float top_p = 1.0f, float min_p = 0.0f) const;
+                                  int top_k = 0, float top_p = 1.0f, float min_p = 0.0f,
+                                  uint32_t tree_nodes = kBlock) const;
 
-    // Build tree metadata (lightest-first DFS, max active slots <= 4 for N=32) from parents/depths/ranks
+    // Build tree metadata (lightest-first DFS, max active slots <= 6 for N <= 64) from parents/depths/ranks
+    static void build_tree_metadata(std::span<const int32_t> parents,
+                                    std::span<const int32_t> depths,
+                                    std::span<const int32_t> ranks,
+                                    std::vector<std::vector<int32_t>>& children,
+                                    std::vector<int32_t>& meta_i32,
+                                    std::vector<float>& anc_mask);
     static void build_tree_metadata(const std::array<int32_t, kBlock>& parents,
                                     const std::array<int32_t, kBlock>& depths,
                                     const std::array<int32_t, kBlock>& ranks,
@@ -111,10 +120,11 @@ public:
     void enqueue_pre_fgcb(int32_t anchor, uint32_t pos);
     void flush_pending();
 
-    // Full 1-call draft: Gaudi2 MS32v1 PreFGCB (or consumes matching in-flight pre-draft) + Host FGCB-Tree32 + Metadata
+    // Full 1-call draft: Gaudi2 MS32v1 PreFGCB (or consumes matching in-flight pre-draft) + Host FGCB-Tree + Metadata
     TreeDraft draft_tree(int32_t anchor, uint32_t pos, bool sample_mode, float temperature,
                          std::mt19937_64* rng = nullptr,
-                         int top_k = 0, float top_p = 1.0f, float min_p = 0.0f);
+                         int top_k = 0, float top_p = 1.0f, float min_p = 0.0f,
+                         uint32_t tree_nodes = kBlock);
 
 private:
     void build_tables();
@@ -128,7 +138,8 @@ private:
                                   bool sample_mode, float temperature,
                                   std::mt19937_64* rng = nullptr,
                                   const float* explicit_rand_u = nullptr,
-                                  int top_k = 0, float top_p = 1.0f, float min_p = 0.0f) const;
+                                  int top_k = 0, float top_p = 1.0f, float min_p = 0.0f,
+                                  uint32_t tree_nodes = kBlock) const;
     Recipe& append_recipe(uint32_t n);
     Recipe& append_indexed_recipe(uint32_t n);
     Recipe& block_recipe(uint32_t sb);

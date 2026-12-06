@@ -41,6 +41,7 @@ public:
            uint32_t block_layers = 4);
     ~Qwen35();
     const Qwen35Config& config() const { return cfg_; }
+    bool kv8() const { return kv8_; }
     uint32_t position() const { return pos_; }
     void reset();
     // Sequence slots (several requests resident at once, run one at a time): every slot owns its KV caches (its
@@ -65,6 +66,7 @@ public:
         if (pending_T_ && pending_total_) --pending_total_;
         pending_T_ = 0;
         pending_tree_ = false;
+        pending_tree_R_ = 0;
     }
     // Prefix cache support (g2e/prefix_cache.hpp). All copies are queued on the model's stream (ordered with the
     // forwards); host buffers must stay alive until the stream passed them.
@@ -251,21 +253,22 @@ private:
     uint32_t gdn_chunk() const;
     void run_layers(std::span<const int32_t> tokens, bool spec, std::vector<std::vector<uint16_t>>* dump,
                     uint32_t valid_n = 0);
-    // Arbitrary-tree verify & 1-launch path commit (DSpeed FGCB-Tree32)
+    // Arbitrary-tree verify & 1-launch path commit (DSpeed FGCB-Tree, N in {16, 24, 32})
     void ensure_tree_bufs();
-    Recipe& gdn_tree_recipe();
-    Recipe& attn_tree_pre_recipe();
-    Recipe& attn_tree_post_recipe(uint32_t Sb);
-    Recipe& tree_commit_recipe();
+    Recipe& gdn_tree_recipe(uint32_t N);
+    Recipe& attn_tree_pre_recipe(uint32_t N);
+    Recipe& attn_tree_post_recipe(uint32_t N, uint32_t Sb);
+    Recipe& tree_commit_recipe(uint32_t N);
     bool run_tree_layers(std::span<const int32_t> tokens, std::span<const int32_t> meta_i32,
                          std::span<const float> anc_mask, int direct_head_mode = 0, float inv_temp = 1.0f);
     struct TreeStashLayout { uint64_t base[4], size[4]; };  // 0=k, 1=ds, 2=g, 3=seq
-    TreeStashLayout tree_stash_layout() const;
+    TreeStashLayout tree_stash_layout(uint32_t N) const;
     static constexpr uint64_t kTreeMetaOff = 0, kTreeMaskOff = 1024, kTreeLastOff = 5120, kTreeRopeOff = 5248,
                               kTreeAccPathOff = 5504, kTreeConvRowsOff = 5760, kTreePadIdxOff = 5888,
                               kTreeTempOff = 6144, kTreeCtlBytes = 8192;
     std::unique_ptr<DeviceBuffer> tree_ctl_, tree_kv_, tree_stash_;
     bool pending_tree_ = false;
+    uint32_t pending_tree_R_ = 0;
     // field-major stash: field f of GDN layer s at base[f] + s * size[f] (fields q, k, v, g, b, seq)
     struct StashLayout { uint64_t base[6], size[6]; };
     StashLayout stash_layout(uint32_t T, bool wy) const;  // wy: X = [k; q] in field 0 (the WY verification)  // scratch K/V rows of every attention layer -> caches
@@ -306,6 +309,7 @@ private:
         uint32_t pending_T = 0, stash_b = 0;
         bool pending_wy = false;
         bool pending_tree = false;
+        uint32_t pending_tree_R = 0;
     };
     std::vector<Seq> seqs_;      // seqs_[active_slot_] is empty: its state is in the members
     uint32_t active_slot_ = 0;
@@ -382,7 +386,7 @@ private:
     std::unique_ptr<DirectShared> direct_shared_;
     std::unique_ptr<DirectBatchState> direct_b8_;
     std::unique_ptr<DirectBatchState> direct_b1_;
-    std::unique_ptr<DirectTreeState> direct_tree_;
+    std::map<uint32_t, std::unique_ptr<DirectTreeState>> direct_tree_;
     mutable bool last_used_direct_b1_ = false;
     mutable bool last_used_direct_tree_ = false;
     mutable bool last_used_direct_tree_head_ = false;
@@ -390,7 +394,7 @@ private:
     bool ensure_direct_plan(std::unique_ptr<DirectBatchState>& dst, uint32_t B, std::array<uint32_t, 8> slot_caps);
     bool ensure_direct_b8(std::array<uint32_t, 8> slot_caps);
     DirectBatchState* ensure_direct_b1(uint32_t cur_pos);
-    DirectTreeState* ensure_direct_tree();
+    DirectTreeState* ensure_direct_tree(uint32_t R);
     void clear_direct_attn_caches();
 };
 

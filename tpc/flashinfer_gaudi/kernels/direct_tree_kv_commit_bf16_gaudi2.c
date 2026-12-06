@@ -11,6 +11,7 @@ void main(tensor k_tree, tensor v_tree,
 {
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
+    const int T = get_dim_size(k_tree, 1);
     int5 c0 = {0, 0, 0, 0, 0};
     int5 cp = {33, 0, 0, 0, 0};
     const int m = s_i32_ld_g((__global__ int*)gen_addr(c0, acc_path));
@@ -18,8 +19,8 @@ void main(tensor k_tree, tensor v_tree,
     if (m <= 0 || pos < 0) return;
 
     for (int idx = start[1]; idx < end[1]; ++idx) {
-        const int h = idx >> 5;
-        const int step = idx & 31;
+        const int h = idx / T;
+        const int step = idx - h * T;
         if (step >= m) continue;
         int5 pc = {step + 1, 0, 0, 0, 0};
         const int node = s_i32_ld_g((__global__ int*)gen_addr(pc, acc_path));

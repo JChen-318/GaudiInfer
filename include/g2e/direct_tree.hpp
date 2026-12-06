@@ -1,4 +1,4 @@
-// Direct Gaudi2 MME + 24-TPC + 48 MiB SRAM execution for DSpeed arbitrary-tree verification & commit (B=1, T=32, R=32).
+// Direct Gaudi2 MME + 24-TPC + 48 MiB SRAM execution for DSpeed arbitrary-tree verification & commit (B=1, R in {16,24,32}).
 #pragma once
 
 #include "g2e/direct_gdn.hpp"
@@ -16,11 +16,12 @@ namespace g2e {
 constexpr uint64_t kDirectSramKTreeOff = kDirectSramQOff + 0x80000ull;  // [256, 32, 4] BF16/F8 (<= 64 KiB)
 constexpr uint64_t kDirectSramVTreeOff = kDirectSramQOff + 0xa0000ull;  // [256, 32, 4] BF16/F8 (<= 64 KiB)
 
-// Loaded R=32 MME templates + TPC ISAs shared across all DirectTree* plans in a process.
+// Loaded R-specific (R in {16, 24, 32}) MME templates + TPC ISAs shared across all DirectTree* plans in a process.
 struct DirectTreeAssets {
-    // GDN + MLP + Apre (R=32, 2T=64)
+    uint32_t R = 32;
+    // GDN + MLP + Apre (R in {16, 24, 32}, 2T = 2*R)
     MmeTemplate qkv, z, ba, gram, bwr, out, guh, dn, attn_qkv;
-    // Attention context FlashDecoding (RHead = 6 * 32 = 192, D = 256)
+    // Attention context FlashDecoding (RHead = 6 * R, D = 256)
     MmeTemplate qk_bf16_256, pv_bf16_256;
     MmeTemplate qk_bf16_512, pv_bf16_512;
     MmeTemplate qk_bf16_1024, pv_bf16_1024;
@@ -31,10 +32,10 @@ struct DirectTreeAssets {
     MmeTemplate qk_f8_1024, pv_f8_1024;
     MmeTemplate qk_f8_2048, pv_f8_2048;
     MmeTemplate qk_f8_4096, pv_f8_4096;
-    // Attention 32-node tree self-attention BGEMMs (B=4 KV heads, M=192, D=256, N=32)
-    MmeTemplate qk_bf16_tree32, pv_bf16_tree32;
-    MmeTemplate qk_f8_tree32, pv_f8_tree32;
-    // Optional Direct Chained Greedy LM Head (R=32, H=5120, V=248320)
+    // Attention R-node tree self-attention BGEMMs (B=4 KV heads, M=6*R, D=256, N=R)
+    MmeTemplate qk_bf16_tree, pv_bf16_tree;
+    MmeTemplate qk_f8_tree, pv_f8_tree;
+    // Optional Direct Chained Greedy LM Head (R, H=5120, V=248320)
     bool has_lm_head_f8 = false;
     MmeTemplate lm_head_f8;
 
@@ -61,7 +62,8 @@ struct DirectTreeAssets {
     uint64_t isa_topk8_part_f8s = 0;
     uint64_t isa_rerank8_bf16 = 0;
 
-    static DirectTreeAssets load(DirectRuntime& rt, const std::string& desc_dir, const std::string& tpc_obj_dir);
+    static DirectTreeAssets load(DirectRuntime& rt, const std::string& desc_dir, const std::string& tpc_obj_dir,
+                                 uint32_t R = 32);
 };
 
 // Dynamic per-call HBM pointers for a DirectTreeGdnBlock (optional apost + NL GDN layers + optional tree apre).
@@ -155,6 +157,7 @@ private:
         uint32_t plan_idx = 0;
     };
 
+    uint32_t R_ = 32;
     bool kv8_ = false;
     uint32_t ctx_rows_ = 0;
     uint64_t sram_used_ = 0;

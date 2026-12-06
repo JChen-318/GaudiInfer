@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
@@ -10,8 +11,6 @@ namespace g2e {
 
 namespace {
 
-constexpr uint32_t kT = 32;
-constexpr uint32_t kR = 32;
 constexpr uint32_t kH = 5120;
 constexpr uint32_t kF = 17408;
 constexpr uint32_t kHK = 16;
@@ -22,8 +21,6 @@ constexpr uint32_t kC = 2 * kHK * kDK + kHV * kDV;  // 10240
 constexpr uint32_t kZ = kHV * kDV;                  // 6144
 constexpr uint32_t kKV = 4;
 constexpr uint32_t kG = 6;
-constexpr uint32_t kRHead = kG * kT;         // 192
-constexpr uint32_t kRowsAll = kKV * kRHead;  // 768
 constexpr uint32_t kD = 256;
 constexpr uint32_t kNHD = kKV * kG * kD;     // 6144
 constexpr uint32_t kTpcs = 24;
@@ -72,44 +69,57 @@ int ctag_vc(uint32_t s, uint32_t h) { return 100 + int(s) * 16 + 6 + int(h); }
 
 }  // namespace
 
-DirectTreeAssets DirectTreeAssets::load(DirectRuntime& rt, const std::string& desc_dir, const std::string& tpc_obj_dir) {
+DirectTreeAssets DirectTreeAssets::load(DirectRuntime& rt, const std::string& desc_dir, const std::string& tpc_obj_dir,
+                                        uint32_t R) {
+    if (R != 16 && R != 24 && R != 32)
+        throw std::invalid_argument("direct_tree: R must be 16, 24, or 32");
+    namespace fs = std::filesystem;
+    auto load_sub = [&](const std::string& sub) -> MmeTemplate {
+        const std::string p = desc_dir + "/" + sub;
+        const std::string dbg = p + "/mme_debug";
+        return fs::is_directory(dbg) ? MmeTemplate::load_dir(dbg) : MmeTemplate::load_dir(p);
+    };
+    const std::string rtag = "_R" + std::to_string(R);
+    const std::string ttag = "_tree" + std::to_string(R);
+
     DirectTreeAssets a;
-    a.qkv = MmeTemplate::load_dir(desc_dir + "/qkv_R32");
-    a.z = MmeTemplate::load_dir(desc_dir + "/z_R32");
-    a.ba = MmeTemplate::load_dir(desc_dir + "/ba_R32");
-    a.gram = MmeTemplate::load_dir(desc_dir + "/gram_R32");
-    a.bwr = MmeTemplate::load_dir(desc_dir + "/bwr_R32");
-    a.out = MmeTemplate::load_dir(desc_dir + "/out_R32");
-    a.guh = MmeTemplate::load_dir(desc_dir + "/guh_R32");
-    a.dn = MmeTemplate::load_dir(desc_dir + "/dn_R32");
-    a.attn_qkv = MmeTemplate::load_dir(desc_dir + "/attn_qkv_R32");
+    a.R = R;
+    a.qkv = load_sub("qkv" + rtag);
+    a.z = load_sub("z" + rtag);
+    a.ba = load_sub("ba" + rtag);
+    a.gram = load_sub("gram" + rtag);
+    a.bwr = load_sub("bwr" + rtag);
+    a.out = load_sub("out" + rtag);
+    a.guh = load_sub("guh" + rtag);
+    a.dn = load_sub("dn" + rtag);
+    a.attn_qkv = load_sub("attn_qkv" + rtag);
 
-    a.qk_bf16_256 = MmeTemplate::load_dir(desc_dir + "/attn_qk_bf16_256");
-    a.pv_bf16_256 = MmeTemplate::load_dir(desc_dir + "/attn_pv_bf16_256");
-    a.qk_bf16_512 = MmeTemplate::load_dir(desc_dir + "/attn_qk_bf16_512");
-    a.pv_bf16_512 = MmeTemplate::load_dir(desc_dir + "/attn_pv_bf16_512");
-    a.qk_bf16_1024 = MmeTemplate::load_dir(desc_dir + "/attn_qk_bf16_1024");
-    a.pv_bf16_1024 = MmeTemplate::load_dir(desc_dir + "/attn_pv_bf16_1024");
-    a.qk_bf16_2048 = MmeTemplate::load_dir(desc_dir + "/attn_qk_bf16_2048");
-    a.pv_bf16_2048 = MmeTemplate::load_dir(desc_dir + "/attn_pv_bf16_2048");
-    a.qk_bf16_4096 = MmeTemplate::load_dir(desc_dir + "/attn_qk_bf16_4096");
-    a.pv_bf16_4096 = MmeTemplate::load_dir(desc_dir + "/attn_pv_bf16_4096");
+    a.qk_bf16_256 = load_sub("attn_qk_bf16_256");
+    a.pv_bf16_256 = load_sub("attn_pv_bf16_256");
+    a.qk_bf16_512 = load_sub("attn_qk_bf16_512");
+    a.pv_bf16_512 = load_sub("attn_pv_bf16_512");
+    a.qk_bf16_1024 = load_sub("attn_qk_bf16_1024");
+    a.pv_bf16_1024 = load_sub("attn_pv_bf16_1024");
+    a.qk_bf16_2048 = load_sub("attn_qk_bf16_2048");
+    a.pv_bf16_2048 = load_sub("attn_pv_bf16_2048");
+    a.qk_bf16_4096 = load_sub("attn_qk_bf16_4096");
+    a.pv_bf16_4096 = load_sub("attn_pv_bf16_4096");
 
-    a.qk_f8_256 = MmeTemplate::load_dir(desc_dir + "/attn_qk_f8_256");
-    a.pv_f8_256 = MmeTemplate::load_dir(desc_dir + "/attn_pv_f8_256");
-    a.qk_f8_512 = MmeTemplate::load_dir(desc_dir + "/attn_qk_f8_512");
-    a.pv_f8_512 = MmeTemplate::load_dir(desc_dir + "/attn_pv_f8_512");
-    a.qk_f8_1024 = MmeTemplate::load_dir(desc_dir + "/attn_qk_f8_1024");
-    a.pv_f8_1024 = MmeTemplate::load_dir(desc_dir + "/attn_pv_f8_1024");
-    a.qk_f8_2048 = MmeTemplate::load_dir(desc_dir + "/attn_qk_f8_2048");
-    a.pv_f8_2048 = MmeTemplate::load_dir(desc_dir + "/attn_pv_f8_2048");
-    a.qk_f8_4096 = MmeTemplate::load_dir(desc_dir + "/attn_qk_f8_4096");
-    a.pv_f8_4096 = MmeTemplate::load_dir(desc_dir + "/attn_pv_f8_4096");
+    a.qk_f8_256 = load_sub("attn_qk_f8_256");
+    a.pv_f8_256 = load_sub("attn_pv_f8_256");
+    a.qk_f8_512 = load_sub("attn_qk_f8_512");
+    a.pv_f8_512 = load_sub("attn_pv_f8_512");
+    a.qk_f8_1024 = load_sub("attn_qk_f8_1024");
+    a.pv_f8_1024 = load_sub("attn_pv_f8_1024");
+    a.qk_f8_2048 = load_sub("attn_qk_f8_2048");
+    a.pv_f8_2048 = load_sub("attn_pv_f8_2048");
+    a.qk_f8_4096 = load_sub("attn_qk_f8_4096");
+    a.pv_f8_4096 = load_sub("attn_pv_f8_4096");
 
-    a.qk_bf16_tree32 = MmeTemplate::load_dir(desc_dir + "/attn_qk_bf16_tree32");
-    a.pv_bf16_tree32 = MmeTemplate::load_dir(desc_dir + "/attn_pv_bf16_tree32");
-    a.qk_f8_tree32 = MmeTemplate::load_dir(desc_dir + "/attn_qk_f8_tree32");
-    a.pv_f8_tree32 = MmeTemplate::load_dir(desc_dir + "/attn_pv_f8_tree32");
+    a.qk_bf16_tree = load_sub("attn_qk_bf16" + ttag);
+    a.pv_bf16_tree = load_sub("attn_pv_bf16" + ttag);
+    a.qk_f8_tree = load_sub("attn_qk_f8" + ttag);
+    a.pv_f8_tree = load_sub("attn_pv_f8" + ttag);
 
     a.isa_embed_nq = rt.load_tpc_elf(tpc_obj_dir + "/direct_embed_norm_quant_bf16_gaudi2.o");
     a.isa_anq_dual = rt.load_tpc_elf(tpc_obj_dir + "/direct_dq_add_rmsnorm_quant_dual_bf16_gaudi2.o");
@@ -131,11 +141,10 @@ DirectTreeAssets DirectTreeAssets::load(DirectRuntime& rt, const std::string& de
     a.isa_tree_kv_commit_bf16 = rt.load_tpc_elf(tpc_obj_dir + "/direct_tree_kv_commit_bf16_gaudi2.o");
     a.isa_tree_kv_commit_f8 = rt.load_tpc_elf(tpc_obj_dir + "/direct_tree_kv_commit_f8_gaudi2.o");
 
-    namespace fs = std::filesystem;
-    if (fs::exists(desc_dir + "/lm_head_f8_R32") &&
+    if (fs::exists(desc_dir + "/lm_head_f8" + rtag) &&
         fs::exists(tpc_obj_dir + "/q35_topk8_part_f8s_gaudi2.o") &&
         fs::exists(tpc_obj_dir + "/q35_rerank8_bf16_gaudi2.o")) {
-        a.lm_head_f8 = MmeTemplate::load_dir(desc_dir + "/lm_head_f8_R32");
+        a.lm_head_f8 = load_sub("lm_head_f8" + rtag);
         a.isa_topk8_part_f8s = rt.load_tpc_elf(tpc_obj_dir + "/q35_topk8_part_f8s_gaudi2.o");
         a.isa_rerank8_bf16 = rt.load_tpc_elf(tpc_obj_dir + "/q35_rerank8_bf16_gaudi2.o");
         a.has_lm_head_f8 = true;
@@ -158,7 +167,10 @@ DirectTreeGdnBlock::DirectTreeGdnBlock(DirectRuntime& rt, const DirectTreeAssets
         init_args.st_g.size() != nl_ || init_args.st_seq.size() != nl_)
         throw std::invalid_argument("direct_tree: init_args layer count mismatch");
 
-    const uint32_t sig_r = std::min(kTpcs, kR);  // 24
+    const uint32_t kT = assets.R;
+    const uint32_t kR = assets.R;
+    const uint32_t kRHead = kG * kT;
+    const uint32_t sig_r = std::min(kTpcs, kR);
 
     // ---- Working SRAM arena (starts at sram_base + sram_offset = 6 MiB; peak ~12.5 MiB total) ----
     uint64_t sp = align256(rt.sram_base() + sram_offset);
@@ -537,7 +549,10 @@ double DirectTreeGdnBlock::run() { return plan_->run(); }
 
 DirectTreeAttnCore::DirectTreeAttnCore(DirectRuntime& rt, const DirectTreeAssets& assets, bool kv8, uint32_t ctx_rows,
                                        const DirectTreeAttnRunArgs& init_args, uint64_t sram_offset, uint32_t tpc_cmd)
-    : kv8_(kv8), ctx_rows_(ctx_rows), cur_(init_args) {
+    : R_(assets.R), kv8_(kv8), ctx_rows_(ctx_rows), cur_(init_args) {
+    const uint32_t kT = assets.R;
+    const uint32_t kRHead = kG * kT;
+    const uint32_t kRowsAll = kKV * kRHead;
     if ((ctx_rows % 256u) != 0)
         throw std::invalid_argument("direct_tree_attn: ctx_rows must be 0 or a multiple of 256");
 
@@ -637,8 +652,9 @@ DirectTreeAttnCore::DirectTreeAttnCore(DirectRuntime& rt, const DirectTreeAssets
         if (w == 512) return assets.pv_bf16_512;
         return assets.pv_bf16_256;
     };
-    const MmeTemplate& qk_tree_tmpl = kv8 ? assets.qk_f8_tree32 : assets.qk_bf16_tree32;
-    const MmeTemplate& pv_tree_tmpl = kv8 ? assets.pv_f8_tree32 : assets.pv_bf16_tree32;
+    const MmeTemplate& qk_tree_tmpl = kv8 ? assets.qk_f8_tree : assets.qk_bf16_tree;
+    const MmeTemplate& pv_tree_tmpl = kv8 ? assets.pv_f8_tree : assets.pv_bf16_tree;
+    static const bool no_pv_pair = std::getenv("G2E_NO_TREE_PV_PAIR") != nullptr;
 
     // 3. Build double-buffered MME || 24-TPC sub-plans (<= 32 tiles per sub-plan).
     for (uint32_t base = 0; base < total_tiles_; base += kMaxTilesPerPlan) {
@@ -686,14 +702,35 @@ DirectTreeAttnCore::DirectTreeAttnCore(DirectRuntime& rt, const DirectTreeAssets
             const auto& tmpl = pv_tmpl(td.width);
             const uint64_t p_head_bytes = uint64_t(kRHead) * td.width * kv_es;
             const uint64_t pv_head_bytes = uint64_t(kRHead) * kD * 4ull;
-            for (uint32_t h = 0; h < kKV; ++h) {
-                const uint64_t p_addr = s_P[parity] + uint64_t(h) * p_head_bytes;
-                const uint64_t v_addr = init_args.v_cache[h] + uint64_t(td.col_start) * kD * kv_es;
-                const uint64_t o_addr = s_PV[parity] + uint64_t(h) * pv_head_bytes;
-                plan->add_mme(tmpl, p_addr, v_addr, o_addr, 0,
-                              h == 0 ? wait_sob : -1, h == 0 ? wait_val : 0, sig_sob,
-                              {-1, tag_attn_v(tidx, h), -1, -1});
-                s_mme[parity] += tmpl.signal_count;
+            // Dual-engine head-parallel PV when M = RHead <= 256 & N = D = 256 (engine 1 is OOB no-op in single-head tmpl):
+            // MME0 runs heads 0,2 while MME1 runs heads 1,3 simultaneously (2x faster PV across all R in {16,24,32})!
+            const bool use_pair = !no_pv_pair && kRHead <= 256u && tmpl.descs.size() == 2 &&
+                                  tmpl.signal_count == 2 && tmpl.descs[0].engine == 0 && tmpl.descs[0].signals();
+            if (use_pair) {
+                for (uint32_t hp = 0; hp < kKV; hp += 2) {
+                    const uint32_t h0 = hp, h1 = hp + 1;
+                    const uint64_t p0 = s_P[parity] + uint64_t(h0) * p_head_bytes;
+                    const uint64_t v0 = init_args.v_cache[h0] + uint64_t(td.col_start) * kD * kv_es;
+                    const uint64_t o0 = s_PV[parity] + uint64_t(h0) * pv_head_bytes;
+                    const uint64_t p1 = s_P[parity] + uint64_t(h1) * p_head_bytes;
+                    const uint64_t v1 = init_args.v_cache[h1] + uint64_t(td.col_start) * kD * kv_es;
+                    const uint64_t o1 = s_PV[parity] + uint64_t(h1) * pv_head_bytes;
+                    plan->add_mme_pair(tmpl, p0, v0, o0, p1, v1, o1,
+                                       hp == 0 ? wait_sob : -1, hp == 0 ? wait_val : 0, sig_sob,
+                                       {-1, tag_attn_v(tidx, h0), -1, -1},
+                                       {-1, tag_attn_v(tidx, h1), -1, -1});
+                    s_mme[parity] += 2u;
+                }
+            } else {
+                for (uint32_t h = 0; h < kKV; ++h) {
+                    const uint64_t p_addr = s_P[parity] + uint64_t(h) * p_head_bytes;
+                    const uint64_t v_addr = init_args.v_cache[h] + uint64_t(td.col_start) * kD * kv_es;
+                    const uint64_t o_addr = s_PV[parity] + uint64_t(h) * pv_head_bytes;
+                    plan->add_mme(tmpl, p_addr, v_addr, o_addr, 0,
+                                  h == 0 ? wait_sob : -1, h == 0 ? wait_val : 0, sig_sob,
+                                  {-1, tag_attn_v(tidx, h), -1, -1});
+                    s_mme[parity] += tmpl.signal_count;
+                }
             }
         };
 
@@ -809,6 +846,7 @@ void DirectTreeAttnCore::collect_plans(std::vector<DirectPlan*>& out) const {
 DirectTreeCommit::DirectTreeCommit(DirectRuntime& rt, const DirectTreeAssets& assets, uint32_t ng, uint32_t na, bool kv8,
                                    const DirectTreeCommitArgs& init_args, uint32_t tpc_cmd)
     : ng_(ng), na_(na), plan_(std::make_unique<DirectPlan>(rt, 0)), cur_(init_args) {
+    const uint32_t kT = assets.R;
     if (init_args.k_tree.size() != na || init_args.v_tree.size() != na ||
         init_args.k_cache.size() != na || init_args.v_cache.size() != na)
         throw std::invalid_argument("direct_tree_commit: attention layer count mismatch");
@@ -888,6 +926,7 @@ DirectTreeHeadGreedy::DirectTreeHeadGreedy(DirectRuntime& rt, const DirectTreeAs
                                            uint64_t logits_hbm, uint64_t argmax_out_hbm, uint32_t vocab,
                                            uint64_t sram_offset, uint32_t tpc_cmd)
     : plan_(std::make_unique<DirectPlan>(rt, 0)) {
+    const uint32_t kR = assets.R;
     uint64_t sp = align256(rt.sram_base() + sram_offset);
     auto alloc = [&](uint64_t bytes) -> uint64_t {
         const uint64_t addr = sp;

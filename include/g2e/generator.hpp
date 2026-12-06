@@ -97,6 +97,30 @@ private:
     void first_token(Task& t, const std::vector<float>& logits);
     void decode_round(Task& t);
     void dspeed_round(Task& t, uint32_t pos);
+    struct DSpeedBalancer {
+        static constexpr uint32_t kBuckets[3] = {16u, 24u, 32u};
+        uint32_t cur_b = 2;
+        uint32_t rounds_at_cur = 0;
+        uint32_t probe_pending_b = 3;
+        uint32_t total_rounds = 0;
+        double ema_al0 = 5.0;
+        uint32_t obs_al0 = 0;
+        // Token-weighted paired marginal gain ratios: num[b]/den[b] = E[AL(kBuckets[b])] / E[AL(kBuckets[b-1])]
+        double pair_num[3] = {1.0, 6.5, 6.3};
+        double pair_den[3] = {1.0, 6.0, 6.0};
+        uint32_t obs_pair[3] = {0, 0, 0};
+        // Shared global hardware timing calibration across all 3 buckets (avoids per-bucket calibration skew)
+        double time_scale = 1.0;
+        uint32_t obs_time = 0;
+
+        void reset_for_request(uint32_t pos, bool kv8);
+        static double prior_round_ms(uint32_t b, uint32_t pos, bool sample_mode, bool kv8);
+        double est_round_ms(uint32_t b, uint32_t pos, bool sample_mode, bool kv8) const;
+        uint32_t choose_bucket(uint32_t pos, uint32_t cap, uint32_t fixed_r) const;
+        void observe(uint32_t ran_b, std::span<const int32_t> acc_nodes, double round_ms,
+                     uint32_t pos, bool sample_mode, bool kv8, bool log_on);
+    };
+    DSpeedBalancer dspeed_bal_;
     uint32_t spec_width() const { return dspeed_ ? DSpeed::kBlock : DSpine::kBlock; }
     bool room_for_round(Task& t);  // grows the KV caches for a round; false: finished (no room)
     bool stop_token(const Task& t, int32_t x) const;
