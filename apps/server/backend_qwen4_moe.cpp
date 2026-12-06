@@ -110,7 +110,8 @@ private:
         bool adapt_cur_was_df2 = true;
         bool adapt_mtp_synced = false;
         float adapt_ema_df2 = 290.0f;
-        float adapt_ema_mtp = 215.0f;
+        float adapt_ema_mtp = 222.0f;
+        double adapt_last_post_ms = 1.80;
         int adapt_df2_rds = 0, adapt_mtp_rds = 0;
         int adapt_probe_iv = 48, adapt_probe_cd = 48, adapt_mtp_hi = 0, adapt_ng_cd = 0;
         bool adapt_in_probe = false;
@@ -122,7 +123,8 @@ private:
             adapt_cur_was_df2 = init_use_df2;
             adapt_mtp_synced = false;
             adapt_ema_df2 = 290.0f;
-            adapt_ema_mtp = 215.0f;
+            adapt_ema_mtp = 222.0f;
+            adapt_last_post_ms = 1.80;
             adapt_df2_rds = 0;
             adapt_mtp_rds = 0;
             adapt_probe_iv = 48;
@@ -350,11 +352,34 @@ private:
                 }
             }
         }
+        // Warm ALL standard prefill buckets (128..8192 + cap-independent 16K sparse ext_sel) at startup so the very
+        // first 512..1M request avoids ~450 ms cold Synapse recipe loading!
         {
-            std::vector<int32_t> blk = ids;
-            while (blk.size() < 128u) blk.push_back(ids.back());
-            q4m->reset();
-            q4m->forward(std::span<const int32_t>(blk.data(), 128u), true);
+            const uint32_t max_wb = (q4m->direct() && q4m->direct()->prefill_ready())
+                                        ? std::min<uint32_t>(q4m->direct()->prefill_max_t(), opt.max_model_len)
+                                        : 128u;
+            std::vector<int32_t> blk;
+            blk.reserve(std::min<uint32_t>(std::max<uint32_t>(max_wb * 2u, 128u), opt.max_model_len));
+            for (uint32_t wb : {128u, 512u, 1024u, 2048u, 4096u, 8192u}) {
+                if (wb > max_wb) break;
+                // Match real prompt+template capacity rounding (e.g. 4096+tpl -> 8192, 8192+tpl -> 16384)
+                const uint32_t wcap = std::min<uint32_t>(opt.max_model_len,
+                    (wb >= 8192u) ? 16384u : ((wb >= 4096u) ? 8192u : 4096u));
+                if (q4m->slot_capacity(0) < wcap) q4m->set_capacity(wcap);
+                blk.assign(wb, ids.back());
+                for (size_t i = 0; i < std::min<size_t>(ids.size(), wb); ++i) blk[i] = ids[i];
+                q4m->reset();
+                q4m->forward(std::span<const int32_t>(blk.data(), wb), true);
+            }
+            if (max_wb >= 8192u && opt.max_model_len >= 16384u) {
+                // Warm the single cap-independent ext_sel sparse QSA post recipe (used across 16K..1M!)
+                blk.assign(8192u, ids.back());
+                for (size_t i = 0; i < std::min<size_t>(ids.size(), 8192u); ++i) blk[i] = ids[i];
+                if (q4m->slot_capacity(0) < 16384u) q4m->set_capacity(16384u);
+                q4m->reset();
+                q4m->forward(std::span<const int32_t>(blk.data(), 8192u), false, false);
+                q4m->forward(std::span<const int32_t>(blk.data(), 8192u), true, false);
+            }
         }
         q4m->reset();
         q4m->set_capacity(0);
@@ -807,7 +832,7 @@ private:
             q4m->select_slot(s);
             const auto t_rd0 = std::chrono::steady_clock::now();
             const bool greedy = sp.greedy();
-            const int mtp_tree_mode = (can_df2_a && can_mtp_a) ? -1 : (greedy ? -2 : -1);  // 10.7ms Tree-4 fallback in Hybrid, Smart-4 when MTP-only!
+            const int mtp_tree_mode = greedy ? -2 : -1;  // Smart-4 at T=0, fast Tree-4 at T>0!
             std::array<float, 64> ru_buf{};
             auto fill_ru = [&]() -> const float* {
                 if (greedy) return nullptr;
@@ -925,7 +950,7 @@ private:
             const bool rd_was_suffix = st.adapt_cur_was_suffix;
             const bool rd_was_df2    = st.adapt_cur_was_df2;
 
-            const uint32_t V = (d16.count == 4u) ? 4u : ((d16.count == 8u) ? 8u : 16u);
+            const uint32_t V = (d16.count == 4u) ? 4u : ((d16.count == 6u) ? 6u : ((d16.count == 8u) ? 8u : 16u));
             std::vector<std::array<int32_t, 3>> pos3d(V);
             const int64_t delta = q4m->mrope_delta();
             for (uint32_t k = 0; k < V; ++k) {
@@ -984,20 +1009,21 @@ private:
             }
             st.history.insert(st.history.end(), acc_toks.begin(), acc_toks.begin() + long(m));
 
-            // Update Smooth Hysteresis tok/s EMA router when BOTH DFlash2 & MTP Tree are active
-            const double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rd0).count();
+            // Update Smooth Hysteresis tok/s EMA router (exact causal wall-clock round latency!)
+            const auto t_post0 = std::chrono::steady_clock::now();
+            const double v_ms = std::chrono::duration<double, std::milli>(t_post0 - t_rd0).count();
             if (rd_was_suffix) {
                 if (m <= 2u) st.adapt_ng_cd = 4;
             } else {
                 if (st.adapt_ng_cd > 0) --st.adapt_ng_cd;
                 if (can_df2_a && can_mtp_a) {
-                    const float rd_tps = 1000.0f * float(m) / float(std::max(v_ms + (rd_was_df2 ? 2.20 : 2.30), 2.0));
+                    const float rd_tps = 1000.0f * float(m) / float(std::max(v_ms + st.adapt_last_post_ms, 2.0));
                     if (rd_was_df2) {
                         ++st.adapt_df2_rds;
                         const float a = (st.adapt_df2_rds <= 4) ? (1.0f / float(st.adapt_df2_rds)) : 0.14f;
                         st.adapt_ema_df2 = (st.adapt_df2_rds == 1) ? rd_tps : ((1.0f - a) * st.adapt_ema_df2 + a * rd_tps);
                         if (st.adapt_df2_rds >= 20) { st.adapt_in_probe = false; st.adapt_probe_iv = 32; }
-                        const bool norm_exit = (st.adapt_df2_rds >= 16 && st.adapt_ema_df2 < st.adapt_ema_mtp * 0.90f);
+                        const bool norm_exit = (st.adapt_df2_rds >= 14 && st.adapt_ema_df2 < st.adapt_ema_mtp * 0.91f);
                         if (norm_exit) {
                             st.adapt_use_df2 = false;
                             st.adapt_mtp_rds = 0;
@@ -1013,7 +1039,7 @@ private:
                         const float a = (st.adapt_mtp_rds <= 4) ? (1.0f / float(st.adapt_mtp_rds)) : 0.18f;
                         st.adapt_ema_mtp = (st.adapt_mtp_rds == 1) ? rd_tps : ((1.0f - a) * st.adapt_ema_mtp + a * rd_tps);
                         st.adapt_mtp_hi = (m >= 4u) ? (st.adapt_mtp_hi + 1) : 0;
-                        if (--st.adapt_probe_cd <= 0 || st.adapt_mtp_hi >= 3) {
+                        if (--st.adapt_probe_cd <= 0 || st.adapt_mtp_hi >= (mtp_tree_mode == -2 ? 5 : 3)) {
                             st.adapt_use_df2 = true;
                             st.adapt_df2_rds = 0;
                             st.adapt_mtp_hi = 0;
@@ -1107,6 +1133,7 @@ private:
                 st.next_d16_pos = pos + m;
                 st.next_d16_anchor = last_tok;
                 st.adapt_mtp_synced = can_mtp_a;
+                st.adapt_last_post_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_post0).count();
             } else {
                 // Keep exact mtp_pos_ == pos_ - 1 & mtp_last_hc_ invariant for T=1 fallback / live prefix reuse / snapshot!
                 if (can_mtp_a) q4m->direct()->mtp_sync_after_commit(m, next_toks, pos);

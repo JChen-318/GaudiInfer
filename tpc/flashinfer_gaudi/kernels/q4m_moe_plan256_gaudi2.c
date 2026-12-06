@@ -23,7 +23,7 @@ __local__ int q4p_q1[128];
 __local__ int q4p_load[24];
 __local__ int q4p_qcnt[24];
 
-void main(tensor idx, tensor u_exp, tensor u_tok, tensor u_slot, tensor u_m1, tensor u_m2, tensor u_m4)
+void main(tensor idx, tensor u_exp, tensor u_tok, tensor u_slot, tensor u_m1, tensor u_m2, tensor u_m4, int plan_mode)
 {
     const int5 start = get_index_space_offset();
     if (start[0] != 0) return;
@@ -86,89 +86,103 @@ void main(tensor idx, tensor u_exp, tensor u_tok, tensor u_slot, tensor u_m1, te
     if (is_v8) {
         const int MAX_Q = get_dim_size(u_m4, 0) - 1;
         const int UC    = c4 + c2 + c1;
-        const int gs4   = (UC <= 28) ? 2 : 4;
-        const int gs2   = (UC <= 12) ? 2 : 4;
-        const int gs1   = (UC <= 28) ? 2 : 4;
-        const int cost4 = 24 + gs4 * 12;
-        const int cost2 = 12 + gs2 * 8;
-        const int cost1 =  4 + gs1 * 7;
+        int gs4 = (UC <= 28) ? 2 : 4;
+        int gs2 = (UC <= 12) ? 2 : 4;
+        int gs1 = (UC <= 28) ? 2 : 4;
+        int n_q1 = 0;  // for plan_mode == 3: tail quarter-split of zero-SLM m1 to break 4.0 vs 3.5 MiB cliff!
+        int cost4_w = 72, cost4_h = 48, cost2 = 12 + gs2 * 8, cost1 = 4 + gs1 * 7;
+        if (plan_mode == 1) {
+            gs1 = (UC <= 56) ? 2 : 4;
+            cost4_w = 54; cost4_h = 38;
+            cost2   = (gs2 == 2) ? 20 : 40;
+            cost1   = (gs1 == 2) ? 17 : 34;
+        } else if (plan_mode == 2) {
+            gs2 = (UC <= 56) ? 2 : 4;
+            gs1 = (UC <= 56) ? 2 : 4;
+            cost4_w = 54; cost4_h = 38;
+            cost2   = (gs2 == 2) ? 20 : 40;
+            cost1   = (gs1 == 2) ? 17 : 34;
+        } else if (plan_mode == 3) {
+            gs2 = (UC <= 96) ? 2 : 4;
+            gs1 = (UC <= 96) ? 2 : 4;
+            cost4_w = 54; cost4_h = 38;
+            cost2   = (gs2 == 2) ? 20 : 40;
+            cost1   = (gs1 == 2) ? 17 : 34;
+            if (UC > 28 && UC <= 96 && c1 > 0) {
+                const int rem_h = (UC << 1) % 24;
+                if (rem_h > 0 && rem_h <= 12) n_q1 = (rem_h < c1) ? rem_h : c1;
+            }
+        } else if (plan_mode == 4) {
+            // Whole-expert fused w13+SwiGLU+w2 mode: ALWAYS gs=4, balanced joint w13+w2 costs (max_tpc_q <= 2 for UC<=48!)
+            gs4 = 4; gs2 = 4; gs1 = 4;
+            cost4_w = 60; cost4_h = 38;
+            cost2   = 44;
+            cost1   = 40;
+        } else if (plan_mode == 5) {
+            // Unfused balanced whole-expert costs for UC>28 (fixes max_tpc_q=3 -> 2 when UC<=48!)
+            if (UC > 28) {
+                cost4_w = 60;
+                cost2   = 44;
+                cost1   = 40;
+            }
+        }
+        const int cost4   = (gs4 == 2) ? cost4_h : cost4_w;
+        const int cost1_q = 9;
 
         #pragma loop_unroll(8)
         for (int c = 0; c < 24; ++c) { q4p_load[c] = 0; q4p_qcnt[c] = 0; }
 
-        // 1. Emit cnt=4/3 tasks sequentially mod 24 (O(1) exact LPT!)
-        // Track first empty TPC `cur_empty < 24` so the first 24 tasks skip O(24) min-scan completely (exact same LPT)!
         int cur = 0, cur_empty = 0;
-        for (int i = 0; i < c4; ++i) {
-            const int base_code = q4p_q4[i];
-            for (int g = 0; g < 4; g += gs4) {
+        #define Q4P_EMIT_MIN(CODE, GSTEP, COST) do {                                                \
+            for (int g_ = 0; g_ < 4; g_ += (GSTEP)) {                                               \
+                int best_, bl_;                                                                     \
+                if (cur_empty < 24) {                                                               \
+                    best_ = cur_empty++;                                                            \
+                    bl_ = 0;                                                                        \
+                } else {                                                                            \
+                    int b0 = 0,  l0 = q4p_load[0],  b1 = 6,  l1 = q4p_load[6];                      \
+                    int b2 = 12, l2 = q4p_load[12], b3 = 18, l3 = q4p_load[18];                     \
+                    _Pragma("loop_unroll(5)")                                                       \
+                    for (int k_ = 1; k_ < 6; ++k_) {                                                \
+                        const int v0 = q4p_load[0  + k_]; if (v0 < l0) { l0 = v0; b0 = 0  + k_; }   \
+                        const int v1 = q4p_load[6  + k_]; if (v1 < l1) { l1 = v1; b1 = 6  + k_; }   \
+                        const int v2 = q4p_load[12 + k_]; if (v2 < l2) { l2 = v2; b2 = 12 + k_; }   \
+                        const int v3 = q4p_load[18 + k_]; if (v3 < l3) { l3 = v3; b3 = 18 + k_; }   \
+                    }                                                                               \
+                    if (l1 < l0) { l0 = l1; b0 = b1; }                                              \
+                    if (l3 < l2) { l2 = l3; b2 = b3; }                                              \
+                    best_ = (l2 < l0) ? b2 : b0;                                                    \
+                    bl_   = (l2 < l0) ? l2 : l0;                                                    \
+                }                                                                                   \
+                const int qi_ = q4p_qcnt[best_]++;                                                  \
+                int5 qc_ = {qi_, best_, 0, 0, 0};                                                   \
+                s_i32_st_tnsr_s(qc_, u_m4, (CODE) | (g_ << 13) | (((GSTEP) - 1) << 16));            \
+                q4p_load[best_] = bl_ + (COST);                                                     \
+            }                                                                                       \
+        } while (0)
+
+        // 1. Emit m4 tasks (whole for UC>28 to avoid duplicating 11.6 us SLM token copy!)
+        if (gs4 == 4) {
+            for (int i = 0; i < c4; ++i) {
                 const int best = cur;
                 cur = (cur == 23) ? 0 : (cur + 1);
                 if (cur_empty < 24) ++cur_empty;
                 const int qi = q4p_qcnt[best]++;
                 int5 qc = {qi, best, 0, 0, 0};
-                s_i32_st_tnsr_s(qc, u_m4, base_code | (g << 13) | ((gs4 - 1) << 16));
-                q4p_load[best] += cost4;
+                s_i32_st_tnsr_s(qc, u_m4, q4p_q4[i] | (3 << 16));
+                q4p_load[best] += cost4_w;
             }
+        } else {
+            for (int i = 0; i < c4; ++i) Q4P_EMIT_MIN(q4p_q4[i], 2, cost4_h);
         }
-        // 2. Emit cnt=2 tasks to minimum-load TPC (O(1) while any TPC has load == 0, else 4-way branchless min-tree!)
-        for (int i = 0; i < c2; ++i) {
-            const int base_code = q4p_q2[i];
-            for (int g = 0; g < 4; g += gs2) {
-                int best, bl;
-                if (cur_empty < 24) {
-                    best = cur_empty++;
-                    bl = 0;
-                } else {
-                    int b0 = 0,  l0 = q4p_load[0],  b1 = 6,  l1 = q4p_load[6];
-                    int b2 = 12, l2 = q4p_load[12], b3 = 18, l3 = q4p_load[18];
-                    #pragma loop_unroll(5)
-                    for (int k = 1; k < 6; ++k) {
-                        const int v0 = q4p_load[0  + k]; if (v0 < l0) { l0 = v0; b0 = 0  + k; }
-                        const int v1 = q4p_load[6  + k]; if (v1 < l1) { l1 = v1; b1 = 6  + k; }
-                        const int v2 = q4p_load[12 + k]; if (v2 < l2) { l2 = v2; b2 = 12 + k; }
-                        const int v3 = q4p_load[18 + k]; if (v3 < l3) { l3 = v3; b3 = 18 + k; }
-                    }
-                    if (l1 < l0) { l0 = l1; b0 = b1; }
-                    if (l3 < l2) { l2 = l3; b2 = b3; }
-                    best = (l2 < l0) ? b2 : b0;
-                    bl   = (l2 < l0) ? l2 : l0;
-                }
-                const int qi = q4p_qcnt[best]++;
-                int5 qc = {qi, best, 0, 0, 0};
-                s_i32_st_tnsr_s(qc, u_m4, base_code | (g << 13) | ((gs2 - 1) << 16));
-                q4p_load[best] = bl + cost2;
-            }
-        }
-        // 3. Emit cnt=1 tasks to minimum-load TPC (O(1) while any TPC has load == 0, else 4-way branchless min-tree!)
-        for (int i = 0; i < c1; ++i) {
-            const int base_code = q4p_q1[i];
-            for (int g = 0; g < 4; g += gs1) {
-                int best, bl;
-                if (cur_empty < 24) {
-                    best = cur_empty++;
-                    bl = 0;
-                } else {
-                    int b0 = 0,  l0 = q4p_load[0],  b1 = 6,  l1 = q4p_load[6];
-                    int b2 = 12, l2 = q4p_load[12], b3 = 18, l3 = q4p_load[18];
-                    #pragma loop_unroll(5)
-                    for (int k = 1; k < 6; ++k) {
-                        const int v0 = q4p_load[0  + k]; if (v0 < l0) { l0 = v0; b0 = 0  + k; }
-                        const int v1 = q4p_load[6  + k]; if (v1 < l1) { l1 = v1; b1 = 6  + k; }
-                        const int v2 = q4p_load[12 + k]; if (v2 < l2) { l2 = v2; b2 = 12 + k; }
-                        const int v3 = q4p_load[18 + k]; if (v3 < l3) { l3 = v3; b3 = 18 + k; }
-                    }
-                    if (l1 < l0) { l0 = l1; b0 = b1; }
-                    if (l3 < l2) { l2 = l3; b2 = b3; }
-                    best = (l2 < l0) ? b2 : b0;
-                    bl   = (l2 < l0) ? l2 : l0;
-                }
-                const int qi = q4p_qcnt[best]++;
-                int5 qc = {qi, best, 0, 0, 0};
-                s_i32_st_tnsr_s(qc, u_m4, base_code | (g << 13) | ((gs1 - 1) << 16));
-                q4p_load[best] = bl + cost1;
-            }
-        }
+        // 2. Emit cnt=2 tasks (zero SLM copy!)
+        for (int i = 0; i < c2; ++i) Q4P_EMIT_MIN(q4p_q2[i], gs2, cost2);
+        // 3. Emit cnt=1 tasks (zero SLM copy!; optional quarter-tail split in plan_mode == 3)
+        const int c1_main = c1 - n_q1;
+        for (int i = 0; i < c1_main; ++i) Q4P_EMIT_MIN(q4p_q1[i], gs1, cost1);
+        for (int i = c1_main; i < c1; ++i) Q4P_EMIT_MIN(q4p_q1[i], 1, cost1_q);
+        #undef Q4P_EMIT_MIN
+        (void)cost4;
         for (int c = 0; c < 24; ++c) {
             int5 nc = {MAX_Q, c, 0, 0, 0};
             s_i32_st_tnsr_s(nc, u_m4, q4p_qcnt[c]);

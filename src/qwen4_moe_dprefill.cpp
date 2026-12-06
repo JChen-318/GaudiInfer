@@ -509,6 +509,11 @@ void Qwen4MoeDirect::init_pf() {
             std::vector<int32_t> bo_host(64 * 64, 0);
             for (int k = 0; k < 64; ++k) bo_host[size_t(k) * 64] = k * 4096;
             rt_->pdma_h2d_sync(bo_host.data(), pfq_bo_dev_.address(), 64ull * 256ull);
+            const char* kGather = "q4e_qsa_tile_gather_kv_bf16_gaudi2";
+            if (!isa_.count(kGather) && std::filesystem::exists(tpc_dir + "/" + kGather + ".o")) {
+                isa_[kGather] = rt_->load_tpc_elf(tpc_dir + "/" + kGather + ".o");
+            }
+            pf_qsa_gather_ready_ = (isa_.count(kGather) != 0);
             pf_qsa_ready_ = true;
         }
     }
@@ -892,14 +897,7 @@ DirectPlan& Qwen4MoeDirect::get_pf_plan_ahc(uint32_t L, uint32_t bi, uint64_t h_
 void Qwen4MoeDirect::prefill_ahc(uint32_t L, uint32_t T, uint64_t h_in, uint64_t inj_out,
                                  bool hn_ready, bool write_bf16) {
     const uint32_t bi = bucket_index(T);
-    if (pf_cached_bi_ != bi) {
-        pf_plan_a1_.clear();
-        pf_plan_a2_.clear();
-        pf_plan_ahc_.clear();
-        pf_swiglu_plans_.clear();
-        pf_combine_plan_.clear();
-        pf_cached_bi_ = bi;
-    }
+    pf_cached_bi_ = bi;
     DirectPlan& P = get_pf_plan_ahc(L, bi, h_in, inj_out, hn_ready, write_bf16);
     DirectPlan* arr[1] = {&P};
     pf_last_ahc_ms_ = rt_->run_chain(arr) * 1e-3;
@@ -1274,15 +1272,7 @@ void Qwen4MoeDirect::prefill_moe_layer(uint32_t L, uint32_t T, uint32_t valid_t,
     if (valid_t == 0 || valid_t > T) valid_t = T;
     const auto& c = m_.cfg_;
     const uint32_t H = c.hidden, F = c.moe_inter, E = c.experts;
-
-    if (pf_cached_bi_ != bi) {
-        pf_plan_a1_.clear();
-        pf_plan_a2_.clear();
-        pf_plan_ahc_.clear();
-        pf_swiglu_plans_.clear();
-        pf_combine_plan_.clear();
-        pf_cached_bi_ = bi;
-    }
+    pf_cached_bi_ = bi;
 
     if (valid_t != pf_last_vt_) {
         const int32_t vt_i = int32_t(valid_t);
@@ -2039,7 +2029,8 @@ void Qwen4MoeDirect::prefill_gdn_state_loop(uint32_t n_chunks, uint64_t ssm_in_a
 
 void Qwen4MoeDirect::prefill_qsa_tile_select(uint32_t T, uint32_t qt, uint32_t NB, uint32_t M_sel,
                                              uint64_t idx_q_addr, uint64_t blk_k_addr, uint64_t pos0_addr,
-                                             bool full_res) {
+                                             bool full_res,
+                                             uint32_t gather_cap, uint64_t k_cache_addr, uint64_t v_cache_addr) {
     if (!pf_qsa_ready_ || T == 0 || (T % 128u) != 0 || NB < 4096u || (NB % 4096u) != 0 || NB > 262144u) {
         throw std::invalid_argument("q4m_dprefill: bad prefill_qsa_tile_select T=" + std::to_string(T) + " NB=" + std::to_string(NB));
     }
@@ -2168,9 +2159,38 @@ void Qwen4MoeDirect::prefill_qsa_tile_select(uint32_t T, uint32_t qt, uint32_t N
         pfq_cached_key_ = cfg_key;
     }
 
+    const bool do_gather = (gather_cap > 0 && k_cache_addr != 0 && v_cache_addr != 0 && pf_qsa_gather_fits(T, qt, M_sel));
+    if (do_gather) {
+        const auto gkey = std::make_tuple(T, qt, M_sel, gather_cap);
+        if (gkey != pfq_gather_key_ || !pfq_gather_plan_) {
+            const uint32_t S_eff = 4u * M_sel;
+            const uint64_t one   = pf_qsa_kv_stride(T, qt, M_sel);
+            const uint64_t base  = pf_gu_y_.address();
+            const auto bf = DType::BF16, i32 = DType::I32;
+            auto P = std::make_unique<DirectPlan>(*rt_);
+            const DirectTpcTensor tg[] = {
+                pttm(pfq_sel_blks_.address(), i32, {M_sel, N_TILES}),
+                pttm(k_cache_addr,            bf,  {256, gather_cap, 2}),
+                pttm(v_cache_addr,            bf,  {256, gather_cap, 2}),
+                pttm(base + 0ull * one,       bf,  {256, S_eff, N_TILES}),
+                pttm(base + 1ull * one,       bf,  {256, S_eff, N_TILES}),
+                pttm(base + 2ull * one,       bf,  {256, S_eff, N_TILES}),
+                pttm(base + 3ull * one,       bf,  {256, S_eff, N_TILES}),
+            };
+            const int tags[] = {-1, 0, 1, -1, -1, -1, -1};
+            P->add_tpc_grid(isa_.at("q4e_qsa_tile_gather_kv_bf16_gaudi2"), tg, {},
+                            {M_sel / 8u, N_TILES, 1, 1, 1}, 0, 24u, -1, 0, -1, 0xa, tags);
+            prepare_plan(*P, 4);
+            pfq_gather_plan_ = std::move(P);
+            pfq_gather_key_  = gkey;
+        }
+        pfq_gather_plan_->patch_addr(0, k_cache_addr);
+        pfq_gather_plan_->patch_addr(1, v_cache_addr);
+    }
+
     double tot_us = 0.0, sel_us = 0.0;
     std::vector<DirectPlan*> chain;
-    chain.reserve(n_slots + 2u);
+    chain.reserve(n_slots + 3u);
     for (uint32_t base = 0; base < n_chunks; base += n_slots) {
         chain.clear();
         if (base == 0 && use_pack) chain.push_back(pfq_pack_plan_.get());
@@ -2181,12 +2201,15 @@ void Qwen4MoeDirect::prefill_qsa_tile_select(uint32_t T, uint32_t qt, uint32_t N
             pfq_chunk_plans_[j]->patch_addr(1, pfq_bo_dev_.address() + (uint64_t(k) * uint64_t(NB_sub) / 4096ull) * 256ull);
             chain.push_back(pfq_chunk_plans_[j].get());
         }
-        if (!pf_prof && base + take >= n_chunks) chain.push_back(pfq_sel_plan_.get());
+        if (!pf_prof && base + take >= n_chunks) {
+            chain.push_back(pfq_sel_plan_.get());
+            if (do_gather) chain.push_back(pfq_gather_plan_.get());
+        }
         tot_us += rt_->run_chain(chain);
     }
     if (pf_prof) {
-        DirectPlan* sp_arr[1] = {pfq_sel_plan_.get()};
-        sel_us = rt_->run_chain(sp_arr);
+        DirectPlan* sp_arr[2] = {pfq_sel_plan_.get(), do_gather ? pfq_gather_plan_.get() : nullptr};
+        sel_us = rt_->run_chain(std::span<DirectPlan*>(sp_arr, do_gather ? 2u : 1u));
         tot_us += sel_us;
     }
     pf_last_qsa_idx_ms_ = tot_us * 1e-3;

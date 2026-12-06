@@ -121,7 +121,7 @@ void main(tensor qkvz_raw, tensor x_sc, tensor w_sint, tensor conv_in, tensor co
     const int REP    = HV / HK;  // 2
     const int k_off  = HK * 128; // 2048
     const int T      = get_dim_size(conv_raw, 1);
-    const int ntb    = T >> 2;
+    const int ntb    = (T + 3) >> 2;
     const float q_scale = 0.08838834764831845f;
 
     const uint64 lanes  = read_lane_id_4b_b();
@@ -246,6 +246,7 @@ void main(tensor qkvz_raw, tensor x_sc, tensor w_sint, tensor conv_in, tensor co
             #pragma loop_unroll(1)
             for (int r = 0; r < 4; ++r) {
                 const int t = (tb << 2) + r;
+                if (t >= T) break;
                 const int rbase = r << 4;
                 const float64 qtl = cp16_qlo[t], qth = cp16_qhi[t];
                 const float64 ktl = cp16_klo[t], kth = cp16_khi[t];
@@ -333,12 +334,18 @@ void main(tensor qkvz_raw, tensor x_sc, tensor w_sint, tensor conv_in, tensor co
         for (int tb = 0; tb < ntb; ++tb) {
             const int t0 = tb << 2;
             float64 Lr0 = cp16_L0[t0], Lr1 = cp16_L1[t0];
-            Lr0 = v_f32_sel_eq_i32_b(ilanes >> 4, 1, cp16_L0[t0 + 1], Lr0);
-            Lr1 = v_f32_sel_eq_i32_b(ilanes >> 4, 1, cp16_L1[t0 + 1], Lr1);
-            Lr0 = v_f32_sel_eq_i32_b(ilanes >> 4, 2, cp16_L0[t0 + 2], Lr0);
-            Lr1 = v_f32_sel_eq_i32_b(ilanes >> 4, 2, cp16_L1[t0 + 2], Lr1);
-            Lr0 = v_f32_sel_eq_i32_b(ilanes >> 4, 3, cp16_L0[t0 + 3], Lr0);
-            Lr1 = v_f32_sel_eq_i32_b(ilanes >> 4, 3, cp16_L1[t0 + 3], Lr1);
+            if (t0 + 1 < T) {
+                Lr0 = v_f32_sel_eq_i32_b(ilanes >> 4, 1, cp16_L0[t0 + 1], Lr0);
+                Lr1 = v_f32_sel_eq_i32_b(ilanes >> 4, 1, cp16_L1[t0 + 1], Lr1);
+            }
+            if (t0 + 2 < T) {
+                Lr0 = v_f32_sel_eq_i32_b(ilanes >> 4, 2, cp16_L0[t0 + 2], Lr0);
+                Lr1 = v_f32_sel_eq_i32_b(ilanes >> 4, 2, cp16_L1[t0 + 2], Lr1);
+            }
+            if (t0 + 3 < T) {
+                Lr0 = v_f32_sel_eq_i32_b(ilanes >> 4, 3, cp16_L0[t0 + 3], Lr0);
+                Lr1 = v_f32_sel_eq_i32_b(ilanes >> 4, 3, cp16_L1[t0 + 3], Lr1);
+            }
             float64 gv0, gv1;
             CP16_EXP2(v_f32_min_b(Lr0 - Lv0, (float64)0.0f), v_f32_min_b(Lr1 - Lv1, (float64)0.0f), gv0, gv1);
             const float64 rg = cp16_raw_g[tb], ra = cp16_raw_a[tb];

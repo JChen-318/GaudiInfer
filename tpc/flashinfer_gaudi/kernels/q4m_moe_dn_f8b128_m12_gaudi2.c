@@ -6,7 +6,6 @@
 //   3. cnt>=2: prefetch + 16-way pipelined s_u32_ld_g_inc SLM loader + zero-spill M2_RAW/M4_RAW + exact 24-TPC LPT queues!
 // Index space: [24] (24 TPCs). Params: none.
 
-__local__ unsigned int q4md_a[128 * 4];  // 2 KiB SLM: 4 tokens x 512 B (only for cnt >= 2!)
 __local__ float        q4md_as[4 * 4];   // 64 B SLM:  4 tokens x 4 block scales
 __local__ float64      q4md_vlm[32];     // 8 KiB VLM: paired (grp, grp+1) accumulators for cnt=1..4 (0 spills!)
 
@@ -15,34 +14,14 @@ static inline minifloat q4md_b2f8(unsigned int b) {
     return *((minifloat*)&c);
 }
 
-static inline void q4md_load_act_fast(tensor act_f8, tensor act_sc, int js, int ts, int slot, int KB) {
-    const int base_a  = slot << 7;
+// Direct L0D-cached prefetch + scale load (ZERO SLM copy! act_f8 is 512 B/tok in SRAM -> fits 16x in 32 KiB L0D!)
+static inline void q4md_prefetch_act(tensor act_f8, tensor act_sc, int js, int ts, int slot, int KB) {
     const int base_as = slot << 2;
     #pragma loop_unroll(4)
     for (int kb = 0; kb < KB; ++kb) {
         int5 pc = {0, kb, js, ts, 0};
         prefetch((__global__ void*)gen_addr(pc, act_f8));
         q4md_as[base_as + kb] = s_f32_ld_g((__global__ float*)gen_addr(pc, act_sc));
-    }
-    #pragma loop_unroll(1)
-    for (int kb = 0; kb < KB; ++kb) {
-        int5 xc = {0, kb, js, ts, 0};
-        __global__ unsigned int* xp = (__global__ unsigned int*)gen_addr(xc, act_f8);
-        const int dst = base_a + (kb << 5);
-        unsigned int v0 = s_u32_ld_g_inc(&xp), v1 = s_u32_ld_g_inc(&xp), v2 = s_u32_ld_g_inc(&xp), v3 = s_u32_ld_g_inc(&xp);
-        unsigned int v4 = s_u32_ld_g_inc(&xp), v5 = s_u32_ld_g_inc(&xp), v6 = s_u32_ld_g_inc(&xp), v7 = s_u32_ld_g_inc(&xp);
-        #pragma loop_unroll(1)
-        for (int j = 0; j < 24; j += 8) {
-            const unsigned int n0 = s_u32_ld_g_inc(&xp), n1 = s_u32_ld_g_inc(&xp), n2 = s_u32_ld_g_inc(&xp), n3 = s_u32_ld_g_inc(&xp);
-            const unsigned int n4 = s_u32_ld_g_inc(&xp), n5 = s_u32_ld_g_inc(&xp), n6 = s_u32_ld_g_inc(&xp), n7 = s_u32_ld_g_inc(&xp);
-            q4md_a[dst + j + 0] = v0; q4md_a[dst + j + 1] = v1;
-            q4md_a[dst + j + 2] = v2; q4md_a[dst + j + 3] = v3;
-            q4md_a[dst + j + 4] = v4; q4md_a[dst + j + 5] = v5;
-            q4md_a[dst + j + 6] = v6; q4md_a[dst + j + 7] = v7;
-            v0 = n0; v1 = n1; v2 = n2; v3 = n3; v4 = n4; v5 = n5; v6 = n6; v7 = n7;
-        }
-        q4md_a[dst + 24] = v0; q4md_a[dst + 25] = v1; q4md_a[dst + 26] = v2; q4md_a[dst + 27] = v3;
-        q4md_a[dst + 28] = v4; q4md_a[dst + 29] = v5; q4md_a[dst + 30] = v6; q4md_a[dst + 31] = v7;
     }
 }
 
@@ -373,8 +352,8 @@ void main(tensor act_f8, tensor act_sc, tensor u_m1, tensor u_m2, tensor u_exp, 
                 const int js0 = (is_v8 || is_pk) ? (pk0 >> 8)  : s_i32_ld_g((__global__ int*)gen_addr(tc0, u_slot));
                 const int ts1 = (is_v8 || is_pk) ? (pk1 & 255) : pk1;
                 const int js1 = (is_v8 || is_pk) ? (pk1 >> 8)  : s_i32_ld_g((__global__ int*)gen_addr(tc1, u_slot));
-                q4md_load_act_fast(act_f8, act_sc, js0, ts0, 0, KB);
-                q4md_load_act_fast(act_f8, act_sc, js1, ts1, 1, KB);
+                q4md_prefetch_act(act_f8, act_sc, js0, ts0, 0, KB);
+                q4md_prefetch_act(act_f8, act_sc, js1, ts1, 1, KB);
                 #pragma loop_unroll(1)
                 for (int g = 0; g < GS; ) {
                     const int grp = grp0 + g, n0 = grp << 8;
@@ -410,19 +389,24 @@ void main(tensor act_f8, tensor act_sc, tensor u_m1, tensor u_m2, tensor u_exp, 
                                 n_wd1 = s_f32_ld_g((__global__ float*)gen_addr(sd1, w2_s));
                             }
                             float256 b0 = {0}, b1 = {0}, c0 = {0}, c1 = {0};
-                            const int xb = kb << 5;
+                            int5 xc0 = {0, kb, js0, ts0, 0}, xc1 = {0, kb, js1, ts1, 0};
+                            __global__ unsigned int* xp0 = (__global__ unsigned int*)gen_addr(xc0, act_f8);
+                            __global__ unsigned int* xp1 = (__global__ unsigned int*)gen_addr(xc1, act_f8);
+                            unsigned int a0_p = s_u32_ld_g_inc(&xp0), b0_p = s_u32_ld_g_inc(&xp1);
+                            unsigned int a1_p = s_u32_ld_g_inc(&xp0), b1_p = s_u32_ld_g_inc(&xp1);
                             #pragma loop_unroll(1)
                             for (int s = 0; s < 15; ++s) {
-                                const int xi = xb + (s << 1);
-                                Q4MD_M2_P4(w0, w1, w2, w3, u0, u1, u2, u3, q4md_a[xi],     q4md_a[128 + xi],     1);
-                                Q4MD_M2_P4(w4, w5, w6, w7, u4, u5, u6, u7, q4md_a[xi + 1], q4md_a[128 + xi + 1], 1);
+                                Q4MD_M2_P4(w0, w1, w2, w3, u0, u1, u2, u3, a0_p, b0_p, 1);
+                                a0_p = s_u32_ld_g_inc(&xp0); b0_p = s_u32_ld_g_inc(&xp1);
+                                Q4MD_M2_P4(w4, w5, w6, w7, u4, u5, u6, u7, a1_p, b1_p, 1);
+                                a1_p = s_u32_ld_g_inc(&xp0); b1_p = s_u32_ld_g_inc(&xp1);
                             }
                             if (!last_kb) {
-                                Q4MD_M2_P4(w0, w1, w2, w3, u0, u1, u2, u3, q4md_a[xb + 30], q4md_a[128 + xb + 30], 1);
-                                Q4MD_M2_P4(w4, w5, w6, w7, u4, u5, u6, u7, q4md_a[xb + 31], q4md_a[128 + xb + 31], 1);
+                                Q4MD_M2_P4(w0, w1, w2, w3, u0, u1, u2, u3, a0_p, b0_p, 1);
+                                Q4MD_M2_P4(w4, w5, w6, w7, u4, u5, u6, u7, a1_p, b1_p, 1);
                             } else {
-                                Q4MD_M2_P4(w0, w1, w2, w3, u0, u1, u2, u3, q4md_a[xb + 30], q4md_a[128 + xb + 30], 0);
-                                Q4MD_M2_P4(w4, w5, w6, w7, u4, u5, u6, u7, q4md_a[xb + 31], q4md_a[128 + xb + 31], 0);
+                                Q4MD_M2_P4(w0, w1, w2, w3, u0, u1, u2, u3, a0_p, b0_p, 0);
+                                Q4MD_M2_P4(w4, w5, w6, w7, u4, u5, u6, u7, a1_p, b1_p, 0);
                             }
                             const float as0 = q4md_as[kb], as1 = q4md_as[4 + kb];
                             const float64 s00 = (float64)(ws0 * as0), s01 = (float64)(ws1 * as0);
@@ -481,19 +465,24 @@ void main(tensor act_f8, tensor act_sc, tensor u_m1, tensor u_m2, tensor u_exp, 
                             n_ws1 = s_f32_ld_g((__global__ float*)gen_addr(sc1, w2_s));
                         }
                         float256 b0a = {0}, b1a = {0}, b0b = {0}, b1b = {0};
-                        const int xb = kb << 5;
+                        int5 xc0 = {0, kb, js0, ts0, 0}, xc1 = {0, kb, js1, ts1, 0};
+                        __global__ unsigned int* xp0 = (__global__ unsigned int*)gen_addr(xc0, act_f8);
+                        __global__ unsigned int* xp1 = (__global__ unsigned int*)gen_addr(xc1, act_f8);
+                        unsigned int a0_p = s_u32_ld_g_inc(&xp0), b0_p = s_u32_ld_g_inc(&xp1);
+                        unsigned int a1_p = s_u32_ld_g_inc(&xp0), b1_p = s_u32_ld_g_inc(&xp1);
                         #pragma loop_unroll(1)
                         for (int s = 0; s < 15; ++s) {
-                            const int xi = xb + (s << 1);
-                            Q4MD_M2_S4(w0, w1, w2, w3, q4md_a[xi],     q4md_a[128 + xi],     1);
-                            Q4MD_M2_S4(w4, w5, w6, w7, q4md_a[xi + 1], q4md_a[128 + xi + 1], 1);
+                            Q4MD_M2_S4(w0, w1, w2, w3, a0_p, b0_p, 1);
+                            a0_p = s_u32_ld_g_inc(&xp0); b0_p = s_u32_ld_g_inc(&xp1);
+                            Q4MD_M2_S4(w4, w5, w6, w7, a1_p, b1_p, 1);
+                            a1_p = s_u32_ld_g_inc(&xp0); b1_p = s_u32_ld_g_inc(&xp1);
                         }
                         if (!last_kb) {
-                            Q4MD_M2_S4(w0, w1, w2, w3, q4md_a[xb + 30], q4md_a[128 + xb + 30], 1);
-                            Q4MD_M2_S4(w4, w5, w6, w7, q4md_a[xb + 31], q4md_a[128 + xb + 31], 1);
+                            Q4MD_M2_S4(w0, w1, w2, w3, a0_p, b0_p, 1);
+                            Q4MD_M2_S4(w4, w5, w6, w7, a1_p, b1_p, 1);
                         } else {
-                            Q4MD_M2_S4(w0, w1, w2, w3, q4md_a[xb + 30], q4md_a[128 + xb + 30], 0);
-                            Q4MD_M2_S4(w4, w5, w6, w7, q4md_a[xb + 31], q4md_a[128 + xb + 31], 0);
+                            Q4MD_M2_S4(w0, w1, w2, w3, a0_p, b0_p, 0);
+                            Q4MD_M2_S4(w4, w5, w6, w7, a1_p, b1_p, 0);
                         }
                         const float as0 = q4md_as[kb], as1 = q4md_as[4 + kb];
                         const float64 s00 = (float64)(ws0 * as0), s01 = (float64)(ws1 * as0);
@@ -525,11 +514,10 @@ void main(tensor act_f8, tensor act_sc, tensor u_m1, tensor u_m2, tensor u_exp, 
                 const int js2 = (is_v8 || is_pk) ? (pk2 >> 8)  : s_i32_ld_g((__global__ int*)gen_addr(tc2, u_slot));
                 const int ts3 = (is_v8 || is_pk) ? (pk3 & 255) : pk3;
                 const int js3 = (is_v8 || is_pk) ? (pk3 >> 8)  : s_i32_ld_g((__global__ int*)gen_addr(tc3, u_slot));
-                q4md_load_act_fast(act_f8, act_sc, js0, ts0, 0, KB);
-                q4md_load_act_fast(act_f8, act_sc, js1, ts1, 1, KB);
-                q4md_load_act_fast(act_f8, act_sc, js2, ts2, 2, KB);
-                if (cnt == 4) q4md_load_act_fast(act_f8, act_sc, js3, ts3, 3, KB);
-                const int s3_off  = (cnt == 4) ? 384 : 256;
+                q4md_prefetch_act(act_f8, act_sc, js0, ts0, 0, KB);
+                q4md_prefetch_act(act_f8, act_sc, js1, ts1, 1, KB);
+                q4md_prefetch_act(act_f8, act_sc, js2, ts2, 2, KB);
+                if (cnt == 4) q4md_prefetch_act(act_f8, act_sc, js3, ts3, 3, KB);
                 const int as3_off = (cnt == 4) ? 12  : 8;
                 #pragma loop_unroll(1)
                 for (int g = 0; g < GS; ) {
@@ -561,16 +549,24 @@ void main(tensor act_f8, tensor act_sc, tensor u_m1, tensor u_m2, tensor u_exp, 
                             }
                             float256 b0 = {0}, b1 = {0}, b2 = {0}, b3 = {0};
                             float256 c0 = {0}, c1 = {0}, c2 = {0}, c3 = {0};
-                            const int xb = kb << 5;
+                            int5 xc0 = {0, kb, js0, ts0, 0}, xc1 = {0, kb, js1, ts1, 0};
+                            int5 xc2 = {0, kb, js2, ts2, 0}, xc3 = {0, kb, js3, ts3, 0};
+                            __global__ unsigned int* xp0 = (__global__ unsigned int*)gen_addr(xc0, act_f8);
+                            __global__ unsigned int* xp1 = (__global__ unsigned int*)gen_addr(xc1, act_f8);
+                            __global__ unsigned int* xp2 = (__global__ unsigned int*)gen_addr(xc2, act_f8);
+                            __global__ unsigned int* xp3 = (__global__ unsigned int*)gen_addr(xc3, act_f8);
+                            unsigned int p0 = s_u32_ld_g_inc(&xp0), p1 = s_u32_ld_g_inc(&xp1);
+                            unsigned int p2 = s_u32_ld_g_inc(&xp2), p3 = s_u32_ld_g_inc(&xp3);
                             #pragma loop_unroll(1)
                             for (int s = 0; s < 31; ++s) {
-                                const int xi = xb + s;
-                                Q4MD_M4_P2(w0, w1, w2, w3, u0, u1, u2, u3, q4md_a[xi], q4md_a[128+xi], q4md_a[256+xi], q4md_a[s3_off+xi], 1);
+                                Q4MD_M4_P2(w0, w1, w2, w3, u0, u1, u2, u3, p0, p1, p2, p3, 1);
+                                p0 = s_u32_ld_g_inc(&xp0); p1 = s_u32_ld_g_inc(&xp1);
+                                p2 = s_u32_ld_g_inc(&xp2); p3 = s_u32_ld_g_inc(&xp3);
                             }
                             if (!last_kb) {
-                                Q4MD_M4_P2(w0, w1, w2, w3, u0, u1, u2, u3, q4md_a[xb+31], q4md_a[128+xb+31], q4md_a[256+xb+31], q4md_a[s3_off+xb+31], 1);
+                                Q4MD_M4_P2(w0, w1, w2, w3, u0, u1, u2, u3, p0, p1, p2, p3, 1);
                             } else {
-                                Q4MD_M4_P2(w0, w1, w2, w3, u0, u1, u2, u3, q4md_a[xb+31], q4md_a[128+xb+31], q4md_a[256+xb+31], q4md_a[s3_off+xb+31], 0);
+                                Q4MD_M4_P2(w0, w1, w2, w3, u0, u1, u2, u3, p0, p1, p2, p3, 0);
                             }
                             const float as0 = q4md_as[kb], as1 = q4md_as[4 + kb], as2 = q4md_as[8 + kb], as3 = q4md_as[as3_off + kb];
                             if (kb == 0) {
@@ -656,19 +652,31 @@ void main(tensor act_f8, tensor act_sc, tensor u_m1, tensor u_m2, tensor u_exp, 
                             n_ws1 = s_f32_ld_g((__global__ float*)gen_addr(sc1, w2_s));
                         }
                         float256 b0 = {0}, b1 = {0}, b2 = {0}, b3 = {0};
-                        const int xb = kb << 5;
+                        int5 xc0 = {0, kb, js0, ts0, 0}, xc1 = {0, kb, js1, ts1, 0};
+                        int5 xc2 = {0, kb, js2, ts2, 0}, xc3 = {0, kb, js3, ts3, 0};
+                        __global__ unsigned int* xp0 = (__global__ unsigned int*)gen_addr(xc0, act_f8);
+                        __global__ unsigned int* xp1 = (__global__ unsigned int*)gen_addr(xc1, act_f8);
+                        __global__ unsigned int* xp2 = (__global__ unsigned int*)gen_addr(xc2, act_f8);
+                        __global__ unsigned int* xp3 = (__global__ unsigned int*)gen_addr(xc3, act_f8);
+                        unsigned int p0a = s_u32_ld_g_inc(&xp0), p1a = s_u32_ld_g_inc(&xp1);
+                        unsigned int p2a = s_u32_ld_g_inc(&xp2), p3a = s_u32_ld_g_inc(&xp3);
+                        unsigned int p0b = s_u32_ld_g_inc(&xp0), p1b = s_u32_ld_g_inc(&xp1);
+                        unsigned int p2b = s_u32_ld_g_inc(&xp2), p3b = s_u32_ld_g_inc(&xp3);
                         #pragma loop_unroll(1)
                         for (int s = 0; s < 15; ++s) {
-                            const int xi = xb + (s << 1);
-                            Q4MD_M4_S4(w0, w1, w2, w3, q4md_a[xi],     q4md_a[128+xi],     q4md_a[256+xi],     q4md_a[s3_off+xi],     1);
-                            Q4MD_M4_S4(w4, w5, w6, w7, q4md_a[xi + 1], q4md_a[128+xi + 1], q4md_a[256+xi + 1], q4md_a[s3_off+xi + 1], 1);
+                            Q4MD_M4_S4(w0, w1, w2, w3, p0a, p1a, p2a, p3a, 1);
+                            p0a = s_u32_ld_g_inc(&xp0); p1a = s_u32_ld_g_inc(&xp1);
+                            p2a = s_u32_ld_g_inc(&xp2); p3a = s_u32_ld_g_inc(&xp3);
+                            Q4MD_M4_S4(w4, w5, w6, w7, p0b, p1b, p2b, p3b, 1);
+                            p0b = s_u32_ld_g_inc(&xp0); p1b = s_u32_ld_g_inc(&xp1);
+                            p2b = s_u32_ld_g_inc(&xp2); p3b = s_u32_ld_g_inc(&xp3);
                         }
                         if (!last_kb) {
-                            Q4MD_M4_S4(w0, w1, w2, w3, q4md_a[xb+30], q4md_a[128+xb+30], q4md_a[256+xb+30], q4md_a[s3_off+xb+30], 1);
-                            Q4MD_M4_S4(w4, w5, w6, w7, q4md_a[xb+31], q4md_a[128+xb+31], q4md_a[256+xb+31], q4md_a[s3_off+xb+31], 1);
+                            Q4MD_M4_S4(w0, w1, w2, w3, p0a, p1a, p2a, p3a, 1);
+                            Q4MD_M4_S4(w4, w5, w6, w7, p0b, p1b, p2b, p3b, 1);
                         } else {
-                            Q4MD_M4_S4(w0, w1, w2, w3, q4md_a[xb+30], q4md_a[128+xb+30], q4md_a[256+xb+30], q4md_a[s3_off+xb+30], 0);
-                            Q4MD_M4_S4(w4, w5, w6, w7, q4md_a[xb+31], q4md_a[128+xb+31], q4md_a[256+xb+31], q4md_a[s3_off+xb+31], 0);
+                            Q4MD_M4_S4(w0, w1, w2, w3, p0a, p1a, p2a, p3a, 0);
+                            Q4MD_M4_S4(w4, w5, w6, w7, p0b, p1b, p2b, p3b, 0);
                         }
                         const float as0 = q4md_as[kb], as1 = q4md_as[4 + kb], as2 = q4md_as[8 + kb], as3 = q4md_as[as3_off + kb];
                         a0.v1 = v_f32_mac_b(b0.v1, (float64)(ws0 * as0), a0.v1); a0.v3 = v_f32_mac_b(b0.v3, (float64)(ws0 * as0), a0.v3);

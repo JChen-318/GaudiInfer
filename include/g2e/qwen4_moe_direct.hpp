@@ -90,7 +90,7 @@ public:
     const DeviceBuffer& fp8_w_snat_bf16_buf() const { return fp8_w_snat_bf16_; }
     const DeviceBuffer& fp8_w_sint_buf() const { return fp8_w_sint_; }
     uint64_t fp8_q_addr(const std::string& name) const;
-    uint64_t fp8_snat_addr(const std::string& name) const;
+    uint64_t fp8_snat_addr(const std::string& name, bool use_sram = true) const;
     uint64_t fp8_snat_bf16_addr(const std::string& name, bool use_sram = true) const;
     uint64_t fp8_sint_addr(const std::string& name, bool use_sram = true) const;
     uint64_t weight_addr(const std::string& name) const;
@@ -197,10 +197,20 @@ public:
     uint32_t prefill_max_t() const { return pf_max_t_; }
     bool pf_gdn_ready() const { return pf_gdn_ready_; }
     bool pf_qsa_ready() const { return pf_qsa_ready_; }
+    bool pf_qsa_gather_fits(uint32_t T, uint32_t qt, uint32_t M_sel) const {
+        if (!pf_qsa_gather_ready_ || qt == 0) return false;
+        const uint64_t one = ((uint64_t(T / qt) * uint64_t(M_sel) * 4ull * 256ull * 2ull) + 255ull) & ~255ull;
+        return 4ull * one <= pf_gu_y_.size();
+    }
+    uint64_t pf_qsa_kv_stride(uint32_t T, uint32_t qt, uint32_t M_sel) const {
+        return ((uint64_t(T / qt) * uint64_t(M_sel) * 4ull * 256ull * 2ull) + 255ull) & ~255ull;
+    }
     const DeviceBuffer& prefill_qsa_sel_buf() const { return pfq_sel_blks_; }
+    const DeviceBuffer& prefill_qsa_kv_buf() const { return pf_gu_y_; }
     void prefill_qsa_tile_select(uint32_t T, uint32_t qt, uint32_t NB, uint32_t M_sel,
                                  uint64_t idx_q_addr, uint64_t blk_k_addr, uint64_t pos0_addr,
-                                 bool full_res = false);
+                                 bool full_res = false,
+                                 uint32_t gather_cap = 0, uint64_t k_cache_addr = 0, uint64_t v_cache_addr = 0);
     double pf_last_qsa_idx_ms() const { return pf_last_qsa_idx_ms_; }
     double pf_last_qsa_sel_ms() const { return pf_last_qsa_sel_ms_; }
     const DeviceBuffer& prefill_hn_buf() const { return pf_small_hbm_; }
@@ -353,7 +363,14 @@ private:
     // On-device FP8 dense weight bank (~2.2 GiB weights + ~16 MiB scales) + Permanent SRAM Pinning ([33..48 MiB))
     std::map<std::string, Fp8Weight> fp8_w_;
     DeviceBuffer fp8_w_q_, fp8_w_snat_, fp8_w_snat_bf16_, fp8_w_sint_;
-    std::map<std::string, uint64_t> sram_w_, sram_sint_, sram_sbf16_;
+    std::map<std::string, uint64_t> sram_w_, sram_snat_, sram_sint_, sram_sbf16_;
+    bool hc3_t1_ = false;
+    bool hc3_v_ = false;
+    bool fused_rp_ = false;
+    bool gdn_conv_f8s_ = false;
+    bool qsa_prep_f8s_ = false;
+    int plan_mode_ = 0;
+    int moe_fused_mode_ = 0;  // 0=off, 1=fused w13+w2 for V>=6, 2=fused for V>=4
     DeviceBuffer sram_w_stage_;
     uint64_t sram_w_start_ = 0, sram_w_bytes_ = 0;
     bool sram_w_dirty_ = false;
@@ -420,6 +437,7 @@ private:
         uint64_t last_addr0 = 0;
         uint64_t last_addr1 = 0;
         uint64_t last_addr2 = 0;
+        uint64_t last_addr3 = 0;
     };
     struct VPlanVecCached {
         std::vector<std::unique_ptr<DirectPlan>> plans;
@@ -437,9 +455,11 @@ private:
     std::unique_ptr<DirectPlan> v_ple_commit_plan_;
     std::map<std::tuple<uint32_t, int, int>, VPlanVecCached> v_gdn_commit_plans_;  // (V, side, ssm_side)
     std::map<std::pair<uint32_t, int>, VPlanCached> v_qsa_idx_commit_plans_;       // (cap, side)
+    std::map<std::pair<uint32_t, int>, VPlanCached> v_kv_qsa_commit_plans_;        // (cap, side): fused kv_compact + qsa_idx_commit
     std::map<uint32_t, VPlanCached> v_qsa_compact_plans_;
     std::unique_ptr<DirectPlan> v_taps_compact_plan_;
     std::unique_ptr<DirectPlan> v_hc_compact_plan_;
+    std::unique_ptr<DirectPlan> v_taps_hc_compact_plan_;
 
     // Native 1L MTP state & plans
     static constexpr uint64_t kMT1OffIds    = 0;
@@ -458,7 +478,7 @@ private:
     std::vector<uint8_t> mtp_ctrl_host_;
     std::vector<uint8_t> mtp_t1_ctrl_host_;
     std::vector<uint8_t> mtp_topk_host_;
-    std::map<std::tuple<uint32_t, int, uint32_t, uint32_t, int, int>, std::vector<std::unique_ptr<DirectPlan>>> mtp_t1_plans_;
+    std::map<std::tuple<uint32_t, int, uint32_t, uint32_t, int, int, uint32_t>, std::vector<std::unique_ptr<DirectPlan>>> mtp_t1_plans_;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::unique_ptr<DirectPlan>> mtp_kv_only_plans_;  // keyed by (T, cap, lane)
     std::map<std::pair<uint32_t, uint32_t>, std::unique_ptr<DirectPlan>> mtp_v4_plans_;       // keyed by (dense_S, cap); dense_S=0 -> sparse
     std::map<uint32_t, std::unique_ptr<DirectPlan>> mtp_v4_gather_plans_;                     // keyed by cap
@@ -518,14 +538,17 @@ private:
     std::map<std::tuple<uint32_t, uint32_t, uint64_t>, PfCachedPlan> pf_combine_plan_;
     double pf_last_a1_ms_ = 0.0, pf_last_host_ms_ = 0.0, pf_last_chain_ms_ = 0.0, pf_last_gdn_loop_ms_ = 0.0, pf_last_ahc_ms_ = 0.0, pf_last_qsa_idx_ms_ = 0.0, pf_last_qsa_sel_ms_ = 0.0;
 
-    // DirectPlan Rolling-SRAM Sparse QSA Indexer + BF16 5-Iter Tile Selector (ZERO sc4 HBM traffic, <0.5 GiB Synapse workspace!)
+    // DirectPlan Rolling-SRAM Sparse QSA Indexer + BF16 5-Iter Tile Selector + Direct KV Gather (cap-independent Synapse!)
     bool pf_qsa_ready_ = false;
+    bool pf_qsa_gather_ready_ = false;
     uint64_t pfq_sc_[2] = {0, 0}, pfq_iq_s2_ = 0, pfq_tile_bsc_ = 0;
     DeviceBuffer pfq_sel_blks_, pfq_bo_dev_;
     std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t> pfq_cached_key_{};
     std::unique_ptr<DirectPlan> pfq_pack_plan_;
     std::vector<std::unique_ptr<DirectPlan>> pfq_chunk_plans_;
     std::unique_ptr<DirectPlan> pfq_sel_plan_;
+    std::tuple<uint32_t, uint32_t, uint32_t, uint32_t> pfq_gather_key_{};
+    std::unique_ptr<DirectPlan> pfq_gather_plan_;
 
     // DirectPlan 100% SRAM-Resident GDN State Loop + Pipelined Double-Buffered In-SRAM C=128 Schur Merge (34 MiB SRAM!)
     bool pf_gdn_ready_ = false;
@@ -560,13 +583,13 @@ private:
     DirectPlan& get_pf_combine_plan(uint32_t L, uint32_t bi, uint64_t h_mid, uint64_t h_out, uint32_t valid_t,
                                     bool emit_next_ahc_hn);
     const std::vector<std::unique_ptr<DirectPlan>>& get_mtp_t1_plans(uint32_t slot, int side, uint32_t dense_S, uint32_t sparse_NB,
-                                                                     int head_mode, int tail_mode);
+                                                                     int head_mode, int tail_mode, uint32_t lane = 2);
     DirectPlan& get_mtp_kv_only_plan(uint32_t T, uint32_t lane = 2);
     DirectPlan& get_mtp_v4_plan(uint32_t dense_S);
     DirectPlan& get_mtp_v4_gather_plan();
     bool prepare_mtp_wave_plans(uint32_t acc, std::span<const int32_t> next_tokens, uint32_t pos0, bool topk64,
                                 DirectPlan*& kv_plan_out, std::vector<DirectPlan*>& t1_plans_out, int& side_after_out,
-                                uint32_t kv_lane = 2);
+                                uint32_t kv_lane = 2, uint32_t t1_lane = 2);
     DirectPlan* prepare_mtp_kv_only_wave_plan(uint32_t acc, std::span<const int32_t> next_tokens, uint32_t pos0,
                                               uint32_t lane, int& side_after_out);
     int32_t read_mtp_step0_result(bool topk64, TopK64Part* tk_out);

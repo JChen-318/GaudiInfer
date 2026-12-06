@@ -360,12 +360,23 @@ void Qwen4Moe::reset() {
         if (mtp_idx_tail_cs_[side].size()) stream_.zero(mtp_idx_tail_cs_[side], 0, mtp_idx_tail_cs_[side].size());
     }
     if (cap_ > 0) {
-        for (auto& b : k_cache_) stream_.zero(b, 0, b.size());
-        for (auto& b : v_cache_) stream_.zero(b, 0, b.size());
-        for (auto& b : idx_blk_k_) stream_.zero(b, 0, b.size());
-        if (mtp_k_cache_.size()) stream_.zero(mtp_k_cache_, 0, mtp_k_cache_.size());
-        if (mtp_v_cache_.size()) stream_.zero(mtp_v_cache_, 0, mtp_v_cache_.size());
-        if (mtp_idx_blk_k_.size()) stream_.zero(mtp_idx_blk_k_, 0, mtp_idx_blk_k_.size());
+        // Dense QSA only ever reads [0..2048); sparse QSA masks all blocks >= pos/4 and clamps invalid blocks to 0.
+        // set_capacity() already zeroes newly allocated KV/idx buffers once, so reset() only needs to clear the
+        // first <=2048 rows (~44 MiB) instead of zeroing 11..23 GiB on every request at 512K..1M!
+        const uint64_t z_rows = std::min<uint64_t>(cap_, 2048ull);
+        const uint64_t row_b  = uint64_t(cfg_.head_dim) * 2ull;
+        const uint64_t h_str  = uint64_t(cap_) * row_b;
+        const uint64_t z_blk  = std::min<uint64_t>(cap_ / cfg_.indexer_compress, 512ull) * uint64_t(cfg_.indexer_dim) * 2ull;
+        auto zero_kv_head = [&](const DeviceBuffer& b) {
+            if (!b.size()) return;
+            for (uint64_t h = 0; h < cfg_.kv_heads; ++h) stream_.zero(b, h * h_str, z_rows * row_b);
+        };
+        for (auto& b : k_cache_) zero_kv_head(b);
+        for (auto& b : v_cache_) zero_kv_head(b);
+        for (auto& b : idx_blk_k_) if (b.size()) stream_.zero(b, 0, z_blk);
+        zero_kv_head(mtp_k_cache_);
+        zero_kv_head(mtp_v_cache_);
+        if (mtp_idx_blk_k_.size()) stream_.zero(mtp_idx_blk_k_, 0, z_blk);
     }
     if (mtp_last_hc_.size()) stream_.zero(mtp_last_hc_, 0, mtp_last_hc_.size());
     stream_.synchronize();
@@ -1403,8 +1414,10 @@ Recipe& Qwen4Moe::qsa_post_sparse_prefill_recipe(uint32_t T, uint32_t NB, uint32
     const bool use_tile = ext_sel || ((NB <= 262144u && (NB & 63u) == 0u && (Sb & 255u) == 0u) && (Sb > 4096u) && ((T % 128u) == 0u));
     const bool split_4k = !ext_sel && (from_zero && use_fused_mask && T == 4096u && Sb == 4096u);
     const bool split_8k = !ext_sel && (from_zero && use_fused_mask && T == 8192u && Sb == 8192u);
-    const bool uses_cap = !split_4k && use_tile;
-    const auto key = std::make_tuple(T, ext_sel ? 0u : NB, uses_cap ? 0u : Sb, uses_cap ? cap_ : 0u, fp8, ext_sel ? false : from_zero, ext_sel);
+    const uint32_t qt_ext = ((T % env_qt) == 0u) ? env_qt : 128u;
+    const bool ext_gather = ext_sel && direct_ && direct_->pf_qsa_gather_fits(T, qt_ext, env_msel);
+    const bool uses_cap = !split_4k && use_tile && !ext_gather;
+    const auto key = std::make_tuple(T, ext_sel ? 0u : NB, (uses_cap || ext_gather) ? 0u : Sb, uses_cap ? cap_ : 0u, fp8, ext_sel ? false : from_zero, ext_sel);
     if (auto it = qsa_post_sparse_pf_rc_.find(key); it != qsa_post_sparse_pf_rc_.end()) return *it->second;
     const bool use_f8q  = fp8 && (cfg_.kv_heads == 2 && cfg_.heads == 16 && cfg_.head_dim == 256);
 
@@ -1547,15 +1560,34 @@ Recipe& Qwen4Moe::qsa_post_sparse_prefill_recipe(uint32_t T, uint32_t NB, uint32
             outs.push_back(o.concat({o0, ots[h]}, 1, "o3_" + hs));
         }
     } else if (ext_sel) {
-        // DirectRuntime Rolling-SRAM Indexer + Tile-Select: NB-independent graph (<0.5 GiB Synapse workspace, 1 recipe for 16K..1M!)
-        const uint64_t qt = ((T % env_qt) == 0u) ? env_qt : 128u;
+        // DirectRuntime Rolling-SRAM Indexer + Tile-Select (+ optional Direct KV Gather -> 1 cap-independent recipe for 16K..1M!)
+        const uint64_t qt = qt_ext;
         const uint64_t N_TILES = T / qt;
+        const uint64_t S_EFF = uint64_t(env_msel) * 4u;
         const auto sel_in = g.input("sel_blks_in", DType::I32, {N_TILES, env_msel});
-        const auto kc_all = g.input("k_cache", DType::BF16, {KV, cap_, D});
-        const auto vc_all = g.input("v_cache", DType::BF16, {KV, cap_, D});
-        const auto [ot0, ot1] = run_tiled_sparse(kNoTensor, qh[0], qh[1], kc_all, vc_all, 0, T, qt, env_msel, "tu_", sel_in);
-        outs.push_back(ot0);
-        outs.push_back(ot1);
+        if (ext_gather) {
+            const auto m3  = o.temp("tu_msk", DType::BF16, {N_TILES, qt, S_EFF});
+            const int32_t row_off = 0;
+            g.op("custom_q4e_qsa_tile_mask_bf16_gaudi2", {sel_in, pos0}, {m3}, &row_off, sizeof(row_off));
+            const auto ku0 = g.input("ku0_in", DType::BF16, {N_TILES, S_EFF, D});
+            const auto ku1 = g.input("ku1_in", DType::BF16, {N_TILES, S_EFF, D});
+            const auto vu0 = g.input("vu0_in", DType::BF16, {N_TILES, S_EFF, D});
+            const auto vu1 = g.input("vu1_in", DType::BF16, {N_TILES, S_EFF, D});
+            const auto m4  = o.reshape(m3, {N_TILES, 1, qt, S_EFF}, "tu_m4");
+            auto q_to_tile = [&](TensorId qsub, const std::string& nm) {
+                return o.transpose(o.reshape(qsub, {G, N_TILES, qt, D}, nm + "r"), {1, 0, 2, 3}, nm + "t");
+            };
+            outs.push_back(run_sdpa(q_to_tile(qh[0], "tu_q0"), o.reshape(ku0, {N_TILES, 1, S_EFF, D}, "tu_k0"),
+                                    o.reshape(vu0, {N_TILES, 1, S_EFF, D}, "tu_v0"), m4, N_TILES, qt, false, "tu_oh0"));
+            outs.push_back(run_sdpa(q_to_tile(qh[1], "tu_q1"), o.reshape(ku1, {N_TILES, 1, S_EFF, D}, "tu_k1"),
+                                    o.reshape(vu1, {N_TILES, 1, S_EFF, D}, "tu_v1"), m4, N_TILES, qt, false, "tu_oh1"));
+        } else {
+            const auto kc_all = g.input("k_cache", DType::BF16, {KV, cap_, D});
+            const auto vc_all = g.input("v_cache", DType::BF16, {KV, cap_, D});
+            const auto [ot0, ot1] = run_tiled_sparse(kNoTensor, qh[0], qh[1], kc_all, vc_all, 0, T, qt, env_msel, "tu_", sel_in);
+            outs.push_back(ot0);
+            outs.push_back(ot1);
+        }
     } else if (use_tile) {
         const uint64_t qt = ((T % env_qt) == 0u) ? env_qt : 128u;
         const uint64_t sc4_bytes = uint64_t(T) * INH * NB * (use_bf16_sc ? 2ull : 4ull);
@@ -1701,10 +1733,11 @@ Recipe& Qwen4Moe::qsa_post_sparse_prefill_recipe(uint32_t T, uint32_t NB, uint32
 
     static const bool use_ls2_tag = (std::getenv("G2E_Q4M_QSA_LONG_STRIDE") &&
                                      std::atoi(std::getenv("G2E_Q4M_QSA_LONG_STRIDE")) == 2);
-    auto r = g.compile(std::string(ext_sel ? "q4m_qsa_sppre_ext_v11_T" : "q4m_qsa_sppre_v10k_T") + std::to_string(T) +
+    auto r = g.compile(std::string(ext_gather ? "q4m_qsa_sppre_ext_v12_T" : (ext_sel ? "q4m_qsa_sppre_ext_v11_T" : "q4m_qsa_sppre_v10k_T")) + std::to_string(T) +
                        (ext_sel ? "" : ("_B" + std::to_string(NB))) +
-                       (uses_cap ? ("_C" + std::to_string(cap_) + "_tm" + std::to_string(env_msel) + "_qt" + std::to_string(env_qt))
-                                 : ("_S" + std::to_string(Sb))) +
+                       (ext_gather ? ("_tm" + std::to_string(env_msel) + "_qt" + std::to_string(env_qt))
+                                   : (uses_cap ? ("_C" + std::to_string(cap_) + "_tm" + std::to_string(env_msel) + "_qt" + std::to_string(env_qt))
+                                               : ("_S" + std::to_string(Sb)))) +
                        (fp8 ? "_f8" : "") + ((!ext_sel && from_zero) ? "_z" : "") + (use_fast_sm ? "_fsm" : "") +
                        (use_o_f8s ? "_fs" : "") + ((!ext_sel && use_ls2_tag && use_tile && NB >= 32768u && T >= 2048u) ? "_ls2" : ""));
     return *(qsa_post_sparse_pf_rc_[key] = std::move(r));
@@ -2211,12 +2244,16 @@ void Qwen4Moe::run_chunk(std::span<const int32_t> tokens, std::span<const std::a
                                          (NB >= 4096u) && (NB <= 262144u) && ((NB % 4096u) == 0u) &&
                                          ((Sb & 255u) == 0u) && (Sb > 4096u) && ((T % 128u) == 0u) &&
                                          !(pos_ == 0 && (T == 4096u || T == 8192u) && Sb == T);
+                const uint32_t qt_r = ((T % env_qt_r) == 0u) ? env_qt_r : 128u;
+                const bool use_ext_gather = use_ext_sel && direct_->pf_qsa_gather_fits(T, qt_r, env_msel_r);
                 if (use_ext_sel) {
                     sync_syn();
-                    const uint32_t qt_r = ((T % env_qt_r) == 0u) ? env_qt_r : 128u;
                     direct_->prefill_qsa_tile_select(T, qt_r, NB, env_msel_r,
                                                      idx_q_buf_.address(), idx_blk_k_[qi].address(), pos0_buf_.address(),
-                                                     want_logits || argmax_out != nullptr);
+                                                     want_logits || argmax_out != nullptr,
+                                                     use_ext_gather ? cap_ : 0u,
+                                                     use_ext_gather ? k_cache_[qi].address() : 0ull,
+                                                     use_ext_gather ? v_cache_[qi].address() : 0ull);
                     if (pf_prof) { ms_qidx += direct_->pf_last_qsa_idx_ms(); ms_qsel += direct_->pf_last_qsa_sel_ms(); }
                 }
                 Recipe& rpost = dense_qsa ? qsa_post_dense_recipe(T, Sb, fp8_syn, causal_zero)
@@ -2236,6 +2273,14 @@ void Qwen4Moe::run_chunk(std::span<const int32_t> tokens, std::span<const std::a
                 };
                 if (use_ext_sel) {
                     b.push_back({"sel_blks_in", &direct_->prefill_qsa_sel_buf(), 0});
+                    if (use_ext_gather) {
+                        const uint64_t kv_st = direct_->pf_qsa_kv_stride(T, qt_r, env_msel_r);
+                        const DeviceBuffer& kvb = direct_->prefill_qsa_kv_buf();
+                        b.push_back({"ku0_in", &kvb, 0ull * kv_st});
+                        b.push_back({"ku1_in", &kvb, 1ull * kv_st});
+                        b.push_back({"vu0_in", &kvb, 2ull * kv_st});
+                        b.push_back({"vu1_in", &kvb, 3ull * kv_st});
+                    }
                 }
                 if (T >= 48u) {
                     b.push_back({"hn_f8_out", &direct_->prefill_small_buf(), direct_->prefill_x_f8_off()});
@@ -2399,8 +2444,8 @@ void Qwen4Moe::run_tail_direct(std::span<const int32_t> tokens, bool want_logits
             }
             direct_->commit_verify(acc, path, tokens.subspan(done, acc));
 
-            // Keep MTP KV in exact lockstep across verify tail!
-            if (cfg_.has_mtp && direct_->mtp_ready()) {
+            // Keep MTP KV in exact lockstep across verify tail (only when MTP is active)!
+            if (mtp_active_ && cfg_.has_mtp && direct_->mtp_ready()) {
                 if (p0 > 0 && mtp_pos_ == p0 - 1) {
                     const int32_t t1[1] = {tokens[done]};
                     const int32_t mp = int32_t(p0 - 1) + int32_t(mrope_delta_);

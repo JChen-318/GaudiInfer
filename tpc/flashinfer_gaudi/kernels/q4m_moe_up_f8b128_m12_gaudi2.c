@@ -11,7 +11,7 @@
 #define Q4MU_ALL_DG (SW_WR_LOWER_GROUP0 | SW_WR_UPPER_GROUP0 | SW_WR_LOWER_GROUP1 | SW_WR_UPPER_GROUP1 | \
                      SW_WR_LOWER_GROUP2 | SW_WR_UPPER_GROUP2 | SW_WR_LOWER_GROUP3 | SW_WR_UPPER_GROUP3)
 
-__local__ unsigned int q4mu_x[512 * 7];  // 14 KiB SLM: 7 token slots x 2048 B (reserved ONLY for cnt >= 2!)
+__local__ unsigned int q4mu_x[512 * 7];  // 14 KiB SLM: 7 token slots x 2048 B (ONLY for cnt >= 3 -> eliminates 4-way L0D thrash!)
 __local__ float        q4mu_xs[7];
 __local__ int          q4mu_tag[7];
 __local__ int          q4mu_ets[4];
@@ -24,18 +24,19 @@ static inline minifloat q4mu_b2f8(unsigned int b) {
     return *((minifloat*)&c);
 }
 
-// Fast 8x256B prefetched + 16-way pipelined s_u32_ld_g_inc SLM loader (2.91 us/tok vs 5.50 us/tok!)
+static inline void q4mu_prefetch_x(tensor x_f8, int tok) {
+    int5 pc = {0, tok, 0, 0, 0};
+    #pragma loop_unroll(8)
+    for (int pf = 0; pf < 8; ++pf) {
+        prefetch((__global__ void*)gen_addr(pc, x_f8));
+        pc[0] += 256;
+    }
+}
+
 static inline void q4mu_load_x_fast(tensor x_f8, tensor x_sc, int tok, int slot, int NW) {
     int5 scc = {0, tok, 0, 0, 0};
     q4mu_xs[slot] = s_f32_ld_g((__global__ float*)gen_addr(scc, x_sc));
-    {
-        int5 pc = {0, tok, 0, 0, 0};
-        #pragma loop_unroll(8)
-        for (int p = 0; p < 8; ++p) {
-            prefetch((__global__ void*)gen_addr(pc, x_f8));
-            pc[0] += 256;
-        }
-    }
+    q4mu_prefetch_x(x_f8, tok);
     const int dst = slot << 9;
     int5 xc = {0, tok, 0, 0, 0};
     __global__ unsigned int* xp = (__global__ unsigned int*)gen_addr(xc, x_f8);
@@ -252,9 +253,8 @@ void main(tensor x_f8, tensor x_sc, tensor u_m1, tensor u_m2, tensor u_exp, tens
             const int e = s_i32_ld_g((__global__ int*)gen_addr(uc, u_exp));
             if (e < 0) continue;
 
-            int ts0 = 0, o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+            int ts0 = 0, ts1 = 0, o0 = 0, o1 = 0, o2 = 0, o3 = 0;
             if (cnt == 1) {
-                // ZERO SLM load_x! Direct D-cache s_u32_ld_g_inc!
                 int js0 = u;
                 if (is_t1) {
                     ts0 = 0; js0 = u;
@@ -271,18 +271,13 @@ void main(tensor x_f8, tensor x_sc, tensor u_m1, tensor u_m2, tensor u_exp, tens
                 int5 tc0 = {k0, u, 0, 0, 0}, tc1 = {k0 + 1, u, 0, 0, 0};
                 const int pk0 = s_i32_ld_g((__global__ int*)gen_addr(tc0, u_tok));
                 const int pk1 = s_i32_ld_g((__global__ int*)gen_addr(tc1, u_tok));
-                const int t0  = (is_v8 || is_pk) ? (pk0 & 255) : pk0;
+                ts0 = (is_v8 || is_pk) ? (pk0 & 255) : pk0;
                 const int j0  = (is_v8 || is_pk) ? (pk0 >> 8)  : s_i32_ld_g((__global__ int*)gen_addr(tc0, u_slot));
-                const int t1  = (is_v8 || is_pk) ? (pk1 & 255) : pk1;
+                ts1 = (is_v8 || is_pk) ? (pk1 & 255) : pk1;
                 const int j1  = (is_v8 || is_pk) ? (pk1 >> 8)  : s_i32_ld_g((__global__ int*)gen_addr(tc1, u_slot));
-                int s0 = (t0 < 7) ? t0 : (t0 - 7); if (s0 >= 7) s0 -= 7;
-                int s1 = (t1 < 7) ? t1 : (t1 - 7); if (s1 >= 7) s1 -= 7;
-                if (s1 == s0) s1 = (s0 == 6) ? 0 : (s0 + 1);
-                if (q4mu_tag[s0] != t0) q4mu_load_x_fast(x_f8, x_sc, t0, s0, NW);
-                if (q4mu_tag[s1] != t1) q4mu_load_x_fast(x_f8, x_sc, t1, s1, NW);
-                o0 = s0 << 9; o1 = s1 << 9;
-                q4mu_ets[0] = t0; q4mu_ejs[0] = j0; q4mu_exs[0] = q4mu_xs[s0];
-                q4mu_ets[1] = t1; q4mu_ejs[1] = j1; q4mu_exs[1] = q4mu_xs[s1];
+                int5 scc0 = {0, ts0, 0, 0, 0}, scc1 = {0, ts1, 0, 0, 0};
+                q4mu_ets[0] = ts0; q4mu_ejs[0] = j0; q4mu_exs[0] = s_f32_ld_g((__global__ float*)gen_addr(scc0, x_sc));
+                q4mu_ets[1] = ts1; q4mu_ejs[1] = j1; q4mu_exs[1] = s_f32_ld_g((__global__ float*)gen_addr(scc1, x_sc));
             } else {
                 int5 tc0 = {k0, u, 0, 0, 0}, tc1 = {k0 + 1, u, 0, 0, 0};
                 int5 tc2 = {k0 + 2, u, 0, 0, 0}, tc3 = {k0 + (cnt == 4 ? 3 : 2), u, 0, 0, 0};
@@ -412,6 +407,12 @@ void main(tensor x_f8, tensor x_sc, tensor u_m1, tensor u_m2, tensor u_exp, tens
                         minifloat256 w5 = v_f8_ld_tnsr_b(wc1, w13_q, SW_L0CS), u5 = v_f8_ld_tnsr_b(uc1, w13_q, SW_L0CS);
                         minifloat256 w6 = v_f8_ld_tnsr_b(wc2, w13_q, SW_L0CS), u6 = v_f8_ld_tnsr_b(uc2, w13_q, SW_L0CS);
                         minifloat256 w7 = v_f8_ld_tnsr_b(wc3, w13_q, SW_L0CS), u7 = v_f8_ld_tnsr_b(uc3, w13_q, SW_L0CS);
+                        if (g == 0) { q4mu_prefetch_x(x_f8, ts0); q4mu_prefetch_x(x_f8, ts1); }
+                        int5 xc0 = {0, ts0, 0, 0, 0}, xc1 = {0, ts1, 0, 0, 0};
+                        __global__ unsigned int* xp0 = (__global__ unsigned int*)gen_addr(xc0, x_f8);
+                        __global__ unsigned int* xp1 = (__global__ unsigned int*)gen_addr(xc1, x_f8);
+                        unsigned int pa0 = s_u32_ld_g_inc(&xp0), pb0 = s_u32_ld_g_inc(&xp1);
+                        unsigned int pa1 = s_u32_ld_g_inc(&xp0), pb1 = s_u32_ld_g_inc(&xp1);
                         #pragma loop_unroll(1)
                         for (int kb = 0; kb < KB; ++kb) {
                             const int last_kb = (kb == KB - 1);
@@ -424,19 +425,17 @@ void main(tensor x_f8, tensor x_sc, tensor u_m1, tensor u_m2, tensor u_exp, tens
                                 n_su1 = s_f32_ld_g((__global__ float*)gen_addr(scu1, w13_s));
                             }
                             float256 b0 = {0}, b1 = {0}, c0 = {0}, c1 = {0};
-                            const int xb0 = o0 + (kb << 5), xb1 = o1 + (kb << 5);
                             #pragma loop_unroll(1)
                             for (int s = 0; s < 15; ++s) {
-                                const int off = s << 1;
-                                Q4MU_M2_P4(w0, w1, w2, w3, u0, u1, u2, u3, q4mu_x[xb0 + off],     q4mu_x[xb1 + off],     1);
-                                Q4MU_M2_P4(w4, w5, w6, w7, u4, u5, u6, u7, q4mu_x[xb0 + off + 1], q4mu_x[xb1 + off + 1], 1);
+                                Q4MU_M2_P4(w0, w1, w2, w3, u0, u1, u2, u3, pa0, pb0, 1); pa0 = s_u32_ld_g_inc(&xp0); pb0 = s_u32_ld_g_inc(&xp1);
+                                Q4MU_M2_P4(w4, w5, w6, w7, u4, u5, u6, u7, pa1, pb1, 1); pa1 = s_u32_ld_g_inc(&xp0); pb1 = s_u32_ld_g_inc(&xp1);
                             }
                             if (!last_kb) {
-                                Q4MU_M2_P4(w0, w1, w2, w3, u0, u1, u2, u3, q4mu_x[xb0 + 30], q4mu_x[xb1 + 30], 1);
-                                Q4MU_M2_P4(w4, w5, w6, w7, u4, u5, u6, u7, q4mu_x[xb0 + 31], q4mu_x[xb1 + 31], 1);
+                                Q4MU_M2_P4(w0, w1, w2, w3, u0, u1, u2, u3, pa0, pb0, 1); pa0 = s_u32_ld_g_inc(&xp0); pb0 = s_u32_ld_g_inc(&xp1);
+                                Q4MU_M2_P4(w4, w5, w6, w7, u4, u5, u6, u7, pa1, pb1, 1); pa1 = s_u32_ld_g_inc(&xp0); pb1 = s_u32_ld_g_inc(&xp1);
                             } else {
-                                Q4MU_M2_P4(w0, w1, w2, w3, u0, u1, u2, u3, q4mu_x[xb0 + 30], q4mu_x[xb1 + 30], 0);
-                                Q4MU_M2_P4(w4, w5, w6, w7, u4, u5, u6, u7, q4mu_x[xb0 + 31], q4mu_x[xb1 + 31], 0);
+                                Q4MU_M2_P4(w0, w1, w2, w3, u0, u1, u2, u3, pa0, pb0, 0);
+                                Q4MU_M2_P4(w4, w5, w6, w7, u4, u5, u6, u7, pa1, pb1, 0);
                             }
                             const float64 sg0_b = (float64)sg0, su0_b = (float64)su0;
                             const float64 sg1_b = (float64)sg1, su1_b = (float64)su1;
@@ -471,15 +470,16 @@ void main(tensor x_f8, tensor x_sc, tensor u_m1, tensor u_m2, tensor u_exp, tens
                             }
                             float256 b0 = {0}, b1 = {0}, b2 = {0}, b3 = {0};
                             float256 c0 = {0}, c1 = {0}, c2 = {0}, c3 = {0};
-                            const int xb0 = o0 + (kb << 5), xb1 = o1 + (kb << 5), xb2 = o2 + (kb << 5), xb3 = o3 + (kb << 5);
+                            const int xb = kb << 5;
                             #pragma loop_unroll(1)
                             for (int s = 0; s < 31; ++s) {
-                                Q4MU_M4_P2(w0, w1, w2, w3, u0, u1, u2, u3, q4mu_x[xb0+s], q4mu_x[xb1+s], q4mu_x[xb2+s], q4mu_x[xb3+s], 1);
+                                const int xi = xb + s;
+                                Q4MU_M4_P2(w0, w1, w2, w3, u0, u1, u2, u3, q4mu_x[o0 + xi], q4mu_x[o1 + xi], q4mu_x[o2 + xi], q4mu_x[o3 + xi], 1);
                             }
                             if (!last_kb) {
-                                Q4MU_M4_P2(w0, w1, w2, w3, u0, u1, u2, u3, q4mu_x[xb0+31], q4mu_x[xb1+31], q4mu_x[xb2+31], q4mu_x[xb3+31], 1);
+                                Q4MU_M4_P2(w0, w1, w2, w3, u0, u1, u2, u3, q4mu_x[o0 + xb + 31], q4mu_x[o1 + xb + 31], q4mu_x[o2 + xb + 31], q4mu_x[o3 + xb + 31], 1);
                             } else {
-                                Q4MU_M4_P2(w0, w1, w2, w3, u0, u1, u2, u3, q4mu_x[xb0+31], q4mu_x[xb1+31], q4mu_x[xb2+31], q4mu_x[xb3+31], 0);
+                                Q4MU_M4_P2(w0, w1, w2, w3, u0, u1, u2, u3, q4mu_x[o0 + xb + 31], q4mu_x[o1 + xb + 31], q4mu_x[o2 + xb + 31], q4mu_x[o3 + xb + 31], 0);
                             }
                             const float64 sg0_b = (float64)sg0, su0_b = (float64)su0;
                             const float64 sg1_b = (float64)sg1, su1_b = (float64)su1;
@@ -583,6 +583,12 @@ void main(tensor x_f8, tensor x_sc, tensor u_m1, tensor u_m2, tensor u_exp, tens
                     }
                     q4mu_vlm[0] = a0.v1; q4mu_vlm[1] = a0.v2; q4mu_vlm[2] = a0.v3; q4mu_vlm[3] = a0.v4;
                 } else if (cnt == 2) {
+                    if (g == 0) { q4mu_prefetch_x(x_f8, ts0); q4mu_prefetch_x(x_f8, ts1); }
+                    int5 xc0 = {0, ts0, 0, 0, 0}, xc1 = {0, ts1, 0, 0, 0};
+                    __global__ unsigned int* xp0 = (__global__ unsigned int*)gen_addr(xc0, x_f8);
+                    __global__ unsigned int* xp1 = (__global__ unsigned int*)gen_addr(xc1, x_f8);
+                    unsigned int pa0 = s_u32_ld_g_inc(&xp0), pb0 = s_u32_ld_g_inc(&xp1);
+                    unsigned int pa1 = s_u32_ld_g_inc(&xp0), pb1 = s_u32_ld_g_inc(&xp1);
                     float256 a0 = {0}, a1 = {0};
                     #pragma loop_unroll(1)
                     for (int kb = 0; kb < KB - 1; ++kb) {
@@ -590,12 +596,10 @@ void main(tensor x_f8, tensor x_sc, tensor u_m1, tensor u_m2, tensor u_exp, tens
                         const float n_sg = s_f32_ld_g((__global__ float*)gen_addr(scg, w13_s));
                         const float n_su = s_f32_ld_g((__global__ float*)gen_addr(scu, w13_s));
                         float256 b0a = {0}, b0b = {0}, b1a = {0}, b1b = {0};
-                        const int xb0 = o0 + (kb << 5), xb1 = o1 + (kb << 5);
                         #pragma loop_unroll(1)
                         for (int s = 0; s < 16; ++s) {
-                            const int off = s << 1;
-                            Q4MU_M2_S4(w0, w1, w2, w3, q4mu_x[xb0 + off],     q4mu_x[xb1 + off],     1);
-                            Q4MU_M2_S4(w4, w5, w6, w7, q4mu_x[xb0 + off + 1], q4mu_x[xb1 + off + 1], 1);
+                            Q4MU_M2_S4(w0, w1, w2, w3, pa0, pb0, 1); pa0 = s_u32_ld_g_inc(&xp0); pb0 = s_u32_ld_g_inc(&xp1);
+                            Q4MU_M2_S4(w4, w5, w6, w7, pa1, pb1, 1); pa1 = s_u32_ld_g_inc(&xp0); pb1 = s_u32_ld_g_inc(&xp1);
                         }
                         const float64 sg_b = (float64)sg_s, su_b = (float64)su_s;
                         a0.v1 = v_f32_mac_b(b0a.v1 + b0b.v1, sg_b, a0.v1); a0.v2 = v_f32_mac_b(b0a.v2 + b0b.v2, su_b, a0.v2);
@@ -606,15 +610,13 @@ void main(tensor x_f8, tensor x_sc, tensor u_m1, tensor u_m2, tensor u_exp, tens
                     }
                     {
                         float256 b0a = {0}, b0b = {0}, b1a = {0}, b1b = {0};
-                        const int xb0 = o0 + ((KB - 1) << 5), xb1 = o1 + ((KB - 1) << 5);
                         #pragma loop_unroll(1)
                         for (int s = 0; s < 15; ++s) {
-                            const int off = s << 1;
-                            Q4MU_M2_S4(w0, w1, w2, w3, q4mu_x[xb0 + off],     q4mu_x[xb1 + off],     1);
-                            Q4MU_M2_S4(w4, w5, w6, w7, q4mu_x[xb0 + off + 1], q4mu_x[xb1 + off + 1], 1);
+                            Q4MU_M2_S4(w0, w1, w2, w3, pa0, pb0, 1); pa0 = s_u32_ld_g_inc(&xp0); pb0 = s_u32_ld_g_inc(&xp1);
+                            Q4MU_M2_S4(w4, w5, w6, w7, pa1, pb1, 1); pa1 = s_u32_ld_g_inc(&xp0); pb1 = s_u32_ld_g_inc(&xp1);
                         }
-                        Q4MU_M2_S4(w0, w1, w2, w3, q4mu_x[xb0 + 30], q4mu_x[xb1 + 30], 0);
-                        Q4MU_M2_S4(w4, w5, w6, w7, q4mu_x[xb0 + 31], q4mu_x[xb1 + 31], 0);
+                        Q4MU_M2_S4(w0, w1, w2, w3, pa0, pb0, 0);
+                        Q4MU_M2_S4(w4, w5, w6, w7, pa1, pb1, 0);
                         const float64 sg_b = (float64)sg_s, su_b = (float64)su_s;
                         a0.v1 = v_f32_mac_b(b0a.v1 + b0b.v1, sg_b, a0.v1); a0.v2 = v_f32_mac_b(b0a.v2 + b0b.v2, su_b, a0.v2);
                         a0.v3 = v_f32_mac_b(b0a.v3 + b0b.v3, sg_b, a0.v3); a0.v4 = v_f32_mac_b(b0a.v4 + b0b.v4, su_b, a0.v4);
@@ -635,19 +637,19 @@ void main(tensor x_f8, tensor x_sc, tensor u_m1, tensor u_m2, tensor u_exp, tens
                             n_su = s_f32_ld_g((__global__ float*)gen_addr(scu, w13_s));
                         }
                         float256 b0 = {0}, b1 = {0}, b2 = {0}, b3 = {0};
-                        const int xb0 = o0 + (kb << 5), xb1 = o1 + (kb << 5), xb2 = o2 + (kb << 5), xb3 = o3 + (kb << 5);
+                        const int xb = kb << 5;
                         #pragma loop_unroll(1)
                         for (int s = 0; s < 15; ++s) {
-                            const int off = s << 1;
-                            Q4MU_M4_S4(w0, w1, w2, w3, q4mu_x[xb0+off], q4mu_x[xb1+off], q4mu_x[xb2+off], q4mu_x[xb3+off], 1);
-                            Q4MU_M4_S4(w4, w5, w6, w7, q4mu_x[xb0+off+1], q4mu_x[xb1+off+1], q4mu_x[xb2+off+1], q4mu_x[xb3+off+1], 1);
+                            const int xi = xb + (s << 1);
+                            Q4MU_M4_S4(w0, w1, w2, w3, q4mu_x[o0 + xi],     q4mu_x[o1 + xi],     q4mu_x[o2 + xi],     q4mu_x[o3 + xi],     1);
+                            Q4MU_M4_S4(w4, w5, w6, w7, q4mu_x[o0 + xi + 1], q4mu_x[o1 + xi + 1], q4mu_x[o2 + xi + 1], q4mu_x[o3 + xi + 1], 1);
                         }
                         if (!last_kb) {
-                            Q4MU_M4_S4(w0, w1, w2, w3, q4mu_x[xb0+30], q4mu_x[xb1+30], q4mu_x[xb2+30], q4mu_x[xb3+30], 1);
-                            Q4MU_M4_S4(w4, w5, w6, w7, q4mu_x[xb0+31], q4mu_x[xb1+31], q4mu_x[xb2+31], q4mu_x[xb3+31], 1);
+                            Q4MU_M4_S4(w0, w1, w2, w3, q4mu_x[o0 + xb + 30], q4mu_x[o1 + xb + 30], q4mu_x[o2 + xb + 30], q4mu_x[o3 + xb + 30], 1);
+                            Q4MU_M4_S4(w4, w5, w6, w7, q4mu_x[o0 + xb + 31], q4mu_x[o1 + xb + 31], q4mu_x[o2 + xb + 31], q4mu_x[o3 + xb + 31], 1);
                         } else {
-                            Q4MU_M4_S4(w0, w1, w2, w3, q4mu_x[xb0+30], q4mu_x[xb1+30], q4mu_x[xb2+30], q4mu_x[xb3+30], 0);
-                            Q4MU_M4_S4(w4, w5, w6, w7, q4mu_x[xb0+31], q4mu_x[xb1+31], q4mu_x[xb2+31], q4mu_x[xb3+31], 0);
+                            Q4MU_M4_S4(w0, w1, w2, w3, q4mu_x[o0 + xb + 30], q4mu_x[o1 + xb + 30], q4mu_x[o2 + xb + 30], q4mu_x[o3 + xb + 30], 0);
+                            Q4MU_M4_S4(w4, w5, w6, w7, q4mu_x[o0 + xb + 31], q4mu_x[o1 + xb + 31], q4mu_x[o2 + xb + 31], q4mu_x[o3 + xb + 31], 0);
                         }
                         const float64 sg_b = (float64)sg_s, su_b = (float64)su_s;
                         a0.v1 = v_f32_mac_b(b0.v1, sg_b, a0.v1); a1.v1 = v_f32_mac_b(b1.v1, sg_b, a1.v1);

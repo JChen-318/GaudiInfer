@@ -75,7 +75,7 @@ void main(tensor pr, tensor qkv_c, tensor qkvz_raw, tensor x_sc, tensor w_sint,
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
     const int T = get_dim_size(qkv_c, 1);
-    const int ntb = T >> 2;
+    const int ntb = (T + 3) >> 2;
     const int v_off = 4096, z_off = get_dim_size(qkv_c, 0);
 
     int par[16];
@@ -116,6 +116,7 @@ void main(tensor pr, tensor qkv_c, tensor qkvz_raw, tensor x_sc, tensor w_sint,
             #pragma loop_unroll(1)
             for (int r = 0; r < 4; ++r) {
                 const int t = (tb << 2) + r;
+                if (t >= T) break;
                 int5 vc = {vbase, t, 0, 0, 0};
                 const float64_pair_t vf = cs16f_bf16_to_f32_linear(v_bf16_ld_tnsr_b(vc, qkv_c));
                 int5 pc = {0, t, vh, 0, 0};
@@ -159,6 +160,7 @@ void main(tensor pr, tensor qkv_c, tensor qkvz_raw, tensor x_sc, tensor w_sint,
             #pragma loop_unroll(1)
             for (int r = 0; r < 4; ++r) {
                 const int t = (tb << 2) + r;
+                if (t >= T) break;
                 int5 rc = {0, T + t, vh, 0, 0};
                 const float64 rl = v_f32_ld_tnsr_b(rc, pr);
                 rc[0] = 64;
