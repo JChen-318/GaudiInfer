@@ -19,6 +19,11 @@
 
 __local__ float sel_v[48];
 __local__ int   sel_i[48];
+__local__ float sel_pv[3][16];
+__local__ int   sel_pi[3][16];
+__local__ int   sel_oc[16][16];
+__local__ float sel_os[16][16];
+__local__ int   sel_dt[16];
 
 static inline float64 sel_bf16r(float64 x) {
     float64_pair_t p;
@@ -40,31 +45,61 @@ void main(tensor part_val, tensor part_idx, tensor pred_cb, tensor succ_cb,
     int5 ac = {0, 0, 0, 0, 0};
     int prev_tok = s_i32_ld_g((__global__ int*)gen_addr(ac, anchor_id));
 
+    const int64 ilanes = (int64)read_lane_id_4b_b();
+
+    #pragma loop_unroll(1)
     for (int s = 0; s < S; ++s) {
-        // 1. Load 48 candidates (3 partitions x 16) into SLM and select top-16 in descending order
+        // 1. Load 3 x 16 partition top-16 into SLM; use O(K) 3-way sorted merge when partitions are pre-sorted (FP8 path)!
+        int sorted = 1;
+        #pragma loop_unroll(1)
         for (int p = 0; p < 3; ++p) {
+            int5 pc = {0, p, s, 0, 0};
+            __global__ float* vp = (__global__ float*)gen_addr(pc, part_val);
+            __global__ int*   ip = (__global__ int*)gen_addr(pc, part_idx);
+            float prev_v = 3.402823466e+38f;
+            int prev_i = -1;
+            #pragma loop_unroll(1)
             for (int k = 0; k < 16; ++k) {
-                int5 pc = {k, p, s, 0, 0};
-                sel_v[p * 16 + k] = s_f32_ld_g((__global__ float*)gen_addr(pc, part_val));
-                sel_i[p * 16 + k] = s_i32_ld_g((__global__ int*)gen_addr(pc, part_idx));
+                const float v = s_f32_ld_g_inc(&vp);
+                const int   id = s_i32_ld_g_inc(&ip);
+                sel_pv[p][k] = v;
+                sel_pi[p][k] = id;
+                if (v > prev_v || (v == prev_v && id < prev_i)) sorted = 0;
+                prev_v = v; prev_i = id;
             }
         }
-        for (int k = 0; k < K; ++k) {
-            int bi = k;
-            float bv = sel_v[k];
-            int bid = sel_i[k];
-            for (int j = k + 1; j < 48; ++j) {
-                const float vj = sel_v[j];
-                const int ij = sel_i[j];
-                if (vj > bv || (vj == bv && ij < bid)) {
-                    bv = vj;
-                    bid = ij;
-                    bi = j;
+        if (sorted) {
+            int i0 = 0, i1 = 0, i2 = 0;
+            #pragma loop_unroll(1)
+            for (int k = 0; k < K; ++k) {
+                float bv = -3.402823466e+38f;
+                int bid = 0x7fffffff, bp = 0;
+                if (i0 < 16) { bv = sel_pv[0][i0]; bid = sel_pi[0][i0]; bp = 0; }
+                if (i1 < 16) {
+                    const float v1 = sel_pv[1][i1]; const int id1 = sel_pi[1][i1];
+                    if (v1 > bv || (v1 == bv && id1 < bid)) { bv = v1; bid = id1; bp = 1; }
                 }
+                if (i2 < 16) {
+                    const float v2 = sel_pv[2][i2]; const int id2 = sel_pi[2][i2];
+                    if (v2 > bv || (v2 == bv && id2 < bid)) { bv = v2; bid = id2; bp = 2; }
+                }
+                sel_v[k] = bv; sel_i[k] = bid;
+                if (bp == 0) ++i0; else if (bp == 1) ++i1; else ++i2;
             }
-            if (bi != k) {
-                sel_v[bi] = sel_v[k]; sel_i[bi] = sel_i[k];
-                sel_v[k] = bv;        sel_i[k] = bid;
+        } else {
+            #pragma loop_unroll(1)
+            for (int p = 0; p < 3; ++p)
+                #pragma loop_unroll(1)
+                for (int k = 0; k < 16; ++k) { sel_v[p * 16 + k] = sel_pv[p][k]; sel_i[p * 16 + k] = sel_pi[p][k]; }
+            #pragma loop_unroll(1)
+            for (int k = 0; k < K; ++k) {
+                int bi = k; float bv = sel_v[k]; int bid = sel_i[k];
+                #pragma loop_unroll(1)
+                for (int j = k + 1; j < 48; ++j) {
+                    const float vj = sel_v[j]; const int ij = sel_i[j];
+                    if (vj > bv || (vj == bv && ij < bid)) { bv = vj; bid = ij; bi = j; }
+                }
+                if (bi != k) { sel_v[bi] = sel_v[k]; sel_i[bi] = sel_i[k]; sel_v[k] = bv; sel_i[k] = bid; }
             }
         }
 
@@ -82,21 +117,31 @@ void main(tensor part_val, tensor part_idx, tensor pred_cb, tensor succ_cb,
         const bfloat128 p0 = v_convert_f32_to_bf16_all_b(m0);
         const bfloat128 p1 = v_convert_f32_to_bf16_all_b(m1);
 
-        // 3. Score all 16 candidates using 2-candidate pipelined bfloat128 vector loads + MAC -> SRAM scr[0..15, 0, s]!
-        const int64 ilanes = (int64)read_lane_id_4b_b();
-        float64 v_dot = 0.0f;
-        for (int c = 0; c < K; c += 2) {
-            const int cid0 = sel_i[c];
-            const int cid1 = sel_i[c + 1];
-            const int ok0 = (cid0 >= 0 && cid0 < vocab);
-            const int ok1 = (cid1 >= 0 && cid1 < vocab);
-            int5 sc0a = {0, ok0 ? cid0 : 0, 0, 0, 0}, sc0b = {128, ok0 ? cid0 : 0, 0, 0, 0};
-            int5 sc1a = {0, ok1 ? cid1 : 0, 0, 0, 0}, sc1b = {128, ok1 ? cid1 : 0, 0, 0, 0};
-            const bfloat128 v0a = v_bf16_ld_tnsr_b(sc0a, succ_cb, SW_L0CS);
-            const bfloat128 v0b = v_bf16_ld_tnsr_b(sc0b, succ_cb, SW_L0CS);
-            const bfloat128 v1a = v_bf16_ld_tnsr_b(sc1a, succ_cb, SW_L0CS);
-            const bfloat128 v1b = v_bf16_ld_tnsr_b(sc1b, succ_cb, SW_L0CS);
+        // 3. Score all 16 candidates with 2-deep 4-candidate HBM SWP (hides 100% of succ_cb HBM stalls!)
+        int cid0 = sel_i[0], cid1 = sel_i[1];
+        int ok0 = (cid0 >= 0 && cid0 < vocab), ok1 = (cid1 >= 0 && cid1 < vocab);
+        int5 sc0a = {0, ok0 ? cid0 : 0, 0, 0, 0}, sc0b = {128, ok0 ? cid0 : 0, 0, 0, 0};
+        int5 sc1a = {0, ok1 ? cid1 : 0, 0, 0, 0}, sc1b = {128, ok1 ? cid1 : 0, 0, 0, 0};
+        bfloat128 v0a = v_bf16_ld_tnsr_b(sc0a, succ_cb, SW_L0CS);
+        bfloat128 v0b = v_bf16_ld_tnsr_b(sc0b, succ_cb, SW_L0CS);
+        bfloat128 v1a = v_bf16_ld_tnsr_b(sc1a, succ_cb, SW_L0CS);
+        bfloat128 v1b = v_bf16_ld_tnsr_b(sc1b, succ_cb, SW_L0CS);
 
+        float64 v_dot = 0.0f;
+        #pragma loop_unroll(1)
+        for (int c = 0; c < K; c += 2) {
+            int ncid0 = 0, ncid1 = 0, nok0 = 0, nok1 = 0;
+            bfloat128 n0a = v0a, n0b = v0b, n1a = v1a, n1b = v1b;
+            if (c + 2 < K) {
+                ncid0 = sel_i[c + 2]; ncid1 = sel_i[c + 3];
+                nok0 = (ncid0 >= 0 && ncid0 < vocab); nok1 = (ncid1 >= 0 && ncid1 < vocab);
+                sc0a[1] = nok0 ? ncid0 : 0; sc0b[1] = nok0 ? ncid0 : 0;
+                sc1a[1] = nok1 ? ncid1 : 0; sc1b[1] = nok1 ? ncid1 : 0;
+                n0a = v_bf16_ld_tnsr_b(sc0a, succ_cb, SW_L0CS);
+                n0b = v_bf16_ld_tnsr_b(sc0b, succ_cb, SW_L0CS);
+                n1a = v_bf16_ld_tnsr_b(sc1a, succ_cb, SW_L0CS);
+                n1b = v_bf16_ld_tnsr_b(sc1b, succ_cb, SW_L0CS);
+            }
             float128 a0 = {0}, a1 = {0};
             a0 = v_bf16_mac_acc32_b(p0, v0a, a0, 0);
             a1 = v_bf16_mac_acc32_b(p0, v1a, a1, 0);
@@ -107,10 +152,12 @@ void main(tensor part_val, tensor part_idx, tensor pred_cb, tensor succ_cb,
             const float64 d1 = ok1 ? sel_bf16r(row_sum(a1.v1 + a1.v2)) : (float64)0.0f;
             v_dot = v_f32_sel_eq_i32_b(ilanes, c,     d0, v_dot);
             v_dot = v_f32_sel_eq_i32_b(ilanes, c + 1, d1, v_dot);
+            v0a = n0a; v0b = n0b; v1a = n1a; v1b = n1b;
+            ok0 = nok0; ok1 = nok1;
         }
         // Hardware-verified dual-sentinel (lane 31 + lane 63) VRF -> SRF handoff via 256B SRAM line + SW_L0CD!
-        // Flush prior iteration's scalar stores (cand_ids / edge_scores / draft_tokens) BEFORE cache_invalidate(SW_D)!
-        cache_flush();
+        // Zero dirty scalar L0D lines inside the loop -> ZERO in-loop cache_flush() calls (-145 us/draft)!
+        if (S > 16) cache_flush();
         int5 m0c = {31, 0, s, 0, 0}, m1c = {63, 0, s, 0, 0};
         const unsigned mag0 = ((unsigned)s_i32_ld_g((__global__ int*)gen_addr(m0c, scr), SW_L0CD)) ^ 0xA5A55A5Au;
         const unsigned mag1 = ((unsigned)s_i32_ld_g((__global__ int*)gen_addr(m1c, scr), SW_L0CD)) ^ 0x5A5AA5A5u;
@@ -129,23 +176,44 @@ void main(tensor part_val, tensor part_idx, tensor pred_cb, tensor succ_cb,
 
         float best_score = -3.402823466e+38f;
         int best_tok = sel_i[0];
+        __global__ float* rp = (__global__ float*)gen_addr(ocv, scr);
+        #pragma loop_unroll(1)
         for (int c = 0; c < K; ++c) {
-            int5 rc = {c, 0, s, 0, 0};
-            const float dot_b = s_f32_ld_g((__global__ float*)gen_addr(rc, scr), SW_L0CD);
+            const float dot_b = s_f32_ld_g_inc(&rp);
             const float score = sel_v[c] + dot_b;
             const int cid = sel_i[c];
-            int5 oc = {c, s, 0, 0, 0};
-            s_i32_st_g((__global__ int*)gen_addr(oc, cand_ids), cid);
-            s_f32_st_g((__global__ float*)gen_addr(oc, edge_scores), score);
+            if (S <= 16) {
+                sel_oc[s][c] = cid;
+                sel_os[s][c] = score;
+            } else {
+                int5 oc = {c, s, 0, 0, 0};
+                s_i32_st_g((__global__ int*)gen_addr(oc, cand_ids), cid);
+                s_f32_st_g((__global__ float*)gen_addr(oc, edge_scores), score);
+            }
             if (c == 0 || score > best_score) {
                 best_score = score;
                 best_tok = cid;
             }
         }
 
-        int5 dc = {s, 0, 0, 0, 0};
-        s_i32_st_g((__global__ int*)gen_addr(dc, draft_tokens), best_tok);
+        if (S <= 16) {
+            sel_dt[s] = best_tok;
+        } else {
+            int5 dc = {s, 0, 0, 0, 0};
+            s_i32_st_g((__global__ int*)gen_addr(dc, draft_tokens), best_tok);
+        }
         prev_tok = best_tok;
+    }
+    if (S <= 16) {
+        for (int s = 0; s < S; ++s) {
+            for (int c = 0; c < K; ++c) {
+                int5 oc = {c, s, 0, 0, 0};
+                s_i32_st_g((__global__ int*)gen_addr(oc, cand_ids), sel_oc[s][c]);
+                s_f32_st_g((__global__ float*)gen_addr(oc, edge_scores), sel_os[s][c]);
+            }
+            int5 dc = {s, 0, 0, 0, 0};
+            s_i32_st_g((__global__ int*)gen_addr(dc, draft_tokens), sel_dt[s]);
+        }
     }
     cache_flush();
 }

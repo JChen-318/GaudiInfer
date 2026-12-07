@@ -114,23 +114,30 @@ void main(tensor h, tensor y_raw, tensor x_sc, tensor w_sint, tensor inj_raw, te
             inj_b[g] = v_convert_f32_to_bf16_all_b(wp);
         }
 
-        // 1. Rescale y_raw[0..H-1, t] ONCE into VLM!
-        #pragma loop_unroll(1)
-        for (int v = 0; v < NV; v += 2) {
-            const int c0 = v << 7, c1 = c0 + 128;
-            int5 yc0 = {c0, t, 0, 0, 0}, yc1 = {c1, t, 0, 0, 0};
-            int5 s0a = {c0, 0, 0, 0, 0}, s0b = {c0 + 64, 0, 0, 0, 0};
-            int5 s1a = {c1, 0, 0, 0, 0}, s1b = {c1 + 64, 0, 0, 0, 0};
-            const float64_pair_t yf0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(yc0, y_raw, SW_L0CS));
-            const float64_pair_t yf1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(yc1, y_raw, SW_L0CS));
-            const float64 ws0a = v_f32_ld_tnsr_b(s0a, w_sint, SW_L0CS);
-            const float64 ws0b = v_f32_ld_tnsr_b(s0b, w_sint, SW_L0CS);
-            const float64 ws1a = v_f32_ld_tnsr_b(s1a, w_sint, SW_L0CS);
-            const float64 ws1b = v_f32_ld_tnsr_b(s1b, w_sint, SW_L0CS);
-            const float64_pair_t of0 = {yf0.v1 * (ws0a * xs), yf0.v2 * (ws0b * xs)};
-            const float64_pair_t of1 = {yf1.v1 * (ws1a * xs), yf1.v2 * (ws1b * xs)};
-            hcinq_y[v]     = v_convert_f32_to_bf16_all_b(of0);
-            hcinq_y[v + 1] = v_convert_f32_to_bf16_all_b(of1);
+        // 1. Rescale y_raw[0..H-1, t] ONCE into VLM (SWP loads)!
+        {
+            int5 yc0 = {0, t, 0, 0, 0}, yc1 = {128, t, 0, 0, 0};
+            int5 s0a = {0, 0, 0, 0, 0}, s0b = {64, 0, 0, 0, 0}, s1a = {128, 0, 0, 0, 0}, s1b = {192, 0, 0, 0, 0};
+            bfloat128 yb0 = v_bf16_ld_tnsr_b(yc0, y_raw, SW_L0CS), yb1 = v_bf16_ld_tnsr_b(yc1, y_raw, SW_L0CS);
+            float64 ws0a = v_f32_ld_tnsr_b(s0a, w_sint, SW_L0CS), ws0b = v_f32_ld_tnsr_b(s0b, w_sint, SW_L0CS);
+            float64 ws1a = v_f32_ld_tnsr_b(s1a, w_sint, SW_L0CS), ws1b = v_f32_ld_tnsr_b(s1b, w_sint, SW_L0CS);
+            #pragma loop_unroll(1)
+            for (int v = 0; v < NV; v += 2) {
+                const float64_pair_t yf0 = v_convert_bf16_to_f32_all_b(yb0);
+                const float64_pair_t yf1 = v_convert_bf16_to_f32_all_b(yb1);
+                const float64_pair_t of0 = {yf0.v1 * (ws0a * xs), yf0.v2 * (ws0b * xs)};
+                const float64_pair_t of1 = {yf1.v1 * (ws1a * xs), yf1.v2 * (ws1b * xs)};
+                if (v + 2 < NV) {
+                    const int nc0 = (v + 2) << 7, nc1 = nc0 + 128;
+                    yc0[0] = nc0; yc1[0] = nc1;
+                    s0a[0] = nc0; s0b[0] = nc0 + 64; s1a[0] = nc1; s1b[0] = nc1 + 64;
+                    yb0 = v_bf16_ld_tnsr_b(yc0, y_raw, SW_L0CS); yb1 = v_bf16_ld_tnsr_b(yc1, y_raw, SW_L0CS);
+                    ws0a = v_f32_ld_tnsr_b(s0a, w_sint, SW_L0CS); ws0b = v_f32_ld_tnsr_b(s0b, w_sint, SW_L0CS);
+                    ws1a = v_f32_ld_tnsr_b(s1a, w_sint, SW_L0CS); ws1b = v_f32_ld_tnsr_b(s1b, w_sint, SW_L0CS);
+                }
+                hcinq_y[v]     = v_convert_f32_to_bf16_all_b(of0);
+                hcinq_y[v + 1] = v_convert_f32_to_bf16_all_b(of1);
+            }
         }
 
         // 2. Inject all 4 HC streams + RMSNorm + cache hn in VLM + track max!

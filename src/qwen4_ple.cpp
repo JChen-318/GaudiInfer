@@ -205,7 +205,13 @@ void PleTable::open(const std::string& model_dir, const Qwen4ExpConfig::PleConfi
 void PleTable::lookup(std::span<const int32_t> tokens, std::array<int64_t, 2>& ctx, uint16_t* dst_bf16) const {
     const size_t T = tokens.size();
     const size_t H = T + 2;
-    std::vector<int64_t> hist(H), s0(H), s1(H), s2(H);
+    int64_t hist_s[66], s0_s[66], s1_s[66], s2_s[66];
+    std::vector<int64_t> hist_v, s0_v, s1_v, s2_v;
+    int64_t *hist = hist_s, *s0 = s0_s, *s1 = s1_s, *s2 = s2_s;
+    if (H > 66) {
+        hist_v.resize(H); s0_v.resize(H); s1_v.resize(H); s2_v.resize(H);
+        hist = hist_v.data(); s0 = s0_v.data(); s1 = s1_v.data(); s2 = s2_v.data();
+    }
     hist[0] = ctx[0];
     hist[1] = ctx[1];
     for (size_t t = 0; t < T; ++t) hist[2 + t] = int64_t(tokens[t]);

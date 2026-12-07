@@ -230,10 +230,10 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
     if (lane == 1u) {
         auto emit_head_tail = [&](DirectPlan& P, int& nsob, int wait_sob, uint32_t wait_tgt) {
             const int s_fx = nsob++;
-            append_hc_read_t1(P, nsob, mtp_h_cur_.address(), "mtp.final_hc.", wait_sob, wait_tgt, s_fx, false, true, true);
+            const uint32_t c_fx = append_hc_read_t1(P, nsob, mtp_h_cur_.address(), "mtp.final_hc.", wait_sob, wait_tgt, s_fx, false, true, true);
             const int s_lm = nsob++;
             const auto& t_lm = mme_.at("d_lmhead_f8");
-            P.add_mme(t_lm, s_.xq_f8, fp8_q_addr("lm_head"), mtp_logits_dev_.address(), 0, s_fx, 1, s_lm);
+            P.add_mme(t_lm, s_.xq_f8, fp8_q_addr("lm_head"), mtp_logits_dev_.address(), 0, s_fx, c_fx, s_lm);
             if (head_mode == 1) {
                 const DirectTpcTensor t[] = {
                     mtt(mtp_logits_dev_.address(), f32, {c.vocab, 1}),
@@ -300,11 +300,11 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
                           s_fc, t_fe.signal_count + t_fh.signal_count, s_post);
             }
             const int s_xa = nsob++;
-            append_hc_read_t1(*P, nsob, s_.h0, "mtp.L0.ahc.", s_post, 1, s_xa, true, true, true);
+            const uint32_t c_xa = append_hc_read_t1(*P, nsob, s_.h0, "mtp.L0.ahc.", s_post, 1, s_xa, true, true, true);
 
             const int s_qm = nsob++;
             const auto& t_qkv = mme_.at("d_qsa_qkv_idx_f8");
-            P->add_mme(t_qkv, s_.xq_f8, fp8_q_addr("mtp.L0.attn.qkv_idx"), s_.qsa_qkv_idx, 0, s_xa, 1, s_qm);
+            P->add_mme(t_qkv, s_.xq_f8, fp8_q_addr("mtp.L0.attn.qkv_idx"), s_.qsa_qkv_idx, 0, s_xa, c_xa, s_qm);
 
             const int s_om = (sparse_NB == 0) ? nsob++ : -1;
             int s_qk_wait = -1;
@@ -608,11 +608,11 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
                       s_fc, t_fe.signal_count + t_fh.signal_count, s_post);
         }
         const int s_xa = nsob++;
-        append_hc_read_t1(*P, nsob, s_.h0, "mtp.L0.ahc.", s_post, 1, s_xa, true, true, true);
+        const uint32_t c_xa = append_hc_read_t1(*P, nsob, s_.h0, "mtp.L0.ahc.", s_post, 1, s_xa, true, true, true);
 
         const int s_qm = nsob++;
         const auto& t_qkv = mme_.at("d_qsa_qkv_idx_f8");
-        P->add_mme(t_qkv, s_.xq_f8, fp8_q_addr("mtp.L0.attn.qkv_idx"), s_.qsa_qkv_idx, 0, s_xa, 1, s_qm);
+        P->add_mme(t_qkv, s_.xq_f8, fp8_q_addr("mtp.L0.attn.qkv_idx"), s_.qsa_qkv_idx, 0, s_xa, c_xa, s_qm);
         const int s_qkv = nsob++;
         const DirectTpcTensor t[] = {
             mtt(s_.qsa_qkv_idx, bf, {Nq, 1}), mtt(s_.xq_sc, f32, {64, 1}),
@@ -850,11 +850,11 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
         auto P = make_sub();
         int nsob = 0;
         const int s_fx = nsob++;
-        append_hc_read_t1(*P, nsob, mtp_h_cur_.address(), "mtp.final_hc.", -1, 0, s_fx, false, true, true);
+        const uint32_t c_fx = append_hc_read_t1(*P, nsob, mtp_h_cur_.address(), "mtp.final_hc.", -1, 0, s_fx, false, true, true);
 
         const int s_lm = nsob++;
         const auto& t_lm = mme_.at("d_lmhead_f8");
-        P->add_mme(t_lm, s_.xq_f8, fp8_q_addr("lm_head"), mtp_logits_dev_.address(), 0, s_fx, 1, s_lm);
+        P->add_mme(t_lm, s_.xq_f8, fp8_q_addr("lm_head"), mtp_logits_dev_.address(), 0, s_fx, c_fx, s_lm);
 
         if (head_mode == 1) {
             const DirectTpcTensor t[] = {
@@ -983,7 +983,7 @@ DirectPlan& Qwen4MoeDirect::get_mtp_kv_only_plan(uint32_t T, uint32_t lane) {
             mtt(B + po.hn, bf, {HC_H, 1}), mtt(W("mtp.L0.ahc.down"), bf, {HC_H, c.hc_count}),
             mtt(B + po.hc_d0, bf, {R, 1}), mtt(B + po.hc_d1, bf, {c.hc_count, 1}),
         };
-        const uint32_t c_d1 = m_add_tpc(*P, isa_.at("q4m_hc_down_inj_f8_gaudi2"), td, msrf(wi), {64, 1, 1, 1, 1}, 0, 24, s_post, c_post, s_d1);
+        const uint32_t c_d1 = m_add_tpc(*P, isa_.at("q4m_hc_down_inj_f8_gaudi2"), td, msrf(wi), {24, 1, 1, 1, 1}, 0, 24, s_post, c_post, s_d1);
         const DirectTpcTensor tu[] = {
             mtt(B + po.hc_d0, bf, {R, 1}), mtt(fp8_q_addr("mtp.L0.ahc.up"), f8, {R, HC_H}),
             mtt(fp8_snat_bf16_addr("mtp.L0.ahc.up"), bf, {HC_H}), mtt(B + po.hn, bf, {HC_H, 1}),
@@ -2392,6 +2392,10 @@ void Qwen4MoeDirect::mtp_refine_df2_after_step0(int32_t anchor_tok, uint32_t p0,
             const char* e = std::getenv("G2E_Q4M_HYB_DFCAL");
             return (e && *e) ? float(std::atof(e)) : 0.95f;
         }();
+        const float g_boost = []() {
+            const char* e = std::getenv("G2E_Q4M_HYB_GBOOST");
+            return (e && *e) ? float(std::atof(e)) : 0.75f;
+        }();
         auto attach_df2_desc = [&](int df_src, int pool_dst) {
             std::array<int, 16> mp{};
             mp.fill(-1);
@@ -2412,7 +2416,8 @@ void Qwen4MoeDirect::mtp_refine_df2_after_step0(int32_t anchor_tok, uint32_t p0,
                 if (p < 0 || mp[size_t(p)] < 0) continue;
                 const int pidx = mp[size_t(p)];
                 const float pr = df2_cond_prob(i);
-                const float eff = is_sample ? ((df2.rank[size_t(i)] == 0) ? (0.25f + 0.75f * pr) : pr) : pr;
+                const float g_eff = (df2.rank[size_t(i)] == 0) ? std::min(1.0f, pr + g_boost * pr * pr * (1.0f - pr)) : pr;
+                const float eff = is_sample ? ((df2.rank[size_t(i)] == 0) ? (0.25f + 0.75f * pr) : pr) : g_eff;
                 HNode nd{};
                 nd.tok = df2.tokens[size_t(i)];
                 nd.par = pidx;
@@ -2589,7 +2594,7 @@ void Qwen4MoeDirect::mtp_refine_df2_after_step0(int32_t anchor_tok, uint32_t p0,
         // Dynamic V in {4, 6, 8[, 16]} maximizing E(V) / T(V) using silicon-calibrated round times!
         const bool is_sparse = (p0 + 16u > m_.cfg_.indexer_budget);
         const bool allow_v6 = verify_ready(6) &&
-                              (std::getenv("G2E_Q4M_HYB_V6") && std::string(std::getenv("G2E_Q4M_HYB_V6")) == "1");
+                              !(std::getenv("G2E_Q4M_HYB_V6") && std::string(std::getenv("G2E_Q4M_HYB_V6")) == "0");
         const bool allow_v16 = verify_ready(16) &&
                                (std::getenv("G2E_Q4M_HYB_V16") && std::string(std::getenv("G2E_Q4M_HYB_V16")) == "1");
         const int max_sel = allow_v16 ? 16 : 8;
@@ -2631,13 +2636,13 @@ void Qwen4MoeDirect::mtp_refine_df2_after_step0(int32_t anchor_tok, uint32_t p0,
             if (oi < 8) E8 += best_w;
             E16 += best_w;
         }
-        // Silicon-calibrated total round times (Verify + Overlapped Commit/Draft):
-        //   Dense:  V=4: 8.97+1.65=10.62 | V=6: 10.16+1.65=11.81 | V=8: 10.90+1.65=12.55 | V=16: 14.56+1.65=16.21
+        // Silicon-calibrated V15 total round times (Verify + Overlapped Commit/Draft ~1.65 ms):
+        //   Dense:  V=4: 8.13+1.65=9.78 | V=6: 9.12+1.65=10.77 | V=8: 10.00+1.65=11.65 | V=16: 13.22+1.65=14.87
         //   Sparse: +1.30 ms fixed sparse QSA overhead across all V
-        const float T4  = is_sparse ? 11.92f : 10.62f;
-        const float T6  = is_sparse ? 13.11f : 11.81f;
-        const float T8  = is_sparse ? 13.85f : 12.55f;
-        const float T16 = is_sparse ? 17.51f : 16.21f;
+        const float T4  = is_sparse ? 11.08f :  9.78f;
+        const float T6  = is_sparse ? 12.07f : 10.77f;
+        const float T8  = is_sparse ? 12.95f : 11.65f;
+        const float T16 = is_sparse ? 16.17f : 14.87f;
         uint32_t pick = 4u;
         float best_rate = E4 / T4;
         if (allow_v6 && sel > 4) {

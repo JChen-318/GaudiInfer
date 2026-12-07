@@ -90,6 +90,8 @@ public:
     const DeviceBuffer& fp8_w_snat_bf16_buf() const { return fp8_w_snat_bf16_; }
     const DeviceBuffer& fp8_w_sint_buf() const { return fp8_w_sint_; }
     uint64_t fp8_q_addr(const std::string& name) const;
+    uint64_t hc_up_f8_t_addr(const std::string& name) const;
+    bool has_hc_up_f8_t(const std::string& name) const { return hc_up_f8_t_off_.count(name) != 0; }
     uint64_t fp8_snat_addr(const std::string& name, bool use_sram = true) const;
     uint64_t fp8_snat_bf16_addr(const std::string& name, bool use_sram = true) const;
     uint64_t fp8_sint_addr(const std::string& name, bool use_sram = true) const;
@@ -107,7 +109,8 @@ public:
 
     // ---- 1. T = 1 Direct Decode ----
     void step(int32_t tok, std::array<int32_t, 3> pos3d, bool want_logits,
-              std::vector<float>* logits, int32_t* argmax_out);
+              std::vector<float>* logits, int32_t* argmax_out, TopK64Part* topk64_out = nullptr);
+    void download_t1_raw_logits_rescaled(float row_xsc, float* dst);
     uint64_t last_t1_hc_addr() const { return s_.h0; }  // BF16 [8192] pre-mixer HC after last T=1 step
 
     // ---- 2. Unified Direct Verify (V in {4, 8, 16}, T_valid <= V, linear or tree par[]) ----
@@ -254,7 +257,7 @@ private:
         uint64_t h0 = 0, h1 = 0;
         uint64_t hn = 0, hc_d0 = 0, hc_d1 = 0, hc_d1_sc = 0, hc_u = 0, x_in = 0, inj_raw = 0;
         uint64_t ple_k = 0, ple_v = 0, ple_kn = 0, ple_qn = 0, ple_gv = 0, ple_gvn = 0;
-        uint64_t gdn_qkvz = 0, gdn_ba = 0, gdn_qkv_c = 0;
+        uint64_t gdn_qkvz = 0, gdn_ba = 0, gdn_qkv_c = 0, gdn_part = 0;
         uint64_t attn_gated = 0, y_out = 0;
         uint64_t qsa_qkv_idx = 0, qsa_q = 0, qsa_gate = 0, qsa_k_new = 0, qsa_v_new = 0;
         uint64_t qsa_idx_q = 0, qsa_idx_sc = 0, qsa_bsc = 0, qsa_topb = 0;
@@ -289,10 +292,10 @@ private:
     void prepare_plan(DirectPlan& P, int protect_mode, uint32_t keep_V = 0);
 
     // T=1 helpers (src/qwen4_moe_direct.cpp)
-    void append_hc_read_t1(DirectPlan& P, int& nsob, uint64_t h_in, const std::string& w_pref,
-                           int wait_sob, uint32_t wait_tgt, int sig_x, bool with_inj,
-                           bool hn_ready = false, bool quant_x = true, int sig_inj = -1,
-                           uint32_t* inj_sig_out = nullptr);
+    uint32_t append_hc_read_t1(DirectPlan& P, int& nsob, uint64_t h_in, const std::string& w_pref,
+                               int wait_sob, uint32_t wait_tgt, int sig_x, bool with_inj,
+                               bool hn_ready = false, bool quant_x = true, int sig_inj = -1,
+                               uint32_t* inj_sig_out = nullptr);
     void append_moe_t1(DirectPlan& P, int& nsob, const std::string& lp, uint64_t h_mid, uint64_t h_out,
                        int wait_sob, uint32_t wait_tgt, int final_sig,
                        const std::string& next_ahc_norm = "", uint64_t tap_dst = 0, int32_t tap_idx = -1);
@@ -301,7 +304,7 @@ private:
     DirectPlan& get_gdn_plan(uint32_t slot, uint32_t L, int side, int ssm_side);
     DirectPlan& get_qsa_attn_plan(uint32_t slot, uint32_t L, int side, uint32_t dense_S, uint32_t sparse_NB);
     DirectPlan& get_qsa_moe_plan(uint32_t L);
-    DirectPlan& get_head_plan(bool argmax_only);
+    DirectPlan& get_head_plan(int mode);  // 0=full logits, 1=argmax, 2=topk64
 
     // Unified Verify helpers (V in {4, 8, 16}, src/qwen4_moe_verify.cpp)
     struct VScratch {
@@ -363,11 +366,19 @@ private:
     // On-device FP8 dense weight bank (~2.2 GiB weights + ~16 MiB scales) + Permanent SRAM Pinning ([33..48 MiB))
     std::map<std::string, Fp8Weight> fp8_w_;
     DeviceBuffer fp8_w_q_, fp8_w_snat_, fp8_w_snat_bf16_, fp8_w_sint_;
+    DeviceBuffer hc_up_f8_t_;
+    std::map<std::string, uint64_t> hc_up_f8_t_off_;
+    DeviceBuffer hc_sync_hbm_;
+    uint64_t hc_sync_t1_ = 0;
     std::map<std::string, uint64_t> sram_w_, sram_snat_, sram_sint_, sram_sbf16_;
+    bool hc1_t1_ = false;
+    bool hc2_t1_ = false;
     bool hc3_t1_ = false;
     bool hc3_v_ = false;
     bool fused_rp_ = false;
     bool gdn_conv_f8s_ = false;
+    bool gdn_bal_t1_ = false;
+    bool gdn_bal_v_ = false;
     bool qsa_prep_f8s_ = false;
     int plan_mode_ = 0;
     int moe_fused_mode_ = 0;  // 0=off, 1=fused w13+w2 for V>=6, 2=fused for V>=4
@@ -385,7 +396,9 @@ private:
     DeviceBuffer scratch_hbm_, t1_idx_sc_, t1_bsc_, ctrl_dev_, logits_dev_, am_dev_, topk_t1_dev_;
     std::vector<uint8_t> ctrl_host_;
     std::unique_ptr<DirectPlan> embed_plan_;
-    std::unique_ptr<DirectPlan> head_plan_[2];
+    std::vector<DirectPlan*> t1_chain_buf_;
+    std::vector<DirectPlan*> v_chain_buf_;
+    std::unique_ptr<DirectPlan> head_plan_[3];
     std::unique_ptr<DirectPlan> ple_plan_;
     std::map<uint32_t, std::unique_ptr<DirectPlan>> gdn_plans_;
     std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, uint32_t>, std::unique_ptr<DirectPlan>> qsa_attn_plans_;

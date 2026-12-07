@@ -133,12 +133,14 @@ void main(tensor qkvz_raw, tensor x_sc, tensor w_sint, tensor conv_in, tensor co
     const uchar256 c4 = *((uchar256*)&c4u), c2 = *((uchar256*)&c2u), c1 = *((uchar256*)&c1u);
 
     int par[16];
+    #pragma loop_unroll(1)
     for (int t = 0; t < T; ++t) {
         int5 pc = {t, 0, 0, 0, 0};
         par[t] = s_i32_ld_g((__global__ int*)gen_addr(pc, par_buf));
         int5 xc = {0, t, 0, 0, 0};
         cp16_xsc[t] = s_f32_ld_g((__global__ float*)gen_addr(xc, x_sc));
     }
+    #pragma loop_unroll(1)
     for (int t = 0; t < T; ++t) {
         const int a1 = par[t];
         const int a2 = (a1 >= 0) ? par[a1] : (a1 - 1);
@@ -153,20 +155,23 @@ void main(tensor qkvz_raw, tensor x_sc, tensor w_sint, tensor conv_in, tensor co
         const int kcol = k_off + qcol;
         const int vh0  = kh * REP;
 
-        // 1. Q channel: FP8-rescale + Conv1d + exact SiLU -> keep BF16 in VLM (ZERO qkv_c SRAM write!)
-        {
-            int5 s0c = {qcol, 0, 0, 0, 0}, s1c = {qcol + 64, 0, 0, 0, 0};
+        // 1+2. Unified Q & K channel Conv1d+SiLU loop (ONE CP16_SILU2 -> shrinks .text from 30.2 -> ~18 KiB!)
+        #pragma loop_unroll(1)
+        for (int is_k = 0; is_k < 2; ++is_k) {
+            const int col = is_k ? kcol : qcol;
+            int5 s0c = {col, 0, 0, 0, 0}, s1c = {col + 64, 0, 0, 0, 0};
             const float64 ws0 = v_f32_ld_tnsr_b(s0c, w_sint, SW_L0CS);
             const float64 ws1 = v_f32_ld_tnsr_b(s1c, w_sint, SW_L0CS);
-            int5 wc = {qcol, 0, 0, 0, 0};
+            int5 wc = {col, 0, 0, 0, 0};
             const float64_pair_t w0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, conv_w));
             wc[1] = 1; const float64_pair_t w1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, conv_w));
             wc[1] = 2; const float64_pair_t w2 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, conv_w));
             wc[1] = 3; const float64_pair_t w3 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, conv_w));
-            for (int k = 0; k < 3; ++k) { int5 sc = {qcol, k, 0, 0, 0}; cp16_cbuf[k] = v_bf16_ld_tnsr_b(sc, conv_in); }
+            #pragma loop_unroll(1)
+            for (int k = 0; k < 3; ++k) { int5 sc = {col, k, 0, 0, 0}; cp16_cbuf[k] = v_bf16_ld_tnsr_b(sc, conv_in); }
             #pragma loop_unroll(1)
             for (int t = 0; t < T; ++t) {
-                int5 tc = {qcol, t, 0, 0, 0};
+                int5 tc = {col, t, 0, 0, 0};
                 const float64_pair_t rf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(tc, qkvz_raw, SW_L0CS));
                 const float64 xs = (float64)cp16_xsc[t];
                 const float64_pair_t sf = {rf.v1 * (ws0 * xs), rf.v2 * (ws1 * xs)};
@@ -183,58 +188,28 @@ void main(tensor qkvz_raw, tensor x_sc, tensor w_sint, tensor conv_in, tensor co
                 a0 = v_f32_mac_b(u3.v1, w3.v1, a0); a1 = v_f32_mac_b(u3.v2, w3.v2, a1);
                 float64_pair_t y;
                 CP16_SILU2(a0, a1, y.v1, y.v2);
-                cp16_qc_b[t] = v_convert_f32_to_bf16_all_b(y);
-            }
-        }
-
-        // 2. K channel: FP8-rescale + Conv1d + exact SiLU + immediate Q/K L2 norm + kq_out store!
-        {
-            int5 s0c = {kcol, 0, 0, 0, 0}, s1c = {kcol + 64, 0, 0, 0, 0};
-            const float64 ws0 = v_f32_ld_tnsr_b(s0c, w_sint, SW_L0CS);
-            const float64 ws1 = v_f32_ld_tnsr_b(s1c, w_sint, SW_L0CS);
-            int5 wc = {kcol, 0, 0, 0, 0};
-            const float64_pair_t w0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, conv_w));
-            wc[1] = 1; const float64_pair_t w1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, conv_w));
-            wc[1] = 2; const float64_pair_t w2 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, conv_w));
-            wc[1] = 3; const float64_pair_t w3 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, conv_w));
-            for (int k = 0; k < 3; ++k) { int5 sc = {kcol, k, 0, 0, 0}; cp16_cbuf[k] = v_bf16_ld_tnsr_b(sc, conv_in); }
-            #pragma loop_unroll(1)
-            for (int t = 0; t < T; ++t) {
-                int5 tc = {kcol, t, 0, 0, 0};
-                const float64_pair_t rf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(tc, qkvz_raw, SW_L0CS));
-                const float64 xs = (float64)cp16_xsc[t];
-                const float64_pair_t sf = {rf.v1 * (ws0 * xs), rf.v2 * (ws1 * xs)};
-                const bfloat128 cur = v_convert_f32_to_bf16_all_b(sf);
-                cp16_cbuf[3 + t] = cur;
-                v_bf16_st_tnsr(tc, conv_raw, cur);
-                const float64_pair_t u0 = v_convert_bf16_to_f32_all_b(cp16_cbuf[cp16_a3[t]]);
-                const float64_pair_t u1 = v_convert_bf16_to_f32_all_b(cp16_cbuf[cp16_a2[t]]);
-                const float64_pair_t u2 = v_convert_bf16_to_f32_all_b(cp16_cbuf[cp16_a1[t]]);
-                const float64_pair_t u3 = v_convert_bf16_to_f32_all_b(cur);
-                float64 a0 = u0.v1 * w0.v1, a1 = u0.v2 * w0.v2;
-                a0 = v_f32_mac_b(u1.v1, w1.v1, a0); a1 = v_f32_mac_b(u1.v2, w1.v2, a1);
-                a0 = v_f32_mac_b(u2.v1, w2.v1, a0); a1 = v_f32_mac_b(u2.v2, w2.v2, a1);
-                a0 = v_f32_mac_b(u3.v1, w3.v1, a0); a1 = v_f32_mac_b(u3.v2, w3.v2, a1);
-                float64_pair_t y;
-                CP16_SILU2(a0, a1, y.v1, y.v2);
-                const bfloat128 kc_b = v_convert_f32_to_bf16_all_b(y);
-
-                const float64_pair_t qf = cp16_bf16_to_f32_linear(cp16_qc_b[t]);
-                const float64_pair_t kf = cp16_bf16_to_f32_linear(kc_b);
-                const float64_pair_t ss2 = cp16_row_sum2(
-                    v_f32_mac_b(qf.v1, qf.v1, qf.v2 * qf.v2),
-                    v_f32_mac_b(kf.v1, kf.v1, kf.v2 * kf.v2), c4, c2, c1);
-                const float64 qn = positive_rsqrt(ss2.v1 + 1.0e-6f) * q_scale;
-                const float64 kn = positive_rsqrt(ss2.v2 + 1.0e-6f);
-                const float64 ql = qf.v1 * qn, qh = qf.v2 * qn;
-                const float64 kl = kf.v1 * kn, khv = kf.v2 * kn;
-                cp16_qlo[t] = ql; cp16_qhi[t] = qh;
-                cp16_klo[t] = kl; cp16_khi[t] = khv;
-                for (int r = 0; r < REP; ++r) {
-                    int5 kc = {0, t, vh0 + r, 0, 0};
-                    v_f32_st_tnsr(kc, kq_out, kl);  kc[0] = 64; v_f32_st_tnsr(kc, kq_out, khv);
-                    int5 qc = {0, T + t, vh0 + r, 0, 0};
-                    v_f32_st_tnsr(qc, kq_out, ql);  qc[0] = 64; v_f32_st_tnsr(qc, kq_out, qh);
+                const bfloat128 out_b = v_convert_f32_to_bf16_all_b(y);
+                if (!is_k) {
+                    cp16_qc_b[t] = out_b;
+                } else {
+                    const float64_pair_t qf = cp16_bf16_to_f32_linear(cp16_qc_b[t]);
+                    const float64_pair_t kf = cp16_bf16_to_f32_linear(out_b);
+                    const float64_pair_t ss2 = cp16_row_sum2(
+                        v_f32_mac_b(qf.v1, qf.v1, qf.v2 * qf.v2),
+                        v_f32_mac_b(kf.v1, kf.v1, kf.v2 * kf.v2), c4, c2, c1);
+                    const float64 qn = positive_rsqrt(ss2.v1 + 1.0e-6f) * q_scale;
+                    const float64 kn = positive_rsqrt(ss2.v2 + 1.0e-6f);
+                    const float64 ql = qf.v1 * qn, qh = qf.v2 * qn;
+                    const float64 kl = kf.v1 * kn, khv = kf.v2 * kn;
+                    cp16_qlo[t] = ql; cp16_qhi[t] = qh;
+                    cp16_klo[t] = kl; cp16_khi[t] = khv;
+                    #pragma loop_unroll(1)
+                    for (int r = 0; r < REP; ++r) {
+                        int5 kc = {0, t, vh0 + r, 0, 0};
+                        v_f32_st_tnsr(kc, kq_out, kl);  kc[0] = 64; v_f32_st_tnsr(kc, kq_out, khv);
+                        int5 qc = {0, T + t, vh0 + r, 0, 0};
+                        v_f32_st_tnsr(qc, kq_out, ql);  qc[0] = 64; v_f32_st_tnsr(qc, kq_out, qh);
+                    }
                 }
             }
         }
@@ -270,11 +245,13 @@ void main(tensor qkvz_raw, tensor x_sc, tensor w_sint, tensor conv_in, tensor co
 
         // 4. Beta / decay + 2-way interleaved REP==2 log-space meta!
         float64 bv = 0.0f, av = 0.0f, nav = 0.0f;
+        #pragma loop_unroll(1)
         for (int rep = 0; rep < REP; ++rep) {
             const int vh = vh0 + rep;
             int5 sc = {vh, 0, 0, 0, 0};
             const float na_s = s_f32_ld_g((__global__ float*)gen_addr(sc, neg_a));
             const float db_s = s_f32_ld_g((__global__ float*)gen_addr(sc, dt_bias));
+            #pragma loop_unroll(1)
             for (int t = 0; t < T; ++t) {
                 const int idx = (rep << 4) + t;
                 int5 bc = {vh, t, 0, 0, 0};
@@ -321,38 +298,45 @@ void main(tensor qkvz_raw, tensor x_sc, tensor w_sint, tensor conv_in, tensor co
             Lv0 = v_f32_sel_eq_i32_b(ilanes & 15, t, L0, Lv0);
             Lv1 = v_f32_sel_eq_i32_b(ilanes & 15, t, L1, Lv1);
         }
-        float64 Dv0, Dv1;
-        CP16_EXP2(Lv0, Lv1, Dv0, Dv1);
-        float64 m0a = v_f32_sel_less_i32_b(ilanes, 16, dv0, bv0);
-        float64 m0b = v_f32_sel_less_i32_b(ilanes, 16, dv1, bv1);
-        m0a = v_f32_sel_eq_i32_b(ilanes >> 4, 2, Dv0, m0a);
-        m0b = v_f32_sel_eq_i32_b(ilanes >> 4, 2, Dv1, m0b);
-        int5 mc0a = {0, vh0, 0, 0, 0}, mc0b = {0, vh0 + 1, 0, 0, 0};
-        v_f32_st_tnsr(mc0a, meta, m0a);
-        v_f32_st_tnsr(mc0b, meta, m0b);
+        // Unified single CP16_EXP2 loop (tb == -1 computes Dv0/Dv1, tb >= 0 computes gv0/gv1) -> cuts .text <16 KiB!
         #pragma loop_unroll(1)
-        for (int tb = 0; tb < ntb; ++tb) {
-            const int t0 = tb << 2;
-            float64 Lr0 = cp16_L0[t0], Lr1 = cp16_L1[t0];
-            if (t0 + 1 < T) {
-                Lr0 = v_f32_sel_eq_i32_b(ilanes >> 4, 1, cp16_L0[t0 + 1], Lr0);
-                Lr1 = v_f32_sel_eq_i32_b(ilanes >> 4, 1, cp16_L1[t0 + 1], Lr1);
+        for (int tb = -1; tb < ntb; ++tb) {
+            float64 e_in0 = Lv0, e_in1 = Lv1;
+            if (tb >= 0) {
+                const int t0 = tb << 2;
+                float64 Lr0 = cp16_L0[t0], Lr1 = cp16_L1[t0];
+                if (t0 + 1 < T) {
+                    Lr0 = v_f32_sel_eq_i32_b(ilanes >> 4, 1, cp16_L0[t0 + 1], Lr0);
+                    Lr1 = v_f32_sel_eq_i32_b(ilanes >> 4, 1, cp16_L1[t0 + 1], Lr1);
+                }
+                if (t0 + 2 < T) {
+                    Lr0 = v_f32_sel_eq_i32_b(ilanes >> 4, 2, cp16_L0[t0 + 2], Lr0);
+                    Lr1 = v_f32_sel_eq_i32_b(ilanes >> 4, 2, cp16_L1[t0 + 2], Lr1);
+                }
+                if (t0 + 3 < T) {
+                    Lr0 = v_f32_sel_eq_i32_b(ilanes >> 4, 3, cp16_L0[t0 + 3], Lr0);
+                    Lr1 = v_f32_sel_eq_i32_b(ilanes >> 4, 3, cp16_L1[t0 + 3], Lr1);
+                }
+                e_in0 = v_f32_min_b(Lr0 - Lv0, (float64)0.0f);
+                e_in1 = v_f32_min_b(Lr1 - Lv1, (float64)0.0f);
             }
-            if (t0 + 2 < T) {
-                Lr0 = v_f32_sel_eq_i32_b(ilanes >> 4, 2, cp16_L0[t0 + 2], Lr0);
-                Lr1 = v_f32_sel_eq_i32_b(ilanes >> 4, 2, cp16_L1[t0 + 2], Lr1);
+            float64 e_out0, e_out1;
+            CP16_EXP2(e_in0, e_in1, e_out0, e_out1);
+            if (tb < 0) {
+                float64 m0a = v_f32_sel_less_i32_b(ilanes, 16, dv0, bv0);
+                float64 m0b = v_f32_sel_less_i32_b(ilanes, 16, dv1, bv1);
+                m0a = v_f32_sel_eq_i32_b(ilanes >> 4, 2, e_out0, m0a);
+                m0b = v_f32_sel_eq_i32_b(ilanes >> 4, 2, e_out1, m0b);
+                int5 mc0a = {0, vh0, 0, 0, 0}, mc0b = {0, vh0 + 1, 0, 0, 0};
+                v_f32_st_tnsr(mc0a, meta, m0a);
+                v_f32_st_tnsr(mc0b, meta, m0b);
+            } else {
+                const float64 rg = cp16_raw_g[tb], ra = cp16_raw_a[tb];
+                int5 mca = {64 + (tb << 6), vh0, 0, 0, 0}, mcb = {64 + (tb << 6), vh0 + 1, 0, 0, 0};
+                v_f32_st_tnsr(mca, meta, rg * e_out0); v_f32_st_tnsr(mcb, meta, rg * e_out1);
+                mca[0] = 320 + (tb << 6); mcb[0] = 320 + (tb << 6);
+                v_f32_st_tnsr(mca, meta, ra * e_out0); v_f32_st_tnsr(mcb, meta, ra * e_out1);
             }
-            if (t0 + 3 < T) {
-                Lr0 = v_f32_sel_eq_i32_b(ilanes >> 4, 3, cp16_L0[t0 + 3], Lr0);
-                Lr1 = v_f32_sel_eq_i32_b(ilanes >> 4, 3, cp16_L1[t0 + 3], Lr1);
-            }
-            float64 gv0, gv1;
-            CP16_EXP2(v_f32_min_b(Lr0 - Lv0, (float64)0.0f), v_f32_min_b(Lr1 - Lv1, (float64)0.0f), gv0, gv1);
-            const float64 rg = cp16_raw_g[tb], ra = cp16_raw_a[tb];
-            int5 mca = {64 + (tb << 6), vh0, 0, 0, 0}, mcb = {64 + (tb << 6), vh0 + 1, 0, 0, 0};
-            v_f32_st_tnsr(mca, meta, rg * gv0); v_f32_st_tnsr(mcb, meta, rg * gv1);
-            mca[0] = 320 + (tb << 6); mcb[0] = 320 + (tb << 6);
-            v_f32_st_tnsr(mca, meta, ra * gv0); v_f32_st_tnsr(mcb, meta, ra * gv1);
         }
     }
 }

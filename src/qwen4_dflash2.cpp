@@ -112,6 +112,9 @@ Qwen4ExpDFlash2::Qwen4ExpDFlash2(const DFlash2TargetView& view, DirectRuntime& r
     if (std::filesystem::exists(tpc_dir + "/q4e_df2_top16_part_f8s_gaudi2.o")) {
         isa_["q4e_df2_top16_part_f8s_gaudi2"] = rt_.load_tpc_elf(tpc_dir + "/q4e_df2_top16_part_f8s_gaudi2.o");
     }
+    if (std::filesystem::exists(tpc_dir + "/q4e_df2_gconv_norm_bf16_gaudi2.o")) {
+        isa_["q4e_df2_gconv_norm_bf16_gaudi2"] = rt_.load_tpc_elf(tpc_dir + "/q4e_df2_gconv_norm_bf16_gaudi2.o");
+    }
     if (std::filesystem::exists(tpc_dir + "/q4e_df2_fuse_succ_gaudi2.o") &&
         std::filesystem::exists(tpc_dir + "/q4e_df2_tree16_gaudi2.o")) {
         isa_["q4e_df2_fuse_succ_gaudi2"] = rt_.load_tpc_elf(tpc_dir + "/q4e_df2_fuse_succ_gaudi2.o");
@@ -669,13 +672,20 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_layer_plan(uint32_t slot, uint32_t L, uin
         const int32_t m_prep = 0, m_fin = 1;
 
         // ---- Attention sub-layer ----
-        const int s_n1 = nsob++;
-        {
+        const bool use_fused_gn = !layer_fp8 && isa_.count("q4e_df2_gconv_norm_bf16_gaudi2") != 0 &&
+                                  !(std::getenv("G2E_Q4E_DF2_FUSED_GN") && std::string(std::getenv("G2E_Q4E_DF2_FUSED_GN")) == "0");
+        const bool skip_in_norm = use_fused_gn && (L > 0u);
+        int s_akp_wait = -1;
+        uint32_t c_akp_wait = 0;
+        if (!skip_in_norm) {
+            const int s_n1 = nsob++;
             const DirectTpcTensor t[] = {dtt(s_.h0, bf, {H, B}), dtt(W(DL(L, "in_norm")), bf, {H}), dtt(s_.xn, bf, {H, B})};
             P->add_tpc_grid(isa_.at("q4e_df2_norm_bf16_gaudi2"), t, seps, {B, 1, 1, 1, 1}, 0, B, -1, 0, s_n1, 0xa);
+            s_akp_wait = s_n1;
+            c_akp_wait = B;
         }
         const int s_akp = nsob++;
-        P->add_mme(t_kp, s_.xn, W(DL(L, "aconv_kp")), s_.coeff, 0, s_n1, B, s_akp);
+        P->add_mme(t_kp, s_.xn, W(DL(L, "aconv_kp")), s_.coeff, 0, s_akp_wait, c_akp_wait, s_akp);
 
         if (layer_fp8) {
             const int s_ac0 = nsob++;
@@ -848,21 +858,30 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_layer_plan(uint32_t slot, uint32_t L, uin
         P->add_mme(t_o, s_.ao, W(DL(L, "o")), s_.y, 0, s_mg, 24, s_op);
         const uint32_t op_cnt = t_o.signal_count;
 
-        const int s_h1 = nsob++;
-        {
+        // ---- Attention finish + MLP sub-layer ----
+        const int s_n2 = nsob++;
+        if (use_fused_gn) {
             const DirectTpcTensor t[] = {
                 dtt(s_.y, bf, {H, B}), dtt(s_.coeff, bf, {C_coeff, B}),
-                dtt(W(DL(L, "aconv_bk")), bf, {H, 2, 2}), dtt(s_.h0, bf, {H, B}), dtt(s_.h1, bf, {H, B}),
+                dtt(W(DL(L, "aconv_bk")), bf, {H, 2, 2}), dtt(s_.h0, bf, {H, B}),
+                dtt(W(DL(L, "post_norm")), bf, {H}), dtt(s_.h1, bf, {H, B}), dtt(s_.xn, bf, {H, B}),
             };
-            P->add_tpc_grid(isa_.at("q4e_df2_gconv_bf16_gaudi2"), t, dsrf(m_fin), {H / 128, 1, 1, 1, 1}, 0, h_tpcs,
-                            s_op, op_cnt, s_h1);
-        }
-
-        // ---- MLP sub-layer ----
-        const int s_n2 = nsob++;
-        {
-            const DirectTpcTensor t[] = {dtt(s_.h1, bf, {H, B}), dtt(W(DL(L, "post_norm")), bf, {H}), dtt(s_.xn, bf, {H, B})};
-            P->add_tpc_grid(isa_.at("q4e_df2_norm_bf16_gaudi2"), t, seps, {B, 1, 1, 1, 1}, 0, B, s_h1, h_tpcs, s_n2);
+            P->add_tpc_grid(isa_.at("q4e_df2_gconv_norm_bf16_gaudi2"), t, seps, {B, 1, 1, 1, 1}, 0, B,
+                            s_op, op_cnt, s_n2, 0xa);
+        } else {
+            const int s_h1 = nsob++;
+            {
+                const DirectTpcTensor t[] = {
+                    dtt(s_.y, bf, {H, B}), dtt(s_.coeff, bf, {C_coeff, B}),
+                    dtt(W(DL(L, "aconv_bk")), bf, {H, 2, 2}), dtt(s_.h0, bf, {H, B}), dtt(s_.h1, bf, {H, B}),
+                };
+                P->add_tpc_grid(isa_.at("q4e_df2_gconv_bf16_gaudi2"), t, dsrf(m_fin), {H / 128, 1, 1, 1, 1}, 0, h_tpcs,
+                                s_op, op_cnt, s_h1);
+            }
+            {
+                const DirectTpcTensor t[] = {dtt(s_.h1, bf, {H, B}), dtt(W(DL(L, "post_norm")), bf, {H}), dtt(s_.xn, bf, {H, B})};
+                P->add_tpc_grid(isa_.at("q4e_df2_norm_bf16_gaudi2"), t, seps, {B, 1, 1, 1, 1}, 0, B, s_h1, h_tpcs, s_n2);
+            }
         }
         const int s_mkp = nsob++;
         P->add_mme(t_kp, s_.xn, W(DL(L, "mconv_kp")), s_.coeff, 0, s_n2, B, s_mkp);
@@ -890,7 +909,16 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_layer_plan(uint32_t slot, uint32_t L, uin
         P->add_mme(t_dn, s_.act, W(DL(L, "dn")), s_.y, 0, s_sw, 24, s_dn);
         const uint32_t dn_cnt = t_dn.signal_count;
 
-        {
+        if (use_fused_gn) {
+            const uint64_t next_nw = (L + 1u < cfg_.layers) ? W(DL(L + 1u, "in_norm")) : W("norm");
+            const DirectTpcTensor t[] = {
+                dtt(s_.y, bf, {H, B}), dtt(s_.coeff, bf, {C_coeff, B}),
+                dtt(W(DL(L, "mconv_bk")), bf, {H, 2, 2}), dtt(s_.h1, bf, {H, B}),
+                dtt(next_nw, bf, {H}), dtt(s_.h0, bf, {H, B}), dtt(s_.xn, bf, {H, B}),
+            };
+            P->add_tpc_grid(isa_.at("q4e_df2_gconv_norm_bf16_gaudi2"), t, seps, {B, 1, 1, 1, 1}, 0, B,
+                            s_dn, dn_cnt, -1, 0xa);
+        } else {
             const DirectTpcTensor t[] = {
                 dtt(s_.y, bf, {H, B}), dtt(s_.coeff, bf, {C_coeff, B}),
                 dtt(W(DL(L, "mconv_bk")), bf, {H, 2, 2}), dtt(s_.h1, bf, {H, B}), dtt(s_.h0, bf, {H, B}),
@@ -924,10 +952,17 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_head_plan(uint32_t B, uint32_t S_draft, u
     const auto& t_hp = mme_.at("df2_hproj_" + ss);
 
     int nsob = 0;
-    const int s_fn = nsob++;
-    {
+    const bool env_no_lf8 = (std::getenv("G2E_Q4E_DF2_LAYER_FP8") && std::string(std::getenv("G2E_Q4E_DF2_LAYER_FP8")) == "0");
+    const bool layer_fp8_h = (B == 8u) && fp8_layer_fused_ && !env_no_lf8;
+    const bool skip_fn = !layer_fp8_h && isa_.count("q4e_df2_gconv_norm_bf16_gaudi2") != 0 &&
+                         !(std::getenv("G2E_Q4E_DF2_FUSED_GN") && std::string(std::getenv("G2E_Q4E_DF2_FUSED_GN")) == "0");
+    int s_fn = -1;
+    uint32_t c_fn = 0;
+    if (!skip_fn) {
+        s_fn = nsob++;
         const DirectTpcTensor t[] = {dtt(s_.h0, bf, {H, B}), dtt(W("norm"), bf, {H}), dtt(s_.xn, bf, {H, B})};
         P->add_tpc_grid(isa_.at("q4e_df2_norm_bf16_gaudi2"), t, seps, {B, 1, 1, 1, 1}, 0, B, -1, 0, s_fn, 0xa);
+        c_fn = B;
     }
     const uint64_t h_draft = s_.xn + uint64_t(row_off) * H * 2;
     const int s_head = nsob++;
@@ -942,10 +977,10 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_head_plan(uint32_t B, uint32_t S_draft, u
             const DirectTpcTensor t[] = {
                 dtt(h_draft, bf, {H, S_draft}), dtt(s_.xq_f8, DType::F8, {H, S_draft}), dtt(s_.xq_sc, f32, {64, S_draft}),
             };
-            P->add_tpc_grid(isa_.at("q4e_row_quant_f8_gaudi2"), t, {}, {S_draft, 1, 1, 1, 1}, 0, S_draft, s_fn, B, s_hq, 0xa);
+            P->add_tpc_grid(isa_.at("q4e_row_quant_f8_gaudi2"), t, {}, {S_draft, 1, 1, 1, 1}, 0, S_draft, s_fn, c_fn, s_hq, 0xa);
         }
         const auto& t_lm_f8 = mme_.at(lm_f8_name);
-        P->add_mme(t_hp, h_draft, W("sel.hproj"), s_.h_proj, 0, s_fn, B, s_head);
+        P->add_mme(t_hp, h_draft, W("sel.hproj"), s_.h_proj, 0, s_fn, c_fn, s_head);
         if (use_f8s) {
             P->add_mme(t_lm_f8, s_.xq_f8, view_.lm_head_f8_q, logits_dev_.address(), 0, s_hq, S_draft, s_head);
             head_cnt = t_hp.signal_count + t_lm_f8.signal_count;
@@ -965,7 +1000,7 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_head_plan(uint32_t B, uint32_t S_draft, u
         }
     } else {
         const auto& t_lm = mme_.at("df2_lmhead_" + ss);
-        P->add_mme(t_hp, h_draft, W("sel.hproj"), s_.h_proj, 0, s_fn, B, s_head);
+        P->add_mme(t_hp, h_draft, W("sel.hproj"), s_.h_proj, 0, s_fn, c_fn, s_head);
         P->add_mme(t_lm, h_draft, lm_addr, logits_dev_.address(), 0, -1, 0, s_head);
         head_cnt = t_hp.signal_count + t_lm.signal_count;
     }
@@ -1031,10 +1066,17 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_tree_head_plan(uint32_t B, uint32_t S_dra
     const auto& t_hp = mme_.at("df2_hproj_" + ss);
 
     int nsob = 0;
-    const int s_fn = nsob++;
-    {
+    const bool env_no_lf8 = (std::getenv("G2E_Q4E_DF2_LAYER_FP8") && std::string(std::getenv("G2E_Q4E_DF2_LAYER_FP8")) == "0");
+    const bool layer_fp8_h = (B == 8u) && fp8_layer_fused_ && !env_no_lf8;
+    const bool skip_fn = !layer_fp8_h && isa_.count("q4e_df2_gconv_norm_bf16_gaudi2") != 0 &&
+                         !(std::getenv("G2E_Q4E_DF2_FUSED_GN") && std::string(std::getenv("G2E_Q4E_DF2_FUSED_GN")) == "0");
+    int s_fn = -1;
+    uint32_t c_fn = 0;
+    if (!skip_fn) {
+        s_fn = nsob++;
         const DirectTpcTensor t[] = {dtt(s_.h0, bf, {H, B}), dtt(W("norm"), bf, {H}), dtt(s_.xn, bf, {H, B})};
         P->add_tpc_grid(isa_.at("q4e_df2_norm_bf16_gaudi2"), t, seps, {B, 1, 1, 1, 1}, 0, B, -1, 0, s_fn, 0xa);
+        c_fn = B;
     }
     const uint64_t h_draft = s_.xn + uint64_t(row_off) * H * 2;
     const int s_head = nsob++;
@@ -1049,10 +1091,10 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_tree_head_plan(uint32_t B, uint32_t S_dra
             const DirectTpcTensor t[] = {
                 dtt(h_draft, bf, {H, S_draft}), dtt(s_.xq_f8, DType::F8, {H, S_draft}), dtt(s_.xq_sc, f32, {64, S_draft}),
             };
-            P->add_tpc_grid(isa_.at("q4e_row_quant_f8_gaudi2"), t, {}, {S_draft, 1, 1, 1, 1}, 0, S_draft, s_fn, B, s_hq, 0xa);
+            P->add_tpc_grid(isa_.at("q4e_row_quant_f8_gaudi2"), t, {}, {S_draft, 1, 1, 1, 1}, 0, S_draft, s_fn, c_fn, s_hq, 0xa);
         }
         const auto& t_lm_f8 = mme_.at(lm_f8_name);
-        P->add_mme(t_hp, h_draft, W("sel.hproj"), s_.h_proj, 0, s_fn, B, s_head);
+        P->add_mme(t_hp, h_draft, W("sel.hproj"), s_.h_proj, 0, s_fn, c_fn, s_head);
         if (use_f8s) {
             P->add_mme(t_lm_f8, s_.xq_f8, view_.lm_head_f8_q, logits_dev_.address(), 0, s_hq, S_draft, s_head);
             head_cnt = t_hp.signal_count + t_lm_f8.signal_count;
@@ -1072,7 +1114,7 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_tree_head_plan(uint32_t B, uint32_t S_dra
         }
     } else {
         const auto& t_lm = mme_.at("df2_lmhead_" + ss);
-        P->add_mme(t_hp, h_draft, W("sel.hproj"), s_.h_proj, 0, s_fn, B, s_head);
+        P->add_mme(t_hp, h_draft, W("sel.hproj"), s_.h_proj, 0, s_fn, c_fn, s_head);
         P->add_mme(t_lm, h_draft, lm_addr, logits_dev_.address(), 0, -1, 0, s_head);
         head_cnt = t_hp.signal_count + t_lm.signal_count;
     }
@@ -1705,11 +1747,12 @@ bool Qwen4ExpDFlash2::prepare_ingest_and_draft16_waves(uint64_t taps_dev_addr, u
         if (e && *e) return std::atoi(e);
         return has_tree16_ ? 7 : 2;
     }();
-    if (mode != 3 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11) return false;
+    if (mode != 3 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && mode != 12) return false;
 
     const uint32_t new_pos = pos0 + acc;
-    const uint32_t n_nodes = (mode == 7) ? 8u
-                           : (mode == 9) ? ((new_pos > 2048u) ? 16u : 8u)
+    const uint32_t n_nodes = (mode == 12) ? 6u
+                           : (mode == 7)  ? 8u
+                           : (mode == 9)  ? ((new_pos > 2048u) ? 16u : 8u)
                            : 16u;
     pass1_nodes_out = n_nodes;
 
@@ -2241,6 +2284,12 @@ void Qwen4ExpDFlash2::draft16(int32_t anchor_id, uint32_t pos, bool allow_tree, 
             out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             return;
         }
+        if (mode == 12) {
+            // Mode 12: Pure 1-Pass N=6 0Tr-FGCB-Tree (~1.52 ms draft + fast Verify6!)
+            run_tree_pass(8, 7, 1, 0, 7, true, false, b1.data(), anchor_id, pos, tcfg, rand_u_64, nullptr, &out, 6u);
+            out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            return;
+        }
         if (mode == 7) {
             // Mode 7: Pure 1-Pass N=8 0Tr-FGCB-Tree (~1.52 ms draft + fast Verify8!)
             run_tree_pass(8, 7, 1, 0, 7, true, false, b1.data(), anchor_id, pos, tcfg, rand_u_64, nullptr, &out, 8u);
@@ -2728,6 +2777,60 @@ void Qwen4ExpDFlash2::profile_draft(int32_t anchor_id, uint32_t pos) {
         };
         P.add_tpc_grid(isa_.at("q4e_df2_select_gaudi2"), t, {}, {1, 1, 1, 1, 1}, 0, 1, -1, 0, -1);
         P.prepare(); bench("  df2_select (1-TPC)", P, 1);
+    }
+    if (tree16_ready()) {
+        bench("df2_tree_head (16)", get_draft_tree_head_plan(B, S_draft, 1, 0, S_draft, true, false, 16u), 1);
+        if (fp8_ready_ && view_.fp8_ready && mme_.count("df2_lmhead_7_f8")) {
+            DirectPlan P(rt_);
+            P.add_mme(mme_.at("df2_lmhead_7_f8"), s_.xq_f8, view_.lm_head_f8_q, logits_dev_.address(), 0, -1, 0, -1);
+            P.prepare(); bench("  df2_lmhead_7_f8", P, 1);
+        }
+        if (isa_.count("q4e_df2_top16_part_f8s_gaudi2")) {
+            DirectPlan P(rt_);
+            const DirectTpcTensor t[] = {
+                dtt(logits_dev_.address(), DType::F32, {cfg_.vocab, S_draft}),
+                dtt(view_.lm_head_f8_snat, DType::F32, {cfg_.vocab}),
+                dtt(s_.xq_sc, DType::F32, {64, S_draft}),
+                dtt(s_.t16_val, DType::F32, {64, 3, S_draft}),
+                dtt(s_.t16_idx, DType::I32, {64, 3, S_draft}),
+                dtt(s_.t16_scr, DType::I32, {64, 3, S_draft}),
+            };
+            P.add_tpc_grid(isa_.at("q4e_df2_top16_part_f8s_gaudi2"), t, {}, {3 * S_draft, 1, 1, 1, 1}, 0, 21, -1, 0, -1);
+            P.prepare(); bench("  df2_top16_part_f8s", P, 1);
+        }
+        {
+            DirectPlan P(rt_);
+            const int32_t doff = 0;
+            const DirectTpcTensor t[] = {
+                dtt(s_.t16_val, DType::F32, {64, 3, S_draft}),
+                dtt(s_.t16_idx, DType::I32, {64, 3, S_draft}),
+                dtt(s_.h_proj, DType::BF16, {cfg_.selector_rank, S_draft}),
+                dtt(W("sel.succ"), DType::BF16, {cfg_.selector_rank, cfg_.vocab}),
+                dtt(s_.tree_cands, DType::I32, {64, S_draft}),
+                dtt(s_.tree_unary, DType::F32, {64, S_draft}),
+                dtt(s_.fused_succ, DType::BF16, {cfg_.selector_rank, 16u, S_draft}),
+            };
+            P.add_tpc_grid(isa_.at("q4e_df2_fuse_succ_gaudi2"), t, dsrf(doff), {S_draft, 1, 1, 1, 1}, 0, S_draft, -1, 0, -1);
+            P.prepare(); bench("  df2_fuse_succ (7T)", P, 1);
+        }
+        {
+            DirectPlan P(rt_);
+            const DirectTpcTensor t[] = {
+                dtt(s_.tree_cands, DType::I32, {64, S_draft}),
+                dtt(s_.tree_unary, DType::F32, {64, S_draft}),
+                dtt(s_.fused_succ, DType::BF16, {cfg_.selector_rank, 16u, S_draft}),
+                dtt(W("sel.pred"), DType::BF16, {cfg_.selector_rank, cfg_.vocab}),
+                dtt(ctrl_dev_.address() + kOffAnchor, DType::I32, {1}),
+                dtt(ctrl_dev_.address() + kOffTreeCfg, DType::F32, {4}),
+                dtt(ctrl_dev_.address() + kOffRandU, DType::F32, {64}),
+                dtt(ctrl_dev_.address() + kOffTreeMeta, DType::I32, {64}),
+                dtt(ctrl_dev_.address() + kOffTreeQ, DType::F32, {16, 16u}),
+                dtt(ctrl_dev_.address() + kOffTreeCands, DType::I32, {16, S_draft}),
+                dtt(s_.tree_scr, DType::F32, {64}),
+            };
+            P.add_tpc_grid(isa_.at("q4e_df2_tree16_gaudi2"), t, {}, {1, 1, 1, 1, 1}, 0, 1, -1, 0, -1);
+            P.prepare(); bench("  df2_tree16 (1-TPC)", P, 1);
+        }
     }
 }
 

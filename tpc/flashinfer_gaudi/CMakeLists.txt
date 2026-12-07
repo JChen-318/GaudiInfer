@@ -211,6 +211,7 @@ foreach(KERNEL
         q4e_df2_fuse_succ_gaudi2
         q4e_df2_gconv_bf16_gaudi2
         q4e_df2_gconv_f8s_bf16_gaudi2
+        q4e_df2_gconv_norm_bf16_gaudi2
         q4e_df2_gconv_q8_bf16_gaudi2
         q4e_df2_norm_bf16_gaudi2
         q4e_df2_norm_f8s_q8_bf16_gaudi2
@@ -353,24 +354,31 @@ foreach(KERNEL
         q4e_v16_hmoe_scatter_gaudi2
         q4e_v16_hmoe_swiglu_f8_gaudi2
         q4m_gdn_ba_v16_bf16_gaudi2
+        q4m_gdn_chunk16_solve_raw_gaudi2
         q4m_gdn_conv_f8s_bf16_gaudi2
         q4m_gdn_conv_prep_v16_f8s_gaudi2
         q4m_gdn_decay_x16_bf16_gaudi2
+        q4m_gdn_norm_sig_q8_f8s_gaudi2
+        q4m_gdn_ssm_raw_t1_gaudi2
         q4m_gdn_state_upd_bf16_gaudi2
         q4m_gdn_widen_vb_bf16_gaudi2
         q4m_hc_down_inj_f8_gaudi2
         q4m_hc_down_v16_f8_gaudi2
+        q4m_hc_fused_t1_gaudi2
         q4m_hc_inj_mt_bf16_gaudi2
         q4m_hc_inject_norm_f8s_q8_bf16_gaudi2
         q4m_hc_inject_norm_q8_bf16_gaudi2
         q4m_hc_mix_q8_shg_f8s_bf16_gaudi2
         q4m_hc_up_mix_f8_gaudi2
+        q4m_hc_up_mix_q8_t1_gaudi2
         q4m_moe_dn_f8b128_m12_gaudi2
         q4m_moe_dn_f8b128_m4_gaudi2
+        q4m_moe_dn_t1_gaudi2
         q4m_moe_fused_f8b128_gaudi2
         q4m_moe_plan256_gaudi2
         q4m_moe_up_f8b128_m12_gaudi2
         q4m_moe_up_f8b128_m4_gaudi2
+        q4m_moe_up_t1_gaudi2
         q4m_mtp_post_add_norm_q8_gaudi2
         q4m_mtp_pre_norm_q8_gaudi2
         q4m_pf_combine_hc_norm_bf16_gaudi2
@@ -395,6 +403,7 @@ foreach(KERNEL
         q4m_qsa_tk512_scatter_gaudi2
         q4m_route256_gaudi2
         q4m_route256_hist_gaudi2
+        q4m_route_moe_up_t1_gaudi2
         q4m_route_plan256_v16_gaudi2
         q4m_sh_act_f8s_q8_gaudi2
         row_quant_bf16_gaudi2

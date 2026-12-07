@@ -72,21 +72,29 @@ void main(tensor cands, tensor unary, tensor fused_succ, tensor pred_cb,
     const int64 ilanes = (int64)read_lane_id_4b_b();
 
     // Load cands[0..15, d] into SLM (defer all HBM scalar writes until after loop -> ZERO cache_flush() inside loop!)
+    #pragma loop_unroll(1)
     for (int d = 0; d < S_MAX; ++d) {
-        for (int k = 0; k < K; ++k) {
-            int5 cc = {k, d, 0, 0, 0};
-            t16_cands[d][k] = s_i32_ld_g((__global__ int*)gen_addr(cc, cands));
-        }
+        int5 cc = {0, d, 0, 0, 0};
+        __global__ int* cp = (__global__ int*)gen_addr(cc, cands);
+        #pragma loop_unroll(1)
+        for (int k = 0; k < K; ++k) t16_cands[d][k] = s_i32_ld_g_inc(&cp);
     }
+    #pragma loop_unroll(1)
     for (int i = 0; i < 16; ++i)
+        #pragma loop_unroll(1)
         for (int k = 0; k < K; ++k) t16_out_q[i][k] = 0.0f;
 
+    #pragma loop_unroll(1)
     for (int f = 0; f < MAX_F; ++f) t16_f_score[f] = -1.0f;
 
     int5 ac = {0, 0, 0, 0, 0};
     const int anc = s_i32_ld_g((__global__ int*)gen_addr(ac, anchor_id));
 
     t16_out_tok[0] = anc; t16_out_par[0] = -1; t16_out_dep[0] = 0; t16_out_rank[0] = 0;
+
+    int5 m0c = {31, 0, 0, 0, 0}, m1c = {63, 0, 0, 0, 0};
+    unsigned mag0 = (unsigned)s_i32_ld_g((__global__ int*)gen_addr(m0c, scr), SW_L0CD);
+    unsigned mag1 = (unsigned)s_i32_ld_g((__global__ int*)gen_addr(m1c, scr), SW_L0CD);
 
     int cur_tok = anc;
     int cur_dep = 0;
@@ -102,15 +110,23 @@ void main(tensor cands, tensor unary, tensor fused_succ, tensor pred_cb,
             const bfloat128 p0 = v_bf16_ld_tnsr_b(pc0, pred_cb, SW_L0CS);
             const bfloat128 p1 = v_bf16_ld_tnsr_b(pc1, pred_cb, SW_L0CS);
 
+            int5 f0a = {0, 0, cur_dep, 0, 0}, f0b = {128, 0, cur_dep, 0, 0};
+            int5 f1a = {0, 1, cur_dep, 0, 0}, f1b = {128, 1, cur_dep, 0, 0};
+            bfloat128 s0a = v_bf16_ld_tnsr_b(f0a, fused_succ);
+            bfloat128 s0b = v_bf16_ld_tnsr_b(f0b, fused_succ);
+            bfloat128 s1a = v_bf16_ld_tnsr_b(f1a, fused_succ);
+            bfloat128 s1b = v_bf16_ld_tnsr_b(f1b, fused_succ);
             float64 v_dot = 0.0f;
             #pragma loop_unroll(1)
             for (int k = 0; k < K; k += 2) {
-                int5 f0a = {0, k,     cur_dep, 0, 0}, f0b = {128, k,     cur_dep, 0, 0};
-                int5 f1a = {0, k + 1, cur_dep, 0, 0}, f1b = {128, k + 1, cur_dep, 0, 0};
-                const bfloat128 s0a = v_bf16_ld_tnsr_b(f0a, fused_succ);
-                const bfloat128 s0b = v_bf16_ld_tnsr_b(f0b, fused_succ);
-                const bfloat128 s1a = v_bf16_ld_tnsr_b(f1a, fused_succ);
-                const bfloat128 s1b = v_bf16_ld_tnsr_b(f1b, fused_succ);
+                bfloat128 n0a = s0a, n0b = s0b, n1a = s1a, n1b = s1b;
+                if (k + 2 < K) {
+                    f0a[1] = k + 2; f0b[1] = k + 2; f1a[1] = k + 3; f1b[1] = k + 3;
+                    n0a = v_bf16_ld_tnsr_b(f0a, fused_succ);
+                    n0b = v_bf16_ld_tnsr_b(f0b, fused_succ);
+                    n1a = v_bf16_ld_tnsr_b(f1a, fused_succ);
+                    n1b = v_bf16_ld_tnsr_b(f1b, fused_succ);
+                }
                 float128 a0 = {0}, a1 = {0};
                 a0 = v_bf16_mac_acc32_b(p0, s0a, a0, 0);
                 a1 = v_bf16_mac_acc32_b(p0, s1a, a1, 0);
@@ -120,6 +136,7 @@ void main(tensor cands, tensor unary, tensor fused_succ, tensor pred_cb,
                 const float64 d1 = row_sum(a1.v1 + a1.v2);
                 v_dot = v_f32_sel_eq_i32_b(ilanes, k,     d0, v_dot);
                 v_dot = v_f32_sel_eq_i32_b(ilanes, k + 1, d1, v_dot);
+                s0a = n0a; s0b = n0b; s1a = n1a; s1b = n1b;
             }
 
             // Compute exact softmax q_c[0..15] in VPU (LUT-free!) -> 1 SRAM store + cache_invalidate!
@@ -131,11 +148,10 @@ void main(tensor cands, tensor unary, tensor fused_succ, tensor pred_cb,
             const float64 v_ex = v_f32_sel_less_i32_b(ilanes, K, ink_exp(v_df), 0.0f);
             float64 v_q        = v_ex * ink_recip(row_sum(v_ex));
 
-            // Hardware-verified dual-sentinel (lane 31 + lane 63) VRF -> SRF handoff via 256B SRAM line + SW_L0CD!
-            // Zero dirty scalar L0D lines inside the loop -> ZERO cache_flush() calls (-200 us/draft)!
-            int5 m0c = {31, 0, 0, 0, 0}, m1c = {63, 0, 0, 0, 0};
-            const unsigned mag0 = ((unsigned)s_i32_ld_g((__global__ int*)gen_addr(m0c, scr), SW_L0CD)) ^ 0xA5A55A5Au;
-            const unsigned mag1 = ((unsigned)s_i32_ld_g((__global__ int*)gen_addr(m1c, scr), SW_L0CD)) ^ 0x5A5AA5A5u;
+            // Hardware-verified dual-sentinel (lane 31 + lane 63) VRF -> SRF handoff via 256B SRAM line!
+            // Zero dirty scalar L0D lines inside the loop -> ZERO cache_flush(); cached s_f32_ld_g_inc after cache_invalidate!
+            mag0 ^= 0xA5A55A5Au;
+            mag1 ^= 0x5A5AA5A5u;
             uint64 v_q_u = as_uint64(v_q);
             v_q_u = v_u32_sel_eq_u32_b((uint64)ilanes, (uint64)31u, (uint64)mag0, v_q_u);
             v_q_u = v_u32_sel_eq_u32_b((uint64)ilanes, (uint64)63u, (uint64)mag1, v_q_u);
@@ -150,9 +166,10 @@ void main(tensor cands, tensor unary, tensor fused_succ, tensor pred_cb,
             }
 
             float max_q = 0.0f;
+            __global__ float* qp = (__global__ float*)gen_addr(sc, scr);
+            #pragma loop_unroll(1)
             for (int k = 0; k < K; ++k) {
-                int5 kc = {k, 0, 0, 0, 0};
-                const float qv = s_f32_ld_g((__global__ float*)gen_addr(kc, scr), SW_L0CD);
+                const float qv = s_f32_ld_g_inc(&qp);
                 t16_qc[k] = qv;
                 t16_rem[k] = qv;
                 t16_out_q[step][k] = qv;
@@ -163,6 +180,7 @@ void main(tensor cands, tensor unary, tensor fused_succ, tensor pred_cb,
             float rem_sum = 1.0f;
             float prev_sc = 1.0e9f;
             float p0_val  = 0.0f;
+            #pragma loop_unroll(1)
             for (int r = 0; r < m_top; ++r) {
                 int idx_r = 0;
                 if (sample_mode) {
@@ -170,6 +188,7 @@ void main(tensor cands, tensor unary, tensor fused_succ, tensor pred_cb,
                     const float u_r = s_f32_ld_g((__global__ float*)gen_addr(rc, rand_u)) * rem_sum;
                     float cdf = 0.0f;
                     int found = 0;
+                    #pragma loop_unroll(1)
                     for (int k = 0; k < K; ++k) {
                         const float qk = t16_rem[k];
                         cdf += qk;
@@ -180,12 +199,14 @@ void main(tensor cands, tensor unary, tensor fused_succ, tensor pred_cb,
                     }
                     if (!found) {
                         float bv = -1.0f;
+                        #pragma loop_unroll(1)
                         for (int k = 0; k < K; ++k) {
                             if (t16_rem[k] > bv) { bv = t16_rem[k]; idx_r = k; }
                         }
                     }
                 } else {
                     float bv = -1.0f;
+                    #pragma loop_unroll(1)
                     for (int k = 0; k < K; ++k) {
                         if (t16_rem[k] > bv) { bv = t16_rem[k]; idx_r = k; }
                     }
@@ -226,11 +247,14 @@ void main(tensor cands, tensor unary, tensor fused_succ, tensor pred_cb,
             }
         }
 
-        // 3. Pop globally highest-scoring frontier node as next tree node
+        // 3. Pop globally highest-scoring frontier node as next tree node (only scan live prefix!)
         if (step < N_NODES - 1) {
             int best_f = 0;
             float best_sc = -2.0f;
-            for (int f = 0; f < MAX_F; ++f) {
+            int f_lim = (step + 1) * m_top;
+            if (f_lim > MAX_F) f_lim = MAX_F;
+            #pragma loop_unroll(1)
+            for (int f = 0; f < f_lim; ++f) {
                 const float sf = t16_f_score[f];
                 if (sf > best_sc) {
                     best_sc = sf;
@@ -253,18 +277,23 @@ void main(tensor cands, tensor unary, tensor fused_succ, tensor pred_cb,
     }
 
     // Write all HBM outputs in ONE batch at the end (1 single cache_flush()!)
+    #pragma loop_unroll(1)
     for (int d = 0; d < S_MAX; ++d) {
+        #pragma loop_unroll(1)
         for (int k = 0; k < K; ++k) {
             int5 cc = {k, d, 0, 0, 0};
             s_i32_st_g((__global__ int*)gen_addr(cc, out_cands), t16_cands[d][k]);
         }
     }
+    #pragma loop_unroll(1)
     for (int i = 0; i < N_NODES; ++i) {
+        #pragma loop_unroll(1)
         for (int k = 0; k < K; ++k) {
             int5 qc = {k, i, 0, 0, 0};
             s_f32_st_g((__global__ float*)gen_addr(qc, out_q), t16_out_q[i][k]);
         }
     }
+    #pragma loop_unroll(1)
     for (int i = 0; i < N_NODES; ++i) {
         int5 c0 = {i,      0, 0, 0, 0}; s_i32_st_g((__global__ int*)gen_addr(c0, out_meta), t16_out_tok[i]);
         int5 c1 = {16 + i, 0, 0, 0, 0}; s_i32_st_g((__global__ int*)gen_addr(c1, out_meta), t16_out_par[i]);

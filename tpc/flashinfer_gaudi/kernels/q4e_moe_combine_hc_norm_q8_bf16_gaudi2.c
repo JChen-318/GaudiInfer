@@ -88,13 +88,22 @@ void main(tensor ys, tensor rw, tensor sh_dn, tensor sh_gate, tensor h, tensor i
             int5 rc = {j, t, 0, 0, 0};
             rw_s[j] = s_f32_ld_g((__global__ float*)gen_addr(rc, rw));
         }
+        // Vectorize sh_gate + all 4 inj_raw sigmoids into ONE single ink_sigmoid call (-5 KiB .text -> fits in 16 KiB I-Cache!)
+        const int64 ilanes = (int64)read_lane_id_4b_b();
         int5 sgc = {0, t, 0, 0, 0};
-        const float sh_g_raw = (float)s_bf16_ld_g((__global__ bf16*)gen_addr(sgc, sh_gate));
-        const float64 sgv = mcnq_bf16r(ink_sigmoid((float64)sh_g_raw));
+        float64 sig_in = (float64)(float)s_bf16_ld_g((__global__ bf16*)gen_addr(sgc, sh_gate));
+        #pragma loop_unroll(1)
         for (int g = 0; g < 4; ++g) {
             int5 ic = {g, t, 0, 0, 0};
             const float raw = (float)s_bf16_ld_g((__global__ bf16*)gen_addr(ic, inj_raw));
-            const float64 iv = 2.0f * ink_sigmoid((float64)(raw * 0.25f));
+            sig_in = v_f32_sel_eq_i32_b(ilanes, g + 1, (float64)(raw * 0.25f), sig_in);
+        }
+        const float64 sig_all = ink_sigmoid(sig_in);
+        const float64 sgv = mcnq_bf16r(v_broadcast_element_f32(sig_all, 0));
+        const float64 inj_2 = 2.0f * sig_all;
+        #pragma loop_unroll(1)
+        for (int g = 0; g < 4; ++g) {
+            const float64 iv = v_broadcast_element_f32(inj_2, g + 1);
             float64_pair_t ip = {iv, iv};
             inj_b[g] = v_convert_f32_to_bf16_all_b(ip);
         }

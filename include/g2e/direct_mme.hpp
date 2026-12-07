@@ -144,6 +144,10 @@ public:
     // Execute a sequence of prepared DirectPlans back-to-back on-device via SM2 SOB -> Scheduler ARC FENCE_WAIT
     // chaining (eliminates inter-plan host submit/wait_fence round-trips). Returns total elapsed us.
     double run_chain(std::span<DirectPlan* const> plans);
+    // Hardware-chained [optional PDMA H2D] -> [DirectPlan chain] -> [optional PDMA D2H] in ONE host wait!
+    double run_chain_io(std::span<DirectPlan* const> plans,
+                        const void* h2d_host, uint64_t h2d_dev, size_t h2d_bytes,
+                        uint64_t d2h_dev, void* d2h_host, size_t d2h_bytes);
     // Non-blocking submit + wait for double-buffered chain pipelining (requires plans fit in <= 1 chunk when pipelining).
     uint32_t submit_chain(std::span<DirectPlan* const> plans);
     void wait_chain(uint32_t in_flight);
@@ -216,6 +220,7 @@ public:
     // Before the first stage: lane 1 or 2 gives the plan one half of the private SOBs / monitors (at most 64 SOBs,
     // 24 waiting MME stages, 27 waiting TPC stages), so a lane-1 and a lane-2 plan can run at the same time.
     void set_lane(uint32_t lane);
+    uint32_t lane() const;
     // Stages so far (consecutive MME stages without a wait form one stage).
     size_t stage_count() const;
     // MME descriptors per engine in one ECB chunk (default 9, the most that fit)

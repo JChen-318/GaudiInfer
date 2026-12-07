@@ -337,6 +337,14 @@ private:
                 q4m->direct()->verify_block(4u, std::span<const int32_t>(blk.data(), 4u), pos4, {}, false, nullptr, &am4);
                 q4m->direct()->commit_verify(1, pth, std::span<const int32_t>(blk.data(), 1));
             }
+            if (q4m_use_mtp && q4m->direct()->verify_ready(6u)) {
+                const uint32_t p6 = q4m->position();
+                std::array<std::array<int32_t, 3>, 6> pos6{};
+                for (int k = 0; k < 6; ++k) pos6[size_t(k)] = {int32_t(p6 + k), int32_t(p6 + k), int32_t(p6 + k)};
+                std::vector<int32_t> am6;
+                q4m->direct()->verify_block(6u, std::span<const int32_t>(blk.data(), 6u), pos6, {}, false, nullptr, &am6);
+                q4m->direct()->commit_verify(1, pth, std::span<const int32_t>(blk.data(), 1));
+            }
             if (q4m->dflash2()->draft16_ready()) {
                 if (!nd.done) q4m->dflash2()->draft16(ids.back(), q4m->position(), true, d16);
                 if (d16.count == 16u) {
@@ -1305,6 +1313,18 @@ private:
         int32_t nt = 0;
         if (sp.greedy()) {
             nt = q4m->forward_argmax(std::span<const int32_t>(&st.pending_tok, 1));
+        } else if (sp.top_k > 0 && sp.top_k <= 64 && q4m->direct() && q4m->direct()->ready()) {
+            const int32_t p = int32_t(int64_t(pos) + q4m->mrope_delta());
+            Qwen4MoeDirect::TopK64Part tk;
+            q4m->direct()->step(st.pending_tok, {p, p, p}, false, nullptr, nullptr, &tk);
+            const size_t Voc = q4m->config().vocab;
+            thread_local std::vector<float> q4m_t1_lrow;
+            auto dist = build_target_dist_topk64(tk, Voc, sp, [&](float xsc) -> const float* {
+                if (q4m_t1_lrow.size() != Voc) q4m_t1_lrow.resize(Voc);
+                q4m->direct()->download_t1_raw_logits_rescaled(xsc, q4m_t1_lrow.data());
+                return q4m_t1_lrow.data();
+            });
+            nt = draw_dist(dist, st.rng);
         } else {
             const auto lg = q4m->forward(std::span<const int32_t>(&st.pending_tok, 1), true);
             nt = sample_logits(lg, sp, st.rng);

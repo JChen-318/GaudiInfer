@@ -1456,6 +1456,8 @@ void DirectPlan::set_lane(uint32_t lane) {
     }
 }
 
+uint32_t DirectPlan::lane() const { return impl_->lane; }
+
 size_t DirectPlan::stage_count() const { return impl_->stages.size(); }
 
 void DirectPlan::set_mme_chunk_limit(uint32_t n) {
@@ -2228,6 +2230,91 @@ double DirectRuntime::run_chain(std::span<DirectPlan* const> plans) {
         }
     }
     if (in_flight > 0) s.wait_fence(in_flight);
+    return now_us() - t0;
+}
+
+double DirectRuntime::run_chain_io(std::span<DirectPlan* const> plans,
+                                   const void* h2d_host, uint64_t h2d_dev, size_t h2d_bytes,
+                                   uint64_t d2h_dev, void* d2h_host, size_t d2h_bytes) {
+    auto& s = *impl_;
+    if (plans.empty()) return 0.0;
+    if (!s.chain_enabled || plans.size() == 1) {
+        if (h2d_bytes > 0) pdma_h2d_sync(h2d_host, h2d_dev, h2d_bytes);
+        const double tot = run_chain(plans);
+        if (d2h_bytes > 0) pdma_d2h_sync(d2h_dev, d2h_host, d2h_bytes);
+        return tot;
+    }
+    bool any_dirty = false;
+    for (DirectPlan* pl : plans) {
+        if (!pl) continue;
+        if (!pl->impl().prepared) pl->prepare();
+        if (pl->impl().any_dirty) any_dirty = true;
+    }
+    if (any_dirty) flush_patches(plans);
+
+    std::vector<DirectPlan*> active;
+    active.reserve(plans.size());
+    for (DirectPlan* pl : plans)
+        if (pl) active.push_back(pl);
+    if (active.empty()) return 0.0;
+
+    const size_t max_io = std::max(h2d_bytes, d2h_bytes);
+    if (max_io > 0) s.ensure_pdma_buf(max_io);
+    if (h2d_bytes > 0) std::memcpy(s.pdma_host, h2d_host, h2d_bytes);
+
+    constexpr uint32_t kChunkBudget = 20480u;
+    const uint64_t base = mmDCORE2_SYNC_MNGR_OBJS_BASE;
+    const bool has_d2h = (d2h_bytes > 0);
+    const double t0 = now_us();
+    uint32_t in_flight = 0;
+    s.begin();
+    uint32_t chunk_start_pi = s.pi;
+
+    // Hardware-chained H2D before Plan 0 (0 host round-trip!)
+    if (h2d_bytes > 0) {
+        s.lbw(base + s.chain_sob * 4, 0);
+        s.arm_only(s.chain_mon_fence, s.chain_sob, 1);
+        s.emit_pdma_1(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, s.pdma_dev, h2d_dev, uint32_t(h2d_bytes), s.chain_sob);
+        s.fence_wait(Impl::kChainFenceId, 1);
+    }
+
+    for (size_t i = 0; i < active.size(); ++i) {
+        auto& p = active[i]->impl();
+        const bool is_final = (i + 1 == active.size());
+        const uint32_t cur_chunk = s.pi - chunk_start_pi;
+        const uint32_t need_this = est_plan_cmd_bytes(p);
+        const uint32_t need_next = is_final ? 0u : est_plan_cmd_bytes(active[i + 1]->impl());
+        const uint32_t d2h_pad = (has_d2h && i + 2 == active.size()) ? 128u : 0u;
+        const bool is_chunk_end = !is_final && (cur_chunk + need_this + need_next + d2h_pad > kChunkBudget);
+
+        std::array<uint32_t, 64> skip_sig;
+        const uint32_t eff_host = p.host_credits - compute_skip_sig(p, skip_sig);
+        s.lbw(base + s.chain_sob * 4, 0);
+        const uint32_t cmon = is_final
+            ? (has_d2h ? s.chain_mon_fence : s.chain_mon_host)
+            : (is_chunk_end ? s.chain_mon_both : s.chain_mon_fence);
+        s.arm_only(cmon, s.chain_sob, eff_host);
+        emit_plan_stages(s, p, skip_sig);
+        if (!is_final || has_d2h) s.fence_wait(Impl::kChainFenceId, 1);
+        if (is_final && has_d2h) {
+            s.emit_pdma_1(SCAL_PDMA_RX_GROUP, PDMA_DIR_DEV2HOST, d2h_dev, s.pdma_dev, uint32_t(d2h_bytes), s.host_sob);
+        }
+
+        if (is_final || is_chunk_end) {
+            s.submit();
+            ++in_flight;
+            if (!is_final) {
+                s.begin();
+                chunk_start_pi = s.pi;
+                if (in_flight >= 2) {
+                    s.wait_fence(1);
+                    --in_flight;
+                }
+            }
+        }
+    }
+    if (in_flight > 0) s.wait_fence(in_flight);
+    if (has_d2h) std::memcpy(d2h_host, s.pdma_host, d2h_bytes);
     return now_us() - t0;
 }
 
