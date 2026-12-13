@@ -229,7 +229,7 @@ Qwen4MoeDirect::Qwen4MoeDirect(Qwen4Moe& m) : m_(m) {
     const uint64_t NH = c.heads, KV = c.kv_heads, D = c.head_dim;
     const uint64_t F = c.moe_inter, J = c.topk, E = c.experts;
     const uint64_t SEL_S = 2176;
-    const uint64_t MAX_NB = std::max<uint64_t>(1024, m_.max_ctx_ / c.indexer_compress);
+    const uint64_t MAX_NB = std::max<uint64_t>(1024, m_.blk_cap(m_.max_ctx_));
 
     uint64_t at = 0;
     auto take = [&](uint64_t bytes) {
@@ -1003,8 +1003,8 @@ uint32_t Qwen4MoeDirect::dense_bucket(uint32_t rows) const {
 
 uint32_t Qwen4MoeDirect::block_bucket(uint32_t nb) const {
     for (uint32_t b : {1024u, 2048u, 4096u, 8192u, 16384u, 32768u, 65536u, 131072u, 196608u, 262144u})
-        if (nb <= b) return std::min(b, m_.cap_ / m_.cfg_.indexer_compress);
-    return m_.cap_ / m_.cfg_.indexer_compress;
+        if (nb <= b) return std::min(b, m_.blk_cap(m_.cap_));
+    return m_.blk_cap(m_.cap_);
 }
 
 // --------------------------------------------------------------------------------------------------------- T=1 Helpers
@@ -1554,7 +1554,7 @@ DirectPlan& Qwen4MoeDirect::get_qsa_attn_plan(uint32_t slot, uint32_t L, int sid
     const uint32_t QKV_W = NH * 2 * D + 2 * KV * D;
     const uint32_t IDX_W = (INH + 1) * ID;
     const uint32_t cap = m_.cap_;
-    const uint32_t cap_blk = cap / c.indexer_compress;
+    const uint32_t cap_blk = m_.blk_cap(cap);
     auto W = [&](const char* part) { return weight_addr(Lw(L, part)); };
     const uint64_t c_rows = ctrl_dev_.address() + kOffRows;
     const uint64_t c_pos0 = ctrl_dev_.address() + kOffPos0;

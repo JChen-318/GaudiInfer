@@ -189,7 +189,7 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
     const uint32_t NH = c.heads, KV = c.kv_heads, D = c.head_dim, G = NH / KV;
     const uint32_t ID = c.indexer_dim, INH = c.indexer_heads;
     const uint32_t QKV_W = NH * 2 * D + 2 * KV * D, IDX_W = (INH + 1) * ID, Nq = QKV_W + IDX_W;
-    const uint32_t cap = m_.cap_, cap_blk = cap / c.indexer_compress;
+    const uint32_t cap = m_.cap_, cap_blk = m_.blk_cap(cap);
     const uint64_t kc_addr = m_.mtp_k_cache_.address(), vc_addr = m_.mtp_v_cache_.address();
     const uint64_t q_stride = uint64_t(G) * D * 2;
     auto W = [&](const std::string& nm) { return weight_addr(nm); };
@@ -903,7 +903,7 @@ DirectPlan& Qwen4MoeDirect::get_mtp_kv_only_plan(uint32_t T, uint32_t lane) {
     const uint32_t NH = c.heads, KV = c.kv_heads, D = c.head_dim;
     const uint32_t ID = c.indexer_dim, INH = c.indexer_heads;
     const uint32_t QKV_W = NH * 2 * D + 2 * KV * D, IDX_W = (INH + 1) * ID, Nq = QKV_W + IDX_W;
-    const uint32_t cap = m_.cap_, cap_blk = cap / c.indexer_compress;
+    const uint32_t cap = m_.cap_, cap_blk = m_.blk_cap(cap);
     auto W = [&](const std::string& nm) { return weight_addr(nm); };
     const auto bf = DType::BF16, f32 = DType::F32, i32 = DType::I32, f8 = DType::F8;
     const auto seps = msrf(c.eps);

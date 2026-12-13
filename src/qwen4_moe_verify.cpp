@@ -261,7 +261,7 @@ void Qwen4MoeDirect::init_verify() {
     }
 
     // Persistent HBM buffers for Verify lazy commit + logits + DFlash2 taps + MTP hc_last
-    const uint64_t max_nb = std::max<uint64_t>(1024, m_.max_ctx_ / c.indexer_compress);
+    const uint64_t max_nb = std::max<uint64_t>(1024, m_.blk_cap(m_.max_ctx_));
     const uint64_t QKV_W = NH * 2 * D + 2 * KV * D;
     const uint64_t IDX_W = (c.indexer_heads + 1) * c.indexer_dim;
     v_ctrl_dev_    = DeviceBuffer(m_.dev_, al256v(kVCtrlBytes));
@@ -1433,7 +1433,7 @@ void Qwen4MoeDirect::append_v_commit_plans(std::vector<DirectPlan*>& chain, uint
     const uint32_t NH = c.heads, KV = c.kv_heads, D = c.head_dim;
     const uint32_t ID = c.indexer_dim, INH = c.indexer_heads;
     const uint32_t QKV_W = NH * 2 * D + 2 * KV * D, IDX_W = (INH + 1) * ID;
-    const uint32_t cap = m_.cap_, cap_blk = cap / c.indexer_compress;
+    const uint32_t cap = m_.cap_, cap_blk = m_.blk_cap(cap);
     const uint64_t c_acc  = v_ctrl_dev_.address() + kVOffAcc;
     const uint64_t c_path = v_ctrl_dev_.address() + kVOffPath;
     const uint64_t c_pos0 = v_ctrl_dev_.address() + kVOffPos0;

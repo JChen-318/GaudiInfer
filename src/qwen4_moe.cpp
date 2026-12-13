@@ -277,7 +277,7 @@ void Qwen4Moe::alloc_seq_states(Seq& s, uint32_t cap) {
         if (cap > 0) {
             s.k_cache[qi]   = DeviceBuffer(dev_, KV * cap * D * 2);
             s.v_cache[qi]   = DeviceBuffer(dev_, KV * cap * D * 2);
-            s.idx_blk_k[qi] = DeviceBuffer(dev_, uint64_t(cap / cfg_.indexer_compress) * ID * 2);
+            s.idx_blk_k[qi] = DeviceBuffer(dev_, uint64_t(blk_cap(cap)) * ID * 2);
         }
         for (int side = 0; side < 2; ++side) {
             s.idx_tail_k[side][qi]  = DeviceBuffer(dev_, uint64_t(cfg_.indexer_compress) * ID * 2);
@@ -305,7 +305,7 @@ void Qwen4Moe::alloc_seq_states(Seq& s, uint32_t cap) {
         if (cap > 0) {
             s.mtp_k_cache   = DeviceBuffer(dev_, KV * cap * D * 2);
             s.mtp_v_cache   = DeviceBuffer(dev_, KV * cap * D * 2);
-            s.mtp_idx_blk_k = DeviceBuffer(dev_, uint64_t(cap / cfg_.indexer_compress) * ID * 2);
+            s.mtp_idx_blk_k = DeviceBuffer(dev_, uint64_t(blk_cap(cap)) * ID * 2);
         }
         for (int side = 0; side < 2; ++side) {
             s.mtp_idx_tail_k[side]  = DeviceBuffer(dev_, uint64_t(cfg_.indexer_compress) * ID * 2);
@@ -391,10 +391,18 @@ uint32_t Qwen4Moe::round_capacity(uint32_t rows) const {
     return max_ctx_;
 }
 
+// The sparse-attention indexer scores more than 65536 blocks in chunks of 65536, so past that the block-key buffers
+// are rounded up to whole chunks; the blocks beyond the sequence are masked by position.
+// (384000 tokens = 96000 blocks -> 131072; the KV caches keep `cap` rows.)
+uint32_t Qwen4Moe::blk_cap(uint32_t cap) const {
+    const uint32_t nb = cap / cfg_.indexer_compress;
+    return nb <= 65536u ? nb : (nb + 65535u) / 65536u * 65536u;
+}
+
 uint64_t Qwen4Moe::kv_bytes_for(uint32_t capacity) const {
     const uint64_t nq = uint64_t(n_qsa_) + (cfg_.has_mtp ? 1ull : 0ull);
     const uint64_t kv = nq * 2 * cfg_.kv_heads * capacity * cfg_.head_dim * 2;
-    const uint64_t ik = nq * (capacity / cfg_.indexer_compress) * cfg_.indexer_dim * 2;
+    const uint64_t ik = nq * blk_cap(capacity) * cfg_.indexer_dim * 2;
     return kv + ik;
 }
 
@@ -447,7 +455,7 @@ void Qwen4Moe::set_capacity(uint32_t capacity) {
         }
         DeviceBuffer nk(dev_, KV * capacity * D * 2);
         DeviceBuffer nv(dev_, KV * capacity * D * 2);
-        DeviceBuffer ni(dev_, uint64_t(capacity / cfg_.indexer_compress) * ID * 2);
+        DeviceBuffer ni(dev_, uint64_t(blk_cap(capacity)) * ID * 2);
         stream_.zero(nk, 0, nk.size());
         stream_.zero(nv, 0, nv.size());
         stream_.zero(ni, 0, ni.size());
@@ -1243,7 +1251,7 @@ Recipe& Qwen4Moe::qsa_pre_recipe(uint32_t T, bool fp8, bool hn_pre, bool skip_q,
     const uint64_t H = cfg_.hidden, HC_H = cfg_.hc_hidden(), NH = cfg_.heads, KV = cfg_.kv_heads, D = cfg_.head_dim;
     const uint64_t ID = cfg_.indexer_dim, INH = cfg_.indexer_heads, R2 = cfg_.rotary_dim / 2;
     const uint64_t QKV_W = NH * 2 * D + 2 * KV * D, IDX_W = (INH + 1) * ID;
-    const uint64_t CAP_BLK = cap_ / cfg_.indexer_compress;
+    const uint64_t CAP_BLK = blk_cap(cap_);
 
     TensorId x_a = kNoTensor, x_f8 = kNoTensor, x_sc = kNoTensor;
     if (do_ahc_pre) {
@@ -1792,8 +1800,8 @@ uint32_t Qwen4Moe::dense_bucket(uint32_t rows) const {
 
 uint32_t Qwen4Moe::block_bucket(uint32_t nb) const {
     for (uint32_t b : {1024u, 2048u, 4096u, 8192u, 16384u, 32768u, 65536u, 98304u, 131072u, 163840u, 196608u, 229376u, 262144u})
-        if (nb <= b) return std::min(b, cap_ / cfg_.indexer_compress);
-    return cap_ / cfg_.indexer_compress;
+        if (nb <= b) return std::min(b, blk_cap(cap_));
+    return blk_cap(cap_);
 }
 
 void Qwen4Moe::spin_sync_stream() const {

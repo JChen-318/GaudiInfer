@@ -79,6 +79,8 @@ public:
     uint32_t capacity() const { return cap_; }
     void set_capacity(uint32_t capacity);
     uint32_t round_capacity(uint32_t rows) const;
+    // Indexer block capacity for a KV capacity of `cap` tokens (rounded up to 65536-block chunks past 65536).
+    uint32_t blk_cap(uint32_t cap) const;
     uint64_t kv_bytes_for(uint32_t capacity) const;
     uint64_t slot_kv(uint32_t slot) const;
     uint64_t kv_total() const;
