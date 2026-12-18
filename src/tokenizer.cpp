@@ -38,12 +38,86 @@ size_t utf8_len(unsigned char c) {
     if ((c >> 3) == 0x1E) return 4;
     return 1;
 }
+std::string b64_decode(const std::string& in) {
+    static const auto dec = [] {
+        std::array<int8_t, 256> t;
+        t.fill(-1);
+        for (int i = 0; i < 26; ++i) { t['A' + i] = int8_t(i); t['a' + i] = int8_t(26 + i); }
+        for (int i = 0; i < 10; ++i) t['0' + i] = int8_t(52 + i);
+        t['+'] = 62; t['/'] = 63;
+        return t;
+    }();
+    std::string out;
+    out.reserve(in.size() * 3 / 4);
+    uint32_t val = 0;
+    int bits = -8;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        const int8_t d = dec[c];
+        if (d < 0) continue;
+        val = (val << 6) | uint32_t(d);
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(char((val >> bits) & 0xFFu));
+            bits -= 8;
+        }
+    }
+    return out;
+}
 }  // namespace
 
 Tokenizer::Tokenizer(const std::string& path) {
     std::ifstream f(path);
     if (!f) throw std::runtime_error("tokenizer: cannot open " + path);
     const auto j = nlohmann::json::parse(f);
+    added_first_.fill(false);
+
+    // Mistral Tekken (tekken.json): tiktoken-style raw-byte BPE + special_tokens array
+    if (j.contains("config") && j.contains("vocab") && j.at("vocab").is_array()) {
+        tekken_ = true;
+        const auto& cfg = j.at("config");
+        tekken_offset_ = cfg.value("default_num_special_tokens", 1000);
+        const int32_t vocab_total = cfg.value("default_vocab_size", 0);
+        int32_t max_id = vocab_total - 1;
+        if (j.contains("special_tokens")) {
+            for (const auto& sp : j.at("special_tokens"))
+                max_id = std::max(max_id, sp.at("rank").get<int32_t>());
+        }
+        for (const auto& v : j.at("vocab"))
+            max_id = std::max(max_id, tekken_offset_ + v.at("rank").get<int32_t>());
+        bytes_.assign(size_t(max_id) + 1, std::string());
+        special_.assign(size_t(max_id) + 1, false);
+        ranks_.reserve(j.at("vocab").size() * 2);
+        for (const auto& v : j.at("vocab")) {
+            const int32_t r = v.at("rank").get<int32_t>();
+            const int32_t id = tekken_offset_ + r;
+            if (vocab_total > 0 && id >= vocab_total) continue;
+            std::string raw = b64_decode(v.at("token_bytes").get<std::string>());
+            bytes_[size_t(id)] = raw;
+            ranks_.emplace(std::move(raw), r);
+        }
+        if (j.contains("special_tokens")) {
+            for (const auto& sp : j.at("special_tokens")) {
+                const int32_t id = sp.at("rank").get<int32_t>();
+                const std::string s = sp.value("token_str", std::string());
+                const bool ctrl = sp.value("is_control", true);
+                bytes_[size_t(id)] = s;
+                bool is_sp = ctrl;
+                // Keep structural reasoning/tool tags visible when skip_special_tokens=true
+                if (s == "[THINK]" || s == "[/THINK]" || s == "[TOOL_CALLS]" || s == "[ARGS]" || s == "[CALL_ID]")
+                    is_sp = false;
+                special_[size_t(id)] = is_sp;
+                if (!s.empty()) {
+                    added_.push_back({s, id});
+                    added_first_[static_cast<unsigned char>(s[0])] = true;
+                }
+            }
+        }
+        std::sort(added_.begin(), added_.end(), [](const auto& x, const auto& y) { return x.first.size() > y.first.size(); });
+        regex_ = cfg.at("pattern").get<std::string>();
+        return;
+    }
+
     const auto& model = j.at("model");
     if (model.at("type") != "BPE") throw std::runtime_error("tokenizer: only BPE models are supported");
     int32_t max_id = -1;
@@ -81,6 +155,7 @@ Tokenizer::Tokenizer(const std::string& path) {
             is_sp = false;
         special_[size_t(id)] = is_sp;
         added_.push_back({content, id});
+        if (!content.empty()) added_first_[static_cast<unsigned char>(content[0])] = true;
     }
     std::sort(added_.begin(), added_.end(), [](const auto& x, const auto& y) { return x.first.size() > y.first.size(); });
     // pre-tokenizer: the Split regex of the Sequence (ByteLevel itself does not split here: use_regex false)
@@ -102,11 +177,57 @@ Tokenizer::Tokenizer(const std::string& path) {
 int32_t Tokenizer::token_id(const std::string& text) const {
     for (const auto& [content, id] : added_)
         if (content == text) return id;
+    if (tekken_) {
+        const auto it = ranks_.find(text);
+        return it == ranks_.end() ? -1 : (tekken_offset_ + it->second);
+    }
     // a plain token: its byte-level spelling
     std::string spelled;
     for (unsigned char c : text) spelled += unicode_byte_to_utf8(c);
     const auto it = vocab_.find(spelled);
     return it == vocab_.end() ? -1 : it->second;
+}
+
+void Tokenizer::bpe_tekken(const std::string& raw_word, std::vector<int32_t>& out) const {
+    if (raw_word.empty()) return;
+    if (const auto it = ranks_.find(raw_word); it != ranks_.end()) {
+        out.push_back(tekken_offset_ + it->second);
+        return;
+    }
+    {
+        std::lock_guard lock(cache_mutex_);
+        if (auto it = cache_.find(raw_word); it != cache_.end()) {
+            out.insert(out.end(), it->second.begin(), it->second.end());
+            return;
+        }
+    }
+    // Standard tiktoken byte-pair merge: repeatedly merge the adjacent pair with minimum vocab rank.
+    std::vector<size_t> parts(raw_word.size() + 1);
+    for (size_t i = 0; i <= raw_word.size(); ++i) parts[i] = i;
+    while (parts.size() > 2) {
+        int32_t best_rank = INT_MAX;
+        size_t best_idx = SIZE_MAX;
+        for (size_t i = 0; i + 2 < parts.size(); ++i) {
+            const auto it = ranks_.find(raw_word.substr(parts[i], parts[i + 2] - parts[i]));
+            if (it != ranks_.end() && it->second < best_rank) {
+                best_rank = it->second;
+                best_idx = i;
+            }
+        }
+        if (best_idx == SIZE_MAX) break;
+        parts.erase(parts.begin() + long(best_idx + 1));
+    }
+    std::vector<int32_t> ids;
+    ids.reserve(parts.size() - 1);
+    for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        const auto it = ranks_.find(raw_word.substr(parts[i], parts[i + 1] - parts[i]));
+        if (it == ranks_.end()) throw std::runtime_error("tokenizer(tekken): unknown byte piece");
+        ids.push_back(tekken_offset_ + it->second);
+    }
+    out.insert(out.end(), ids.begin(), ids.end());
+    std::lock_guard lock(cache_mutex_);
+    if (cache_.size() > 200000) cache_.clear();
+    cache_.emplace(raw_word, std::move(ids));
 }
 
 void Tokenizer::bpe(const std::string& word, std::vector<int32_t>& out) const {
@@ -178,7 +299,11 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool parse_speci
     std::vector<int32_t> out;
     auto plain = [&](const std::string& piece) {
         if (piece.empty()) return;
-        for (const auto& word : unicode_regex_split(piece, {regex_}, true)) bpe(word, out);
+        if (tekken_) {
+            for (const auto& word : unicode_regex_split(piece, {regex_}, false)) bpe_tekken(word, out);
+        } else {
+            for (const auto& word : unicode_regex_split(piece, {regex_}, true)) bpe(word, out);
+        }
     };
     if (!parse_special) {
         plain(text);
@@ -187,7 +312,7 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool parse_speci
     size_t start = 0, i = 0;
     while (i < text.size()) {
         bool matched = false;
-        if (text[i] == '<') {  // every added token of these vocabularies starts with '<'
+        if (added_first_[static_cast<unsigned char>(text[i])]) {
             for (const auto& [content, id] : added_) {
                 if (text.compare(i, content.size(), content) == 0) {
                     plain(text.substr(start, i - start));

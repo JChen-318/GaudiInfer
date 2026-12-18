@@ -17,6 +17,7 @@ set(TPC_DIRECT_QWEN4_MOE)
 set(TPC_DIRECT_QWEN4_EXP)
 set(TPC_DIRECT_INKLING)
 set(TPC_DIRECT_H3)
+set(TPC_DIRECT_MISTRAL5)
 set(WY_EXTRA "" CACHE STRING "extra tpc-clang flags for experiments")
 separate_arguments(WY_EXTRA)
 foreach(KERNEL
@@ -191,6 +192,74 @@ foreach(KERNEL
         ink_vmoe_up_mxf8_gaudi2
         ink_vmoe_up_nvf4_gaudi2
         ink_zero_gaudi2
+        m5_argmax_f32_gaudi2
+        m5_bf16_to_f32_gaudi2
+        m5_clamped_relu2_f8_gaudi2
+        m5_clamped_relu2_f8s_f8_gaudi2
+        m5_clamped_relu2_gaudi2
+        m5_embed_wide_gaudi2
+        m5_fp8_rescale_bf16_gaudi2
+        m5_fp8_rescale_q8_gaudi2
+        m5_fp8_wide_write_gaudi2
+        m5_gdp_chunk16_prep_gaudi2
+        m5_gdp_chunk16_wy_gaudi2
+        m5_gdp_conv_silu_batch_f8s_gaudi2
+        m5_gdp_conv_silu_f8s_gaudi2
+        m5_gdp_conv_silu_gaudi2
+        m5_gdp_onorm_f8s_f8_gaudi2
+        m5_gdp_onorm_gaudi2
+        m5_gdp_recur_batch_f32_gaudi2
+        m5_gdp_recur_f32_gaudi2
+        m5_idx_score_gaudi2
+        m5_idx_score_off_f8_gaudi2
+        m5_idx_score_off_gaudi2
+        m5_idx_topk2048_gaudi2
+        m5_iq_quant_f8_gaudi2
+        m5_kv_commit_gaudi2
+        m5_layernorm_gaudi2
+        m5_logits_topk_f32_gaudi2
+        m5_moe_combine_norm_f8_gaudi2
+        m5_moe_combine_norm_gaudi2
+        m5_moe_dn_mxfp4_f8_gaudi2
+        m5_moe_dn_mxfp4_f8_v32_gaudi2
+        m5_moe_dn_mxfp4_f8_v4_gaudi2
+        m5_moe_dn_mxfp4_gaudi2
+        m5_moe_plan4_gaudi2
+        m5_moe_planN_gaudi2
+        m5_moe_up_mxfp4_f8_gaudi2
+        m5_moe_up_mxfp4_f8_v32_gaudi2
+        m5_moe_up_mxfp4_f8_v4_gaudi2
+        m5_moe_up_mxfp4_gaudi2
+        m5_mqa_gather_kv_gaudi2
+        m5_mqa_mask_gaudi2
+        m5_mqa_qkv_commit_f8ik_gaudi2
+        m5_mqa_qkv_commit_f8s_gaudi2
+        m5_mqa_softmax_gaudi2
+        m5_mqa_sparse_mask_gaudi2
+        m5_mtp_add_norm_f8_gaudi2
+        m5_mtp_in_batch_f8_gaudi2
+        m5_mtp_in_f8_gaudi2
+        m5_mtp_res_dual_norm_f8_gaudi2
+        m5_mxfp4_deq_bf16_gaudi2
+        m5_pf_clamped_relu2_gaudi2
+        m5_pf_combine_norm_gaudi2
+        m5_pf_deq_sram_gaudi2
+        m5_pf_gather_gaudi2
+        m5_pf_gdp_state_gaudi2
+        m5_pf_hist_gaudi2
+        m5_pf_idx_tilemax_f8_gaudi2
+        m5_pf_idx_tilemax_gaudi2
+        m5_pf_idx_topk2048_1tpc_gaudi2
+        m5_pf_mqa_softmax_gaudi2
+        m5_pf_rplan_base_gaudi2
+        m5_pf_rplan_vec_gaudi2
+        m5_route512_gaudi2
+        m5_row_quant_f8_gaudi2
+        m5_snap_commit_gaudi2
+        m5_wide_read_dual_norm_f8_gaudi2
+        m5_wide_read_norm_f8_gaudi2
+        m5_wide_read_norm_gaudi2
+        m5_wide_write_gaudi2
         masked_softmax_bf16_f8_gaudi2
         masked_softmax_bf16_gaudi2
         masked_softmax_bf16m_gaudi2
@@ -208,6 +277,7 @@ foreach(KERNEL
         q4e_df2_ctx_kv_prep_bf16_gaudi2
         q4e_df2_ctx_kv_prep_f8s_bf16_gaudi2
         q4e_df2_embed_bf16_gaudi2
+        q4e_df2_fuse_succ_dv_gaudi2
         q4e_df2_fuse_succ_gaudi2
         q4e_df2_gconv_bf16_gaudi2
         q4e_df2_gconv_f8s_bf16_gaudi2
@@ -355,27 +425,36 @@ foreach(KERNEL
         q4e_v16_hmoe_swiglu_f8_gaudi2
         q4m_gdn_ba_v16_bf16_gaudi2
         q4m_gdn_chunk16_solve_raw_gaudi2
+        q4m_gdn_commit_batch_f32_gaudi2
         q4m_gdn_conv_f8s_bf16_gaudi2
         q4m_gdn_conv_prep_v16_f8s_gaudi2
         q4m_gdn_decay_x16_bf16_gaudi2
         q4m_gdn_norm_sig_q8_f8s_gaudi2
+        q4m_gdn_solve_norm_mk_gaudi2
         q4m_gdn_ssm_raw_t1_gaudi2
         q4m_gdn_state_upd_bf16_gaudi2
         q4m_gdn_widen_vb_bf16_gaudi2
         q4m_hc_down_inj_f8_gaudi2
         q4m_hc_down_v16_f8_gaudi2
         q4m_hc_fused_t1_gaudi2
+        q4m_hc_fused_v_gaudi2
         q4m_hc_inj_mt_bf16_gaudi2
         q4m_hc_inject_norm_f8s_q8_bf16_gaudi2
         q4m_hc_inject_norm_q8_bf16_gaudi2
+        q4m_hc_inject_norm_split_gaudi2
         q4m_hc_mix_q8_shg_f8s_bf16_gaudi2
+        q4m_hc_silu_up_mix_q8_v4_gaudi2
         q4m_hc_up_mix_f8_gaudi2
         q4m_hc_up_mix_q8_t1_gaudi2
+        q4m_moe_combine_p4_hc_norm_q8_gaudi2
+        q4m_moe_combine_tap_hc_norm_q8_gaudi2
         q4m_moe_dn_f8b128_m12_gaudi2
         q4m_moe_dn_f8b128_m4_gaudi2
         q4m_moe_dn_t1_gaudi2
+        q4m_moe_fused4_f8b128_gaudi2
         q4m_moe_fused_f8b128_gaudi2
         q4m_moe_plan256_gaudi2
+        q4m_moe_plan_up_dn_mk_gaudi2
         q4m_moe_up_f8b128_m12_gaudi2
         q4m_moe_up_f8b128_m4_gaudi2
         q4m_moe_up_t1_gaudi2
@@ -540,6 +619,10 @@ foreach(KERNEL
              "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_math_gaudi2.h"
              "${CMAKE_CURRENT_SOURCE_DIR}/kernels/bf16_sig_lut_gaudi2.h")
     endif()
+    if(KERNEL MATCHES "^m5_")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/m5_math_gaudi2.h"
+             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_math_gaudi2.h")
+    endif()
     add_custom_command(
         OUTPUT "${TPC_OBJECT}"
         COMMAND "${TPC_COMPILER}" -Wall -Werror -O2 -march=gaudi2 ${TPC_EXTRA_FLAGS} ${WY_EXTRA}
@@ -575,6 +658,9 @@ foreach(KERNEL
     if(KERNEL MATCHES "^h3_")
         list(APPEND TPC_DIRECT_H3 "${TPC_OBJECT}")
     endif()
+    if(KERNEL MATCHES "^m5_")
+        list(APPEND TPC_DIRECT_MISTRAL5 "${TPC_OBJECT}")
+    endif()
 endforeach()
 
 # Per-model DirectRuntime .o dependency targets so building one model only compiles its own TPC kernels.
@@ -583,6 +669,7 @@ add_custom_target(g2e_tpc_qwen4_moe_objs DEPENDS ${TPC_DIRECT_QWEN4_MOE})
 add_custom_target(g2e_tpc_qwen4_exp_objs DEPENDS ${TPC_DIRECT_QWEN4_EXP})
 add_custom_target(g2e_tpc_inkling_objs   DEPENDS ${TPC_DIRECT_INKLING})
 add_custom_target(g2e_tpc_h3_objs        DEPENDS ${TPC_DIRECT_H3})
+add_custom_target(g2e_tpc_mistral5_objs  DEPENDS ${TPC_DIRECT_MISTRAL5})
 
 function(g2e_add_tpc_module TARGET_NAME MOD_MACRO)
     cmake_parse_arguments(MOD "" "" "SOURCES;KERNELS" ${ARGN})
@@ -779,6 +866,80 @@ g2e_add_tpc_module(g2e_tpc_h3 G2E_TPC_MOD_H3
         h3_vvae_qk_norm_rope_bf16_gaudi2
         h3_vvae_rmsnorm_quant_bf16_gaudi2
         h3_vvae_scale_add_norm_quant_bf16_gaudi2
+)
+
+g2e_add_tpc_module(g2e_tpc_mistral5 G2E_TPC_MOD_MISTRAL5
+    SOURCES
+        host/m5_gaudi2.cpp
+    KERNELS
+        m5_wide_read_norm_gaudi2
+        m5_wide_write_gaudi2
+        m5_clamped_relu2_gaudi2
+        m5_route512_gaudi2
+        m5_moe_up_mxfp4_gaudi2
+        m5_moe_dn_mxfp4_gaudi2
+        m5_moe_combine_norm_gaudi2
+        m5_mxfp4_deq_bf16_gaudi2
+        m5_gdp_conv_silu_gaudi2
+        m5_gdp_recur_f32_gaudi2
+        m5_gdp_onorm_gaudi2
+        m5_layernorm_gaudi2
+        m5_kv_commit_gaudi2
+        m5_idx_score_gaudi2
+        m5_mqa_gather_kv_gaudi2
+        m5_mqa_mask_gaudi2
+        m5_row_quant_f8_gaudi2
+        m5_wide_read_norm_f8_gaudi2
+        m5_clamped_relu2_f8_gaudi2
+        m5_gdp_chunk16_prep_gaudi2
+        m5_gdp_chunk16_wy_gaudi2
+        m5_pf_hist_gaudi2
+        m5_pf_rplan_vec_gaudi2
+        m5_pf_rplan_base_gaudi2
+        m5_pf_gather_gaudi2
+        m5_pf_deq_sram_gaudi2
+        m5_pf_clamped_relu2_gaudi2
+        m5_pf_combine_norm_gaudi2
+        m5_embed_wide_gaudi2
+        m5_fp8_rescale_bf16_gaudi2
+        m5_fp8_wide_write_gaudi2
+        m5_mqa_softmax_gaudi2
+        m5_argmax_f32_gaudi2
+        m5_bf16_to_f32_gaudi2
+        m5_gdp_conv_silu_f8s_gaudi2
+        m5_gdp_onorm_f8s_f8_gaudi2
+        m5_clamped_relu2_f8s_f8_gaudi2
+        m5_moe_combine_norm_f8_gaudi2
+        m5_mqa_sparse_mask_gaudi2
+        m5_mtp_in_f8_gaudi2
+        m5_mtp_res_dual_norm_f8_gaudi2
+        m5_mtp_add_norm_f8_gaudi2
+        m5_wide_read_dual_norm_f8_gaudi2
+        m5_mqa_qkv_commit_f8s_gaudi2
+        m5_fp8_rescale_q8_gaudi2
+        m5_moe_plan4_gaudi2
+        m5_moe_up_mxfp4_f8_gaudi2
+        m5_moe_dn_mxfp4_f8_gaudi2
+        m5_moe_up_mxfp4_f8_v4_gaudi2
+        m5_moe_dn_mxfp4_f8_v4_gaudi2
+        m5_snap_commit_gaudi2
+        m5_idx_score_off_gaudi2
+        m5_idx_topk2048_gaudi2
+        m5_pf_gdp_state_gaudi2
+        m5_pf_idx_tilemax_gaudi2
+        m5_pf_idx_topk2048_1tpc_gaudi2
+        m5_pf_mqa_softmax_gaudi2
+        m5_logits_topk_f32_gaudi2
+        m5_mqa_qkv_commit_f8ik_gaudi2
+        m5_iq_quant_f8_gaudi2
+        m5_idx_score_off_f8_gaudi2
+        m5_pf_idx_tilemax_f8_gaudi2
+        m5_moe_planN_gaudi2
+        m5_moe_up_mxfp4_f8_v32_gaudi2
+        m5_moe_dn_mxfp4_f8_v32_gaudi2
+        m5_gdp_conv_silu_batch_f8s_gaudi2
+        m5_gdp_recur_batch_f32_gaudi2
+        m5_mtp_in_batch_f8_gaudi2
 )
 
 add_library(

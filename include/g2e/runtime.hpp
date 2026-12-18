@@ -58,10 +58,13 @@ public:
     uint64_t address() const { return address_; }
     uint64_t size() const { return bytes_; }
     const std::shared_ptr<detail::DeviceState>& state() const { return state_; }
+    // Non-owning sub-range view into this buffer (caller guarantees parent outlives the view).
+    DeviceBuffer view(uint64_t offset, uint64_t bytes) const;
 private:
     void reset() noexcept;
     std::shared_ptr<detail::DeviceState> state_;
     uint64_t address_ = 0, bytes_ = 0;
+    bool owned_ = true;
 };
 
 // Pinned, device-mapped host memory (the source/target of DMA copies).

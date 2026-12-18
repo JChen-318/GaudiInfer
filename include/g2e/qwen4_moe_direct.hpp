@@ -90,6 +90,10 @@ public:
     const DeviceBuffer& fp8_w_snat_bf16_buf() const { return fp8_w_snat_bf16_; }
     const DeviceBuffer& fp8_w_sint_buf() const { return fp8_w_sint_; }
     uint64_t fp8_q_addr(const std::string& name) const;
+    uint32_t dv_vocab() const { return dv_n_; }
+    uint64_t dv_head_q() const;   // FP8 head rows used by draft heads (pruned or full)
+    uint64_t dv_head_s() const;   // matching per-row F32 natural scales
+    uint64_t dv_ids_dev() const { return dv_n_ ? dv_ids_dev_.address() : 0; }
     uint64_t hc_up_f8_t_addr(const std::string& name) const;
     bool has_hc_up_f8_t(const std::string& name) const { return hc_up_f8_t_off_.count(name) != 0; }
     uint64_t fp8_snat_addr(const std::string& name, bool use_sram = true) const;
@@ -283,7 +287,15 @@ private:
     void init_sram_weights();
     void init_verify();
     void init_mtp();
+    void init_draft_vocab();
     void init_pf();
+    // Pruned draft vocab: MTP and DFlash2 draft heads score only dv_ids_ (frequent multilingual tokens).
+    // Target Verify always scores the full vocab, so output quality is 100% lossless (T=0 and T>0).
+    bool dv_on() const { return dv_n_ != 0; }
+    int32_t dv_map(int32_t i) const { return (dv_n_ && i >= 0 && uint32_t(i) < dv_n_) ? dv_ids_[size_t(i)] : i; }
+    void dv_map_topk(TopK64Part& tk) const;
+    uint32_t dv_head_n() const;   // rows scored by the MTP heads
+    const MmeTemplate& dv_head_mme(uint32_t M) const;
 
     uint32_t dense_bucket(uint32_t rows) const;
     uint32_t block_bucket(uint32_t nb) const;
@@ -316,7 +328,7 @@ private:
         uint64_t qsa_sel_k = 0, qsa_sel_v = 0, qsa_sel_blks = 0;
         uint64_t mlp_gsh = 0, mlp_sh_gate = 0, mlp_sh_act = 0, mlp_sh_sc = 0, mlp_sh_dn = 0;
         uint64_t mlp_idx = 0, mlp_rw = 0, u_exp = 0, u_tok = 0, u_slot = 0, u_m1 = 0, u_m2 = 0, u_m4 = 0;
-        uint64_t mlp_act_f8 = 0, mlp_act_sc = 0, mlp_ys = 0;
+        uint64_t mlp_act_f8 = 0, mlp_act_sc = 0, mlp_ys = 0, mlp_ys_part = 0;
         uint64_t xq_f8 = 0, xq_sc = 0;
     };
     static constexpr uint64_t kVOffIds     = 0;
@@ -370,8 +382,29 @@ private:
     std::map<std::string, uint64_t> hc_up_f8_t_off_;
     DeviceBuffer hc_sync_hbm_;
     uint64_t hc_sync_t1_ = 0;
+    // q4m_hc_inject_norm_split: sync i32 [64, 128] (partial maxima, epoch flags, per-token RMW counters; one half per
+    // split factor), zeroed at init and re-zeroed together with the T=1 sync slot by restore_sram_weights().
+    static constexpr uint64_t kSplitSyncBytes = 64ull * 128ull * 4ull;
+    DeviceBuffer split_sync_hbm_;
+    uint64_t split_sync_ = 0;
+    // Megakernel & self-fence sync i32 [64, 128] (32 KiB SRAM, rows 0..23 self_sync, rows 24..127 RMW barriers),
+    // zeroed at init and re-zeroed together with hc_sync_t1_ and split_sync_ by restore_sram_weights().
+    static constexpr uint64_t kMkSyncBytes = 64ull * 128ull * 4ull;
+    DeviceBuffer mk_sync_hbm_;
+    uint64_t mk_sync_ = 0;
+    bool hcinj_split_ = false;
+    uint32_t hcinj_force_s_ = 0;  // G2E_Q4M_HCINJ_SPLIT=s1|s2|s4 forces S (falls back to split_factor if S * V > 24)
+    uint32_t hcinj_s(uint32_t V) const {
+        if (!hcinj_split_) return 0;  // 0 = the original q4e kernel
+        return (hcinj_force_s_ && hcinj_force_s_ * V <= 24) ? hcinj_force_s_ : split_factor(V);
+    }
+    // TPCs per token for the split kernels: all S * V TPCs must be co-resident (<= 24). 1 = keep the unsplit kernel.
+    static uint32_t split_factor(uint32_t V) { return V <= 6 ? 4u : (V <= 12 ? 2u : 1u); }
     std::map<std::string, uint64_t> sram_w_, sram_snat_, sram_sint_, sram_sbf16_;
     bool hc1_t1_ = false;
+    bool hc1_v_ = false;
+    uint32_t hc1_v_max_ = 16;
+    bool hc2_v_ = false;
     bool hc2_t1_ = false;
     bool hc3_t1_ = false;
     bool hc3_v_ = false;
@@ -379,9 +412,12 @@ private:
     bool gdn_conv_f8s_ = false;
     bool gdn_bal_t1_ = false;
     bool gdn_bal_v_ = false;
+    bool gdn_mk_v_ = false;
+    bool moe_mk_v_ = false;
+    bool gdn_commit_batch_ = false;
     bool qsa_prep_f8s_ = false;
     int plan_mode_ = 0;
-    int moe_fused_mode_ = 0;  // 0=off, 1=fused w13+w2 for V>=6, 2=fused for V>=4
+    int moe_fused_mode_ = 0;  // 0=off, 1=fused w13+w2 for V>=6, 2=fused for V>=4, 5=4-way quarter-split fused+FP32 combine
     DeviceBuffer sram_w_stage_;
     uint64_t sram_w_start_ = 0, sram_w_bytes_ = 0;
     bool sram_w_dirty_ = false;
@@ -406,7 +442,7 @@ private:
 
     // Unified Verify state & plans (V in {4, 8, 16})
     VScratch v_{};
-    DeviceBuffer v_scratch_hbm_, v_ctrl_dev_;
+    DeviceBuffer v_scratch_hbm_, v_ys_part_hbm_, v_ctrl_dev_;
     DeviceBuffer v_ple_gvn_;      // BF16 [16, 8192]
     DeviceBuffer v_gdn_qkv_c_;    // BF16 [30, 16, 8192]
     DeviceBuffer v_gdn_raw_;      // BF16 [30, 16, 8192]
@@ -441,6 +477,7 @@ private:
     bool v_pending_ = false;
     bool v_was_dense_qsa_ = true;
     uint32_t v_pending_V_ = 0;
+    uint32_t v_topk_cached_V_ = 0;
     uint32_t v_orig_pos_ = 0;
     std::array<int64_t, 2> v_orig_ple_ctx_{};
     std::array<int32_t, 16> v_last_par_{};
@@ -488,9 +525,13 @@ private:
     DeviceBuffer mtp_spec_tail_cs_[2]; // F32  [2, 64]
     DeviceBuffer mtp_pf_hbm_;          // HBM scratch for MTP KV-only prefill (up to T=512: ef8/hf8/eraw/hraw/h0/hn/hc/x/qkv)
     DeviceBuffer mtp_logits_dev_, mtp_am_dev_, mtp_topk_dev_;
+    uint32_t dv_n_ = 0;                // 0 = draft heads use the full vocab
+    std::vector<int32_t> dv_ids_;      // [dv_n_] token id of each pruned head row
+    DeviceBuffer dv_lm_q_, dv_lm_s_, dv_ids_dev_;  // FP8 [dv_n_, H], F32 [dv_n_], I32 [dv_n_]
     std::vector<uint8_t> mtp_ctrl_host_;
     std::vector<uint8_t> mtp_t1_ctrl_host_;
     std::vector<uint8_t> mtp_topk_host_;
+    uint8_t mtp_am_host_[512]{};
     std::map<std::tuple<uint32_t, int, uint32_t, uint32_t, int, int, uint32_t>, std::vector<std::unique_ptr<DirectPlan>>> mtp_t1_plans_;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::unique_ptr<DirectPlan>> mtp_kv_only_plans_;  // keyed by (T, cap, lane)
     std::map<std::pair<uint32_t, uint32_t>, std::unique_ptr<DirectPlan>> mtp_v4_plans_;       // keyed by (dense_S, cap); dense_S=0 -> sparse
@@ -602,10 +643,13 @@ private:
     DirectPlan& get_mtp_v4_gather_plan();
     bool prepare_mtp_wave_plans(uint32_t acc, std::span<const int32_t> next_tokens, uint32_t pos0, bool topk64,
                                 DirectPlan*& kv_plan_out, std::vector<DirectPlan*>& t1_plans_out, int& side_after_out,
-                                uint32_t kv_lane = 2, uint32_t t1_lane = 2);
+                                uint32_t kv_lane = 2, uint32_t t1_lane = 2,
+                                std::vector<DirectRuntime::PdmaH2D>* h2d_out = nullptr);
     DirectPlan* prepare_mtp_kv_only_wave_plan(uint32_t acc, std::span<const int32_t> next_tokens, uint32_t pos0,
-                                              uint32_t lane, int& side_after_out);
-    int32_t read_mtp_step0_result(bool topk64, TopK64Part* tk_out);
+                                              uint32_t lane, int& side_after_out,
+                                              std::vector<DirectRuntime::PdmaH2D>* h2d_out = nullptr);
+    void append_mtp_step0_d2h(bool topk64, std::vector<DirectRuntime::PdmaD2H>& d2h_out);
+    int32_t read_mtp_step0_result(bool topk64, TopK64Part* tk_out, bool d2h_already_done = false);
     void mtp_step_v4(const int32_t ids[4], const int32_t hidx[4], const int32_t anc_mask[4],
                      uint32_t p0, uint32_t slot_base, uint32_t depth_pos, uint32_t out_h_row,
                      bool is_sparse, uint32_t dense_S, TopK64Part out_tk[4]);

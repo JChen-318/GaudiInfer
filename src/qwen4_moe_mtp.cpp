@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 
 namespace g2e {
@@ -60,7 +61,15 @@ constexpr uint64_t kMOffAcc  = 4352;                    // i32 [1]     = 256 B
 constexpr uint64_t kMOffCos  = 4608;                    // f32 [32,512]= 65536 B
 constexpr uint64_t kMOffSin  = 4608 + 65536;            // f32 [32,512]= 65536 B
 constexpr uint64_t kMOffAnc  = 4608 + 2 * 65536;        // i32 [16]    = 256 B (tree anc_mask for V=4 MTP!)
-constexpr uint64_t kMCtrlBytes = kMOffAnc + 256;        // 135,936 B
+// Compact contiguous 1280 B control block for hardware-chained run_chain_io in mtp_step_v4!
+constexpr uint64_t kMOffV4Ids  = kMOffAnc + 256;        // i32 [8]     (32 B -> 64 B)
+constexpr uint64_t kMOffV4Rows = kMOffV4Ids + 64;       // i32 [4]     (16 B -> 64 B)
+constexpr uint64_t kMOffV4Pos0 = kMOffV4Rows + 64;      // i32 [1]     (4 B  -> 64 B)
+constexpr uint64_t kMOffV4Anc  = kMOffV4Pos0 + 64;      // i32 [4]     (16 B -> 64 B)
+constexpr uint64_t kMOffV4Cos  = kMOffV4Anc + 64;       // f32 [32, 4] = 512 B
+constexpr uint64_t kMOffV4Sin  = kMOffV4Cos + 512;      // f32 [32, 4] = 512 B
+constexpr uint64_t kMV4CtrlBytes = 1280;
+constexpr uint64_t kMCtrlBytes = kMOffV4Ids + kMV4CtrlBytes;
 
 // Offsets inside mtp_pf_hbm_ for batch KV-only ingest (Tmax = 512)
 struct MtpPfOff {
@@ -173,9 +182,108 @@ void Qwen4MoeDirect::init_mtp() {
     mtp_ctrl_host_.assign(kMCtrlBytes, 0);
     mtp_t1_ctrl_host_.assign(kMT1CtrlBytes, 0);
     mtp_topk_host_.assign(mtp_topk_dev_.size(), 0);
+    rt_->pdma_h2d_sync(mtp_ctrl_host_.data(), mtp_ctrl_dev_.address(), kMCtrlBytes);
     mtp_ready_ = true;
     std::fprintf(stderr, "[q4m_mtp] ready (1L QSA+MoE Direct FP8, KV-only batch T<=512=%.1f MiB HBM)\n",
                  double(po.total) / double(1u << 20));
+    init_draft_vocab();
+}
+
+// Pruned draft vocab for MTP & DFlash2 heads. The draft only proposes tokens; the target verifies every proposal
+// against its full-vocab head, so restricting the draft to frequent multilingual tokens cannot change the output
+// distribution (exact greedy at T=0, exact Eq.11 lossless rejection sampling at T>0). File: sorted little-endian
+// int32 token ids, unique; N must have captured MME templates d_lmhead_f8_n<N> and v4_lmhead_f8_n<N>.
+// G2E_Q4M_DRAFT_VOCAB=0 disables, =<path> overrides the default file tools/q4m_draft_vocab.i32.
+void Qwen4MoeDirect::init_draft_vocab() {
+    dv_n_ = 0;
+    const char* e = std::getenv("G2E_Q4M_DRAFT_VOCAB");
+    if (e && std::string(e) == "0") return;
+    const std::string path = (e && *e) ? std::string(e)
+                                       : (std::filesystem::path(mme_dir_).parent_path() / "q4m_draft_vocab.i32").string();
+    if (!std::filesystem::exists(path)) return;
+    const auto& c = m_.cfg_;
+    const auto fit = fp8_w_.find("lm_head");
+    if (fit == fp8_w_.end() || lm_w_scale_host_.size() != c.vocab) return;
+    const auto& fw = fit->second;
+    if (fw.K != c.hidden || fw.N != c.vocab) return;
+
+    std::vector<int32_t> ids(std::filesystem::file_size(path) / 4);
+    if (ids.empty()) return;
+    {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return;
+        const size_t got = std::fread(ids.data(), 4, ids.size(), f);
+        std::fclose(f);
+        if (got != ids.size()) return;
+    }
+    const uint32_t N = uint32_t(ids.size());
+    std::vector<uint8_t> seen(c.vocab, 0);
+    for (int32_t id : ids) {
+        if (id < 0 || uint32_t(id) >= c.vocab || seen[size_t(id)]) {
+            std::fprintf(stderr, "[q4m_mtp] draft vocab %s ignored (bad or duplicate id %d)\n", path.c_str(), id);
+            return;
+        }
+        seen[size_t(id)] = 1;
+    }
+    const std::string n1 = "d_lmhead_f8_n" + std::to_string(N), n4 = "v4_lmhead_f8_n" + std::to_string(N);
+    for (const auto& n : {n1, n4}) {
+        if (mme_.count(n)) continue;
+        if (!std::filesystem::exists(mme_dir_ + "/" + n)) {
+            std::fprintf(stderr, "[q4m_mtp] draft vocab off (missing MME template %s/%s)\n", mme_dir_.c_str(), n.c_str());
+            return;
+        }
+        mme_[n] = MmeTemplate::load_dir(mme_dir_ + "/" + n);
+    }
+
+    // Gather FP8 rows (row n = K contiguous bytes) in 64 MiB slabs; scales come from the host copy.
+    const uint64_t K = fw.K, row_bytes = K;
+    dv_lm_q_    = DeviceBuffer(m_.dev_, al256m(uint64_t(N) * row_bytes));
+    dv_lm_s_    = DeviceBuffer(m_.dev_, al256m(uint64_t(N) * 4ull));
+    dv_ids_dev_ = DeviceBuffer(m_.dev_, al256m(uint64_t(N) * 4ull));
+    std::vector<std::pair<int32_t, uint32_t>> order(N);  // (token id, pruned row), sorted by id
+    for (uint32_t i = 0; i < N; ++i) order[i] = {ids[i], i};
+    std::sort(order.begin(), order.end());
+    const uint64_t slab_rows = (64ull << 20) / row_bytes;
+    HostBuffer h_src(m_.dev_, slab_rows * row_bytes);
+    HostBuffer h_dst(m_.dev_, uint64_t(N) * row_bytes);
+    HostBuffer h_sc(m_.dev_, al256m(uint64_t(N) * 4ull));
+    HostBuffer h_ids(m_.dev_, al256m(uint64_t(N) * 4ull));
+    auto* dst = h_dst.as<uint8_t>();
+    auto* sc  = h_sc.as<float>();
+    std::memcpy(h_ids.data(), ids.data(), uint64_t(N) * 4ull);
+    size_t oi = 0;
+    for (uint64_t r0 = 0; r0 < c.vocab && oi < order.size(); r0 += slab_rows) {
+        const uint64_t nr = std::min<uint64_t>(slab_rows, c.vocab - r0);
+        if (uint64_t(order[oi].first) >= r0 + nr) continue;
+        m_.stream_.download(fp8_w_q_, fw.q_off + r0 * row_bytes, h_src, 0, nr * row_bytes);
+        m_.stream_.synchronize();
+        const auto* src = h_src.as<const uint8_t>();
+        for (; oi < order.size() && uint64_t(order[oi].first) < r0 + nr; ++oi) {
+            const auto [id, row] = order[oi];
+            std::memcpy(dst + uint64_t(row) * row_bytes, src + (uint64_t(id) - r0) * row_bytes, row_bytes);
+            sc[row] = lm_w_scale_host_[size_t(id)];
+        }
+    }
+    m_.stream_.upload(h_dst, 0, dv_lm_q_,    0, uint64_t(N) * row_bytes);
+    m_.stream_.upload(h_sc,  0, dv_lm_s_,    0, uint64_t(N) * 4ull);
+    m_.stream_.upload(h_ids, 0, dv_ids_dev_, 0, uint64_t(N) * 4ull);
+    m_.stream_.synchronize();
+    dv_ids_ = std::move(ids);
+    dv_n_ = N;
+    std::fprintf(stderr, "[q4m_mtp] draft vocab: MTP/DFlash2 heads score %u of %u tokens (%s)\n", N, c.vocab, path.c_str());
+}
+
+void Qwen4MoeDirect::dv_map_topk(TopK64Part& tk) const {
+    if (!dv_n_) return;
+    for (auto& i : tk.idx) i = dv_map(i);
+}
+
+uint64_t Qwen4MoeDirect::dv_head_q() const { return dv_n_ ? dv_lm_q_.address() : fp8_q_addr("lm_head"); }
+uint64_t Qwen4MoeDirect::dv_head_s() const { return dv_n_ ? dv_lm_s_.address() : fp8_snat_addr("lm_head"); }
+uint32_t Qwen4MoeDirect::dv_head_n() const { return dv_n_ ? dv_n_ : m_.cfg_.vocab; }
+const MmeTemplate& Qwen4MoeDirect::dv_head_mme(uint32_t M) const {
+    const std::string base = (M == 1u) ? "d_lmhead_f8" : ("v" + std::to_string(M) + "_lmhead_f8");
+    return mme_.at(dv_n_ ? base + "_n" + std::to_string(dv_n_) : base);
 }
 
 const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans(
@@ -232,12 +340,15 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
             const int s_fx = nsob++;
             const uint32_t c_fx = append_hc_read_t1(P, nsob, mtp_h_cur_.address(), "mtp.final_hc.", wait_sob, wait_tgt, s_fx, false, true, true);
             const int s_lm = nsob++;
-            const auto& t_lm = mme_.at("d_lmhead_f8");
-            P.add_mme(t_lm, s_.xq_f8, fp8_q_addr("lm_head"), mtp_logits_dev_.address(), 0, s_fx, c_fx, s_lm);
+            const bool dv = (head_mode != 0);  // full-logit mode keeps the full head
+            const auto& t_lm = dv ? dv_head_mme(1) : mme_.at("d_lmhead_f8");
+            const uint32_t hn = dv ? dv_head_n() : c.vocab;
+            const uint64_t hs = dv ? dv_head_s() : fp8_snat_addr("lm_head");
+            P.add_mme(t_lm, s_.xq_f8, dv ? dv_head_q() : fp8_q_addr("lm_head"), mtp_logits_dev_.address(), 0, s_fx, c_fx, s_lm);
             if (head_mode == 1) {
                 const DirectTpcTensor t[] = {
-                    mtt(mtp_logits_dev_.address(), f32, {c.vocab, 1}),
-                    mtt(fp8_snat_addr("lm_head"), f32, {c.vocab}),
+                    mtt(mtp_logits_dev_.address(), f32, {hn, 1}),
+                    mtt(hs, f32, {hn}),
                     mtt(mtp_am_dev_.address(), f32, {3, 1}),
                     mtt(mtp_am_dev_.address() + 256, i32, {3, 1}),
                 };
@@ -245,8 +356,8 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
             } else if (head_mode == 2) {
                 const uint64_t pv_off = 0, pi_off = 256ull * 3ull * 4ull, pm_off = pi_off + 256ull * 3ull * 4ull;
                 const DirectTpcTensor t[] = {
-                    mtt(mtp_logits_dev_.address(), f32, {c.vocab, 1}),
-                    mtt(fp8_snat_addr("lm_head"), f32, {c.vocab}),
+                    mtt(mtp_logits_dev_.address(), f32, {hn, 1}),
+                    mtt(hs, f32, {hn}),
                     mtt(s_.xq_sc, f32, {64, 1}),
                     mtt(mtp_topk_dev_.address() + pv_off, f32, {256, 3, 1}),
                     mtt(mtp_topk_dev_.address() + pi_off, i32, {256, 3, 1}),
@@ -613,33 +724,60 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
         const int s_qm = nsob++;
         const auto& t_qkv = mme_.at("d_qsa_qkv_idx_f8");
         P->add_mme(t_qkv, s_.xq_f8, fp8_q_addr("mtp.L0.attn.qkv_idx"), s_.qsa_qkv_idx, 0, s_xa, c_xa, s_qm);
-        const int s_qkv = nsob++;
-        const DirectTpcTensor t[] = {
-            mtt(s_.qsa_qkv_idx, bf, {Nq, 1}), mtt(s_.xq_sc, f32, {64, 1}),
-            mtt(fp8_sint_addr("mtp.L0.attn.qkv_idx"), f32, {Nq}), mtt(s_.qsa_qkv_idx, bf, {Nq, 1}),
-        };
-        const uint32_t c_qsc = m_add_tpc(*P, isa_.at("q4e_fp8_rescale_bf16_gaudi2"), t, {},
-                                         {Nq / 128, 1, 1, 1, 1}, 0, 24, s_qm, t_qkv.signal_count, s_qkv);
-        const DirectTpcTensor tp[] = {
-            mtt(s_.qsa_qkv_idx, bf, {Nq, 1}),
-            mtt(W("mtp.L0.attn.q_norm"), bf, {D}), mtt(W("mtp.L0.attn.k_norm"), bf, {D}),
-            mtt(c_cos, f32, {32, 1}), mtt(c_sin, f32, {32, 1}),
-            mtt(s_.qsa_q, bf, {D, NH, 1}), mtt(s_.qsa_gate, bf, {NH * D, 1}),
-            mtt(s_.qsa_k_new, bf, {D, 1, KV}), mtt(s_.qsa_v_new, bf, {D, 1, KV}),
-        };
-        m_add_tpc(*P, isa_.at("attn_qkv_prep_bf16_gaudi2"), tp, seps, {1, 1, 1, 1, 1}, 0, 1, s_qkv, c_qsc, -1);
+        if (qsa_prep_f8s_) {
+            const int s_prep = nsob++;
+            struct { float eps; int32_t write_kv_new; } qp_prm{c.eps, 0};
+            const DirectTpcTensor tp[] = {
+                mtt(s_.qsa_qkv_idx, bf, {Nq, 1}), mtt(s_.xq_sc, f32, {64, 1}),
+                mtt(fp8_sint_addr("mtp.L0.attn.qkv_idx"), f32, {Nq}),
+                mtt(W("mtp.L0.attn.q_norm"), bf, {D}), mtt(W("mtp.L0.attn.k_norm"), bf, {D}),
+                mtt(c_cos, f32, {32, 1}), mtt(c_sin, f32, {32, 1}), mtt(c_rows, i32, {1}),
+                mtt(s_.qsa_q, bf, {D, G, KV}), mtt(s_.qsa_gate, bf, {NH * D, 1}),
+                mtt(kc_addr, bf, {D, cap, KV}), mtt(vc_addr, bf, {D, cap, KV}),
+                mtt(s_.qsa_k_new, bf, {D, 1, KV}), mtt(s_.qsa_v_new, bf, {D, 1, KV}),
+            };
+            const uint32_t c_prep = m_add_tpc(*P, isa_.at("q4m_qsa_qkv_prep_pack_commit_f8s_bf16_gaudi2"), tp, msrf(qp_prm),
+                                              {(NH / 2) + 1, 1, 1, 1, 1}, 0, 24, s_qm, t_qkv.signal_count, s_prep);
+            const DirectTpcTensor ti[] = {
+                mtt(s_.qsa_qkv_idx, bf, {Nq, 1}),
+                mtt(W("mtp.L0.attn.idx_qn"), bf, {ID}), mtt(W("mtp.L0.attn.idx_kn"), bf, {ID}),
+                mtt(c_cos, f32, {32, 1}), mtt(c_sin, f32, {32, 1}),
+                mtt(tk_in, bf, {ID, 4}), mtt(tcs_in, f32, {64, 2}),
+                mtt(c_pos0, i32, {1}),
+                mtt(s_.qsa_idx_q, bf, {ID, INH, 1}),
+                mtt(m_.mtp_idx_blk_k_.address(), bf, {ID, cap_blk}),
+                mtt(tk_out, bf, {ID, 4}), mtt(tcs_out, f32, {64, 2}),
+            };
+            m_add_tpc(*P, isa_.at("q4e_qsa_idx_prep_bf16_gaudi2"), ti, seps, {1, 1, 1, 1, 1}, 0, 1, s_prep, c_prep, -1);
+        } else {
+            const int s_qkv = nsob++;
+            const DirectTpcTensor t[] = {
+                mtt(s_.qsa_qkv_idx, bf, {Nq, 1}), mtt(s_.xq_sc, f32, {64, 1}),
+                mtt(fp8_sint_addr("mtp.L0.attn.qkv_idx"), f32, {Nq}), mtt(s_.qsa_qkv_idx, bf, {Nq, 1}),
+            };
+            const uint32_t c_qsc = m_add_tpc(*P, isa_.at("q4e_fp8_rescale_bf16_gaudi2"), t, {},
+                                             {Nq / 128, 1, 1, 1, 1}, 0, 24, s_qm, t_qkv.signal_count, s_qkv);
+            const DirectTpcTensor tp[] = {
+                mtt(s_.qsa_qkv_idx, bf, {Nq, 1}),
+                mtt(W("mtp.L0.attn.q_norm"), bf, {D}), mtt(W("mtp.L0.attn.k_norm"), bf, {D}),
+                mtt(c_cos, f32, {32, 1}), mtt(c_sin, f32, {32, 1}),
+                mtt(s_.qsa_q, bf, {D, NH, 1}), mtt(s_.qsa_gate, bf, {NH * D, 1}),
+                mtt(s_.qsa_k_new, bf, {D, 1, KV}), mtt(s_.qsa_v_new, bf, {D, 1, KV}),
+            };
+            m_add_tpc(*P, isa_.at("attn_qkv_prep_bf16_gaudi2"), tp, seps, {1, 1, 1, 1, 1}, 0, 1, s_qkv, c_qsc, -1);
 
-        const DirectTpcTensor ti[] = {
-            mtt(s_.qsa_qkv_idx, bf, {Nq, 1}),
-            mtt(W("mtp.L0.attn.idx_qn"), bf, {ID}), mtt(W("mtp.L0.attn.idx_kn"), bf, {ID}),
-            mtt(c_cos, f32, {32, 1}), mtt(c_sin, f32, {32, 1}),
-            mtt(tk_in, bf, {ID, 4}), mtt(tcs_in, f32, {64, 2}),
-            mtt(c_pos0, i32, {1}),
-            mtt(s_.qsa_idx_q, bf, {ID, INH, 1}),
-            mtt(m_.mtp_idx_blk_k_.address(), bf, {ID, cap_blk}),
-            mtt(tk_out, bf, {ID, 4}), mtt(tcs_out, f32, {64, 2}),
-        };
-        m_add_tpc(*P, isa_.at("q4e_qsa_idx_prep_bf16_gaudi2"), ti, seps, {1, 1, 1, 1, 1}, 0, 1, s_qkv, c_qsc, -1);
+            const DirectTpcTensor ti[] = {
+                mtt(s_.qsa_qkv_idx, bf, {Nq, 1}),
+                mtt(W("mtp.L0.attn.idx_qn"), bf, {ID}), mtt(W("mtp.L0.attn.idx_kn"), bf, {ID}),
+                mtt(c_cos, f32, {32, 1}), mtt(c_sin, f32, {32, 1}),
+                mtt(tk_in, bf, {ID, 4}), mtt(tcs_in, f32, {64, 2}),
+                mtt(c_pos0, i32, {1}),
+                mtt(s_.qsa_idx_q, bf, {ID, INH, 1}),
+                mtt(m_.mtp_idx_blk_k_.address(), bf, {ID, cap_blk}),
+                mtt(tk_out, bf, {ID, 4}), mtt(tcs_out, f32, {64, 2}),
+            };
+            m_add_tpc(*P, isa_.at("q4e_qsa_idx_prep_bf16_gaudi2"), ti, seps, {1, 1, 1, 1, 1}, 0, 1, s_qkv, c_qsc, -1);
+        }
         prepare_plan(*P, 3);
         subs.push_back(std::move(P));
     }
@@ -648,7 +786,7 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
     if (sparse_NB != 0) {
         auto P = make_sub();
         int nsob = 0;
-        {
+        if (!qsa_prep_f8s_) {
             const DirectTpcTensor tkv[] = {
                 mtt(s_.qsa_k_new, bf, {D, 1, KV}), mtt(s_.qsa_v_new, bf, {D, 1, KV}),
                 mtt(c_rows, i32, {1}),
@@ -755,12 +893,18 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
         int s_pv = -1;
         uint32_t pv_cnt = 0;
         if (sparse_NB == 0) {
-            const DirectTpcTensor tkv[] = {
-                mtt(s_.qsa_k_new, bf, {D, 1, KV}), mtt(s_.qsa_v_new, bf, {D, 1, KV}),
-                mtt(c_rows, i32, {1}),
-                mtt(kc_addr, bf, {D, cap, KV}), mtt(vc_addr, bf, {D, cap, KV}),
-            };
-            m_add_tpc(*P, isa_.at("q4e_kv_commit_bf16_gaudi2"), tkv, {}, {KV, 1, 1, 1, 1}, 0, 2, -1, 0, s_kv);
+            int qk_ws = -1;
+            uint32_t qk_wt = 0;
+            if (!qsa_prep_f8s_) {
+                const DirectTpcTensor tkv[] = {
+                    mtt(s_.qsa_k_new, bf, {D, 1, KV}), mtt(s_.qsa_v_new, bf, {D, 1, KV}),
+                    mtt(c_rows, i32, {1}),
+                    mtt(kc_addr, bf, {D, cap, KV}), mtt(vc_addr, bf, {D, cap, KV}),
+                };
+                m_add_tpc(*P, isa_.at("q4e_kv_commit_bf16_gaudi2"), tkv, {}, {KV, 1, 1, 1, 1}, 0, 2, -1, 0, s_kv);
+                qk_ws = s_kv;
+                qk_wt = 2u;
+            }
 
             const uint32_t S = dense_S;
             const auto& t_qk = mme_.at("d_qk1_" + std::to_string(S));
@@ -768,8 +912,8 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
             const uint64_t kv_stride = uint64_t(cap) * D * 2;
             const uint64_t sc_stride = uint64_t(G) * S * 2;
             const int s_qk = nsob++;
-            P->add_mme(t_qk, s_.qsa_q,            kc_addr,             s_.qsa_sc,             0, s_kv, 2, s_qk);
-            P->add_mme(t_qk, s_.qsa_q + q_stride, kc_addr + kv_stride, s_.qsa_sc + sc_stride, 0, -1,   0, s_qk);
+            P->add_mme(t_qk, s_.qsa_q,            kc_addr,             s_.qsa_sc,             0, qk_ws, qk_wt, s_qk);
+            P->add_mme(t_qk, s_.qsa_q + q_stride, kc_addr + kv_stride, s_.qsa_sc + sc_stride, 0, -1,    0,     s_qk);
 
             const int s_sm = nsob++;
             const int32_t use_mask = 0;
@@ -853,13 +997,16 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
         const uint32_t c_fx = append_hc_read_t1(*P, nsob, mtp_h_cur_.address(), "mtp.final_hc.", -1, 0, s_fx, false, true, true);
 
         const int s_lm = nsob++;
-        const auto& t_lm = mme_.at("d_lmhead_f8");
-        P->add_mme(t_lm, s_.xq_f8, fp8_q_addr("lm_head"), mtp_logits_dev_.address(), 0, s_fx, c_fx, s_lm);
+        const bool dv = (head_mode != 0);  // full-logit mode keeps the full head
+        const auto& t_lm = dv ? dv_head_mme(1) : mme_.at("d_lmhead_f8");
+        const uint32_t hn = dv ? dv_head_n() : c.vocab;
+        const uint64_t hs = dv ? dv_head_s() : fp8_snat_addr("lm_head");
+        P->add_mme(t_lm, s_.xq_f8, dv ? dv_head_q() : fp8_q_addr("lm_head"), mtp_logits_dev_.address(), 0, s_fx, c_fx, s_lm);
 
         if (head_mode == 1) {
             const DirectTpcTensor t[] = {
-                mtt(mtp_logits_dev_.address(), f32, {c.vocab, 1}),
-                mtt(fp8_snat_addr("lm_head"), f32, {c.vocab}),
+                mtt(mtp_logits_dev_.address(), f32, {hn, 1}),
+                mtt(hs, f32, {hn}),
                 mtt(mtp_am_dev_.address(), f32, {3, 1}),
                 mtt(mtp_am_dev_.address() + 256, i32, {3, 1}),
             };
@@ -867,8 +1014,8 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4MoeDirect::get_mtp_t1_plans
         } else if (head_mode == 2) {
             const uint64_t pv_off = 0, pi_off = 256ull * 3ull * 4ull, pm_off = pi_off + 256ull * 3ull * 4ull;
             const DirectTpcTensor t[] = {
-                mtt(mtp_logits_dev_.address(), f32, {c.vocab, 1}),
-                mtt(fp8_snat_addr("lm_head"), f32, {c.vocab}),
+                mtt(mtp_logits_dev_.address(), f32, {hn, 1}),
+                mtt(hs, f32, {hn}),
                 mtt(s_.xq_sc, f32, {64, 1}),
                 mtt(mtp_topk_dev_.address() + pv_off, f32, {256, 3, 1}),
                 mtt(mtp_topk_dev_.address() + pi_off, i32, {256, 3, 1}),
@@ -1163,7 +1310,6 @@ int32_t Qwen4MoeDirect::mtp_step(int32_t next_tok, uint64_t hc_in_addr, uint32_t
     std::memcpy(mtp_t1_ctrl_host_.data() + kMT1OffPos0, &pos,      4);
     m_.build_rope_tables(p1, reinterpret_cast<float*>(mtp_t1_ctrl_host_.data() + kMT1OffCos),
                          reinterpret_cast<float*>(mtp_t1_ctrl_host_.data() + kMT1OffSin));
-    rt_->pdma_h2d_sync(mtp_t1_ctrl_host_.data(), mtp_t1_ctrl_dev_.address(), kMT1CtrlBytes);
 
     const uint32_t cur_len = pos + 1;
     const bool use_sparse = (cur_len > c.indexer_budget);
@@ -1182,7 +1328,28 @@ int32_t Qwen4MoeDirect::mtp_step(int32_t next_tok, uint64_t hc_in_addr, uint32_t
     subs[0]->patch_addr(0, hc_in_addr);
     std::array<DirectPlan*, 6> ch{};
     for (size_t i = 0; i < subs.size(); ++i) ch[i] = subs[i].get();
-    rt_->run_chain(std::span<DirectPlan* const>(ch.data(), subs.size()));
+
+    uint64_t d2h_dev = 0;
+    void* d2h_host = nullptr;
+    size_t d2h_bytes = 0;
+    if (head_mode == 0 && logits_out) {
+        logits_out->resize(c.vocab);
+        d2h_dev = mtp_logits_dev_.address();
+        d2h_host = logits_out->data();
+        d2h_bytes = uint64_t(c.vocab) * 4;
+    } else if (head_mode == 2 && topk64_out) {
+        if (mtp_topk_host_.size() != mtp_topk_dev_.size()) mtp_topk_host_.resize(mtp_topk_dev_.size());
+        d2h_dev = mtp_topk_dev_.address();
+        d2h_host = mtp_topk_host_.data();
+        d2h_bytes = mtp_topk_host_.size();
+    } else if (head_mode == 1) {
+        d2h_dev = mtp_am_dev_.address();
+        d2h_host = mtp_am_host_;
+        d2h_bytes = 512;
+    }
+    rt_->run_chain_io(std::span<DirectPlan* const>(ch.data(), subs.size()),
+                      mtp_t1_ctrl_host_.data(), mtp_t1_ctrl_dev_.address(), kMT1CtrlBytes,
+                      d2h_dev, d2h_host, d2h_bytes);
 
     if (commit_kv) {
         m_.mtp_side_ = 1 - side;
@@ -1190,40 +1357,52 @@ int32_t Qwen4MoeDirect::mtp_step(int32_t next_tok, uint64_t hc_in_addr, uint32_t
     }
 
     if (head_mode == 0 && logits_out) {
-        logits_out->resize(c.vocab);
-        rt_->pdma_d2h_sync(mtp_logits_dev_.address(), logits_out->data(), uint64_t(c.vocab) * 4);
         return int32_t(std::max_element(logits_out->begin(), logits_out->end()) - logits_out->begin());
     }
-    return read_mtp_step0_result(head_mode == 2 && topk64_out != nullptr, topk64_out);
+    return read_mtp_step0_result(head_mode == 2 && topk64_out != nullptr, topk64_out, /*d2h_already_done=*/d2h_bytes > 0);
 }
 
-int32_t Qwen4MoeDirect::read_mtp_step0_result(bool topk64, TopK64Part* tk_out) {
+void Qwen4MoeDirect::append_mtp_step0_d2h(bool topk64, std::vector<DirectRuntime::PdmaD2H>& d2h_out) {
+    if (topk64) {
+        if (mtp_topk_host_.size() != mtp_topk_dev_.size()) mtp_topk_host_.resize(mtp_topk_dev_.size());
+        d2h_out.push_back({mtp_topk_dev_.address(), mtp_topk_host_.data(), uint32_t(mtp_topk_dev_.size())});
+    } else {
+        d2h_out.push_back({mtp_am_dev_.address(), mtp_am_host_, 512u});
+    }
+}
+
+int32_t Qwen4MoeDirect::read_mtp_step0_result(bool topk64, TopK64Part* tk_out, bool d2h_already_done) {
     if (topk64 && tk_out) {
         const uint64_t pv_off = 0, pi_off = 256ull * 3ull * 4ull, pm_off = pi_off + 256ull * 3ull * 4ull;
         if (mtp_topk_host_.size() != mtp_topk_dev_.size()) mtp_topk_host_.resize(mtp_topk_dev_.size());
-        rt_->pdma_d2h_sync(mtp_topk_dev_.address(), mtp_topk_host_.data(), mtp_topk_host_.size());
+        if (!d2h_already_done) {
+            rt_->pdma_d2h_sync(mtp_topk_dev_.address(), mtp_topk_host_.data(), mtp_topk_host_.size());
+        }
         std::memcpy(tk_out->val.data(), mtp_topk_host_.data() + pv_off, 768 * sizeof(float));
         std::memcpy(tk_out->idx.data(), mtp_topk_host_.data() + pi_off, 768 * sizeof(int32_t));
         const auto* pm = reinterpret_cast<const float*>(mtp_topk_host_.data() + pm_off);
         tk_out->max_bound = std::max(pm[0], std::max(pm[64], pm[128]));
         tk_out->row_xsc   = pm[1];
+        dv_map_topk(*tk_out);
         int best = 0;
         for (int i = 1; i < 768; ++i)
             if (tk_out->val[i] > tk_out->val[best]) best = i;
         return tk_out->idx[best];
     }
-    uint8_t am[512];
-    rt_->pdma_d2h_sync(mtp_am_dev_.address(), am, 512);
-    const auto* vals = reinterpret_cast<const float*>(am);
-    const auto* idxs = reinterpret_cast<const int32_t*>(am + 256);
+    if (!d2h_already_done) {
+        rt_->pdma_d2h_sync(mtp_am_dev_.address(), mtp_am_host_, 512);
+    }
+    const auto* vals = reinterpret_cast<const float*>(mtp_am_host_);
+    const auto* idxs = reinterpret_cast<const int32_t*>(mtp_am_host_ + 256);
     int best = 0;
     for (int i = 1; i < 3; ++i) if (vals[i] > vals[best]) best = i;
-    return idxs[best];
+    return dv_map(idxs[best]);
 }
 
 bool Qwen4MoeDirect::prepare_mtp_wave_plans(uint32_t acc, std::span<const int32_t> next_tokens, uint32_t pos0,
                                             bool topk64, DirectPlan*& kv_plan_out, std::vector<DirectPlan*>& t1_plans_out,
-                                            int& side_after_out, uint32_t kv_lane, uint32_t t1_lane) {
+                                            int& side_after_out, uint32_t kv_lane, uint32_t t1_lane,
+                                            std::vector<DirectRuntime::PdmaH2D>* h2d_out) {
     kv_plan_out = nullptr;
     t1_plans_out.clear();
     if (!mtp_ready_ || acc == 0 || acc > 9u || next_tokens.size() < acc) return false;
@@ -1260,7 +1439,11 @@ bool Qwen4MoeDirect::prepare_mtp_wave_plans(uint32_t acc, std::span<const int32_
             {mtp_ctrl_host_.data(),            mtp_ctrl_dev_.address(),            uint32_t(kMOffCos + uint64_t(T) * 32u * 4u)},
             {mtp_ctrl_host_.data() + kMOffSin, mtp_ctrl_dev_.address() + kMOffSin, uint32_t(uint64_t(T) * 32u * 4u)},
         };
-        rt_->pdma_h2d_scatter_sync(xfers);
+        if (h2d_out) {
+            for (const auto& x : xfers) h2d_out->push_back(x);
+        } else {
+            rt_->pdma_h2d_scatter_sync(xfers);
+        }
 
         DirectPlan& pk = get_mtp_kv_only_plan(T, kv_lane);
         pk.patch_addr(0, v_hc_last_.address());
@@ -1284,7 +1467,11 @@ bool Qwen4MoeDirect::prepare_mtp_wave_plans(uint32_t acc, std::span<const int32_
     std::memcpy(mtp_t1_ctrl_host_.data() + kMT1OffPos0, &pos_last, 4);
     m_.build_rope_tables(p1, reinterpret_cast<float*>(mtp_t1_ctrl_host_.data() + kMT1OffCos),
                          reinterpret_cast<float*>(mtp_t1_ctrl_host_.data() + kMT1OffSin));
-    rt_->pdma_h2d_sync(mtp_t1_ctrl_host_.data(), mtp_t1_ctrl_dev_.address(), kMT1CtrlBytes);
+    if (h2d_out) {
+        h2d_out->push_back({mtp_t1_ctrl_host_.data(), mtp_t1_ctrl_dev_.address(), uint32_t(kMT1CtrlBytes)});
+    } else {
+        rt_->pdma_h2d_sync(mtp_t1_ctrl_host_.data(), mtp_t1_ctrl_dev_.address(), kMT1CtrlBytes);
+    }
 
     const uint32_t cur_len = pos_last + 1u;
     const bool use_sparse = (cur_len > c.indexer_budget);
@@ -1301,7 +1488,8 @@ bool Qwen4MoeDirect::prepare_mtp_wave_plans(uint32_t acc, std::span<const int32_
 }
 
 DirectPlan* Qwen4MoeDirect::prepare_mtp_kv_only_wave_plan(uint32_t acc, std::span<const int32_t> next_tokens,
-                                                          uint32_t pos0, uint32_t lane, int& side_after_out) {
+                                                          uint32_t pos0, uint32_t lane, int& side_after_out,
+                                                          std::vector<DirectRuntime::PdmaH2D>* h2d_out) {
     if (!mtp_ready_ || acc == 0 || acc > 8u || next_tokens.size() < acc) return nullptr;
     if (sram_w_dirty_) restore_sram_weights();
     if (pos0 + acc > m_.cap_) m_.set_capacity(m_.round_capacity(pos0 + acc));
@@ -1332,7 +1520,11 @@ DirectPlan* Qwen4MoeDirect::prepare_mtp_kv_only_wave_plan(uint32_t acc, std::spa
         {mtp_ctrl_host_.data(),            mtp_ctrl_dev_.address(),            uint32_t(kMOffCos + uint64_t(T) * 32u * 4u)},
         {mtp_ctrl_host_.data() + kMOffSin, mtp_ctrl_dev_.address() + kMOffSin, uint32_t(uint64_t(T) * 32u * 4u)},
     };
-    rt_->pdma_h2d_scatter_sync(xfers);
+    if (h2d_out) {
+        for (const auto& x : xfers) h2d_out->push_back(x);
+    } else {
+        rt_->pdma_h2d_scatter_sync(xfers);
+    }
 
     const int side = m_.mtp_side_;
     DirectPlan& pk = get_mtp_kv_only_plan(T, lane);
@@ -1458,6 +1650,16 @@ void Qwen4MoeDirect::mtp_sync_after_commit(uint32_t acc, std::span<const int32_t
 
 void Qwen4MoeDirect::download_mtp_raw_logits_rescaled(float row_xsc, float* dst) {
     const uint64_t V = m_.cfg_.vocab;
+    if (dv_n_) {  // pruned head: tokens outside the draft vocab have probability 0 under the draft
+        std::vector<float> raw(dv_n_);
+        rt_->pdma_d2h_sync(mtp_logits_dev_.address(), raw.data(), uint64_t(dv_n_) * sizeof(float));
+        std::fill(dst, dst + V, -std::numeric_limits<float>::infinity());
+        for (uint32_t r = 0; r < dv_n_; ++r) {
+            const int32_t id = dv_ids_[r];
+            dst[id] = raw[r] * lm_w_scale_host_[size_t(id)] * row_xsc;
+        }
+        return;
+    }
     rt_->pdma_d2h_sync(mtp_logits_dev_.address(), dst, V * sizeof(float));
     for (uint64_t i = 0; i < V; ++i) dst[i] *= lm_w_scale_host_[i] * row_xsc;
 }
@@ -1509,12 +1711,12 @@ DirectPlan& Qwen4MoeDirect::get_mtp_v4_plan(uint32_t dense_S) {
     auto W = [&](const std::string& nm) { return weight_addr(nm); };
     const auto bf = DType::BF16, f32 = DType::F32, i32 = DType::I32, f8 = DType::F8;
     const auto seps = msrf(c.eps);
-    const uint64_t c_ids  = mtp_ctrl_dev_.address() + kMOffIds;
-    const uint64_t c_rows = mtp_ctrl_dev_.address() + kMOffRows;
-    const uint64_t c_pos0 = mtp_ctrl_dev_.address() + kMOffPos0;
-    const uint64_t c_cos  = mtp_ctrl_dev_.address() + kMOffCos;
-    const uint64_t c_sin  = mtp_ctrl_dev_.address() + kMOffSin;
-    const uint64_t c_anc  = mtp_ctrl_dev_.address() + kMOffAnc;
+    const uint64_t c_ids  = mtp_ctrl_dev_.address() + kMOffV4Ids;
+    const uint64_t c_rows = mtp_ctrl_dev_.address() + kMOffV4Rows;
+    const uint64_t c_pos0 = mtp_ctrl_dev_.address() + kMOffV4Pos0;
+    const uint64_t c_cos  = mtp_ctrl_dev_.address() + kMOffV4Cos;
+    const uint64_t c_sin  = mtp_ctrl_dev_.address() + kMOffV4Sin;
+    const uint64_t c_anc  = mtp_ctrl_dev_.address() + kMOffV4Anc;
     const uint64_t qkv_l  = v_qsa_qkv_idx_.address();
 
     // Disjoint SRAM buffers inside v_ for pre-FC Stage 1..3 (all idle before Stage 4!):
@@ -1569,31 +1771,10 @@ DirectPlan& Qwen4MoeDirect::get_mtp_v4_plan(uint32_t dense_S) {
     uint32_t c_ainj = 0;
     const uint32_t c_xa = v_append_hc_read(*P, nsob, V, v_.h0, "mtp.L0.ahc.", s_post, V, s_xa, true, true, true, false, s_om, &c_ainj);
 
-    // 5. QSA QKV + Rescale + Prep + Tree Attention (Dense OR O(1) Sparse S=2048!)
+    // 5. QSA QKV + Fused FP8-Rescale+Prep+QPack+KV-Commit + Tree Attention (Dense OR O(1) Sparse S=2048!)
     const int s_qm = nsob++;
     const auto& t_qkv = mme_.at("v4_qsa_qkv_idx_f8");
     P->add_mme(t_qkv, v_.xq_f8, fp8_q_addr("mtp.L0.attn.qkv_idx"), qkv_l, 0, s_xa, c_xa, s_qm);
-    const int s_qkv = nsob++;
-    uint32_t c_qkv = 0;
-    {
-        const DirectTpcTensor t[] = {
-            mtt(qkv_l, bf, {Nq, V}), mtt(v_.xq_sc, f32, {64, V}),
-            mtt(fp8_sint_addr("mtp.L0.attn.qkv_idx"), f32, {Nq}), mtt(qkv_l, bf, {Nq, V}),
-        };
-        c_qkv = m_add_tpc(*P, isa_.at("q4e_fp8_rescale_bf16_gaudi2"), t, {},
-                          {(Nq / 128) * V, 1, 1, 1, 1}, 0, 24, s_qm, t_qkv.signal_count, s_qkv);
-    }
-    const int s_prep = nsob++;
-    {
-        const DirectTpcTensor tp[] = {
-            mtt(qkv_l, bf, {Nq, V}),
-            mtt(W("mtp.L0.attn.q_norm"), bf, {D}), mtt(W("mtp.L0.attn.k_norm"), bf, {D}),
-            mtt(c_cos, f32, {32, V}), mtt(c_sin, f32, {32, V}),
-            mtt(v_.qsa_q, bf, {D, NH, V}), mtt(v_.qsa_gate, bf, {NH * D, V}),
-            mtt(v_.qsa_k_new, bf, {D, V, KV}), mtt(v_.qsa_v_new, bf, {D, V, KV}),
-        };
-        m_add_tpc(*P, isa_.at("attn_qkv_prep_bf16_gaudi2"), tp, seps, {V, 1, 1, 1, 1}, 0, V, s_qkv, c_qkv, s_prep);
-    }
 
     const uint64_t q_stride = uint64_t(G * V) * D * 2;
     int s_pv = nsob++;
@@ -1604,7 +1785,38 @@ DirectPlan& Qwen4MoeDirect::get_mtp_v4_plan(uint32_t dense_S) {
         const uint64_t kv_stride = uint64_t(cap) * D * 2;
         const uint64_t sc_stride = uint64_t(G * V) * S * 2;
         const int s_kv = nsob++;
-        {
+        uint32_t kv_wait_cnt = 0;
+        if (qsa_prep_f8s_) {
+            struct { float eps; int32_t write_kv_new; } qp_prm{c.eps, 0};
+            const DirectTpcTensor tp[] = {
+                mtt(qkv_l, bf, {Nq, V}), mtt(v_.xq_sc, f32, {64, V}),
+                mtt(fp8_sint_addr("mtp.L0.attn.qkv_idx"), f32, {Nq}),
+                mtt(W("mtp.L0.attn.q_norm"), bf, {D}), mtt(W("mtp.L0.attn.k_norm"), bf, {D}),
+                mtt(c_cos, f32, {32, V}), mtt(c_sin, f32, {32, V}), mtt(c_rows, i32, {V}),
+                mtt(v_.attn_gated, bf, {D, G * V, KV}), mtt(v_.qsa_gate, bf, {NH * D, V}),
+                mtt(kc_addr, bf, {D, cap, KV}), mtt(vc_addr, bf, {D, cap, KV}),
+                mtt(v_.qsa_k_new, bf, {D, V, KV}), mtt(v_.qsa_v_new, bf, {D, V, KV}),
+            };
+            const int qp_tags[] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, 2, -1, -1};
+            kv_wait_cnt = m_add_tpc(*P, isa_.at("q4m_qsa_qkv_prep_pack_commit_f8s_bf16_gaudi2"), tp, msrf(qp_prm),
+                                    {((NH / 2) + 1) * V, 1, 1, 1, 1}, 0, 24, s_qm, t_qkv.signal_count, s_kv, 0xa, qp_tags);
+        } else {
+            const int s_qkv = nsob++;
+            const DirectTpcTensor t[] = {
+                mtt(qkv_l, bf, {Nq, V}), mtt(v_.xq_sc, f32, {64, V}),
+                mtt(fp8_sint_addr("mtp.L0.attn.qkv_idx"), f32, {Nq}), mtt(qkv_l, bf, {Nq, V}),
+            };
+            const uint32_t c_qkv = m_add_tpc(*P, isa_.at("q4e_fp8_rescale_bf16_gaudi2"), t, {},
+                                             {(Nq / 128) * V, 1, 1, 1, 1}, 0, 24, s_qm, t_qkv.signal_count, s_qkv);
+            const int s_prep = nsob++;
+            const DirectTpcTensor tp[] = {
+                mtt(qkv_l, bf, {Nq, V}),
+                mtt(W("mtp.L0.attn.q_norm"), bf, {D}), mtt(W("mtp.L0.attn.k_norm"), bf, {D}),
+                mtt(c_cos, f32, {32, V}), mtt(c_sin, f32, {32, V}),
+                mtt(v_.qsa_q, bf, {D, NH, V}), mtt(v_.qsa_gate, bf, {NH * D, V}),
+                mtt(v_.qsa_k_new, bf, {D, V, KV}), mtt(v_.qsa_v_new, bf, {D, V, KV}),
+            };
+            m_add_tpc(*P, isa_.at("attn_qkv_prep_bf16_gaudi2"), tp, seps, {V, 1, 1, 1, 1}, 0, V, s_qkv, c_qkv, s_prep);
             const DirectTpcTensor tkv[] = {
                 mtt(v_.qsa_k_new, bf, {D, V, KV}), mtt(v_.qsa_v_new, bf, {D, V, KV}),
                 mtt(c_rows, i32, {V}),
@@ -1612,15 +1824,16 @@ DirectPlan& Qwen4MoeDirect::get_mtp_v4_plan(uint32_t dense_S) {
             };
             const int kv_tags[] = {-1, -1, -1, 1, 2};
             m_add_tpc(*P, isa_.at("q4e_kv_commit_bf16_gaudi2"), tkv, {}, {KV, V, 1, 1, 1}, 1, V, s_prep, V, s_kv, 0xa, kv_tags);
+            const DirectTpcTensor tqp[] = {mtt(v_.qsa_q, bf, {D, NH, V}), mtt(v_.attn_gated, bf, {D, G * V, KV})};
+            const uint32_t c_qp = m_add_tpc(*P, isa_.at("q4e_qsa_qpack_v8_bf16_gaudi2"), tqp, {}, {NH * V, 1, 1, 1, 1}, 0, 24, s_prep, V, s_kv);
+            kv_wait_cnt = V + c_qp;
         }
-        const DirectTpcTensor tqp[] = {mtt(v_.qsa_q, bf, {D, NH, V}), mtt(v_.attn_gated, bf, {D, G * V, KV})};
-        const uint32_t c_qp = m_add_tpc(*P, isa_.at("q4e_qsa_qpack_v8_bf16_gaudi2"), tqp, {}, {NH * V, 1, 1, 1, 1}, 0, 24, s_prep, V, s_kv);
 
         const auto& t_qk = mme_.at("v4_qk_" + std::to_string(S));
         const auto& t_pv = mme_.at("v4_pv_" + std::to_string(S));
         const int s_qk = nsob++;
-        P->add_mme(t_qk, v_.attn_gated,            kc_addr,             v_.qsa_sc,             0, s_kv, V + c_qp, s_qk, {-1, 1, -1, -1});
-        P->add_mme(t_qk, v_.attn_gated + q_stride, kc_addr + kv_stride, v_.qsa_sc + sc_stride, 0, -1,   0,        s_qk, {-1, 3, -1, -1});
+        P->add_mme(t_qk, v_.attn_gated,            kc_addr,             v_.qsa_sc,             0, s_kv, kv_wait_cnt, s_qk, {-1, 1, -1, -1});
+        P->add_mme(t_qk, v_.attn_gated + q_stride, kc_addr + kv_stride, v_.qsa_sc + sc_stride, 0, -1,   0,           s_qk, {-1, 3, -1, -1});
 
         const int s_sm = nsob++;
         const DirectTpcTensor tsm[] = {
@@ -1638,22 +1851,53 @@ DirectPlan& Qwen4MoeDirect::get_mtp_v4_plan(uint32_t dense_S) {
         const uint64_t sel_stride = uint64_t(S) * D * 2;
         const uint64_t sc_stride  = uint64_t(G * V) * S * 2;
         const int s_kv = nsob++;
-        {
+        uint32_t kv_wait_cnt = 0;
+        if (qsa_prep_f8s_) {
+            struct { float eps; int32_t write_kv_new; } qp_prm{c.eps, 0};
+            const DirectTpcTensor tp[] = {
+                mtt(qkv_l, bf, {Nq, V}), mtt(v_.xq_sc, f32, {64, V}),
+                mtt(fp8_sint_addr("mtp.L0.attn.qkv_idx"), f32, {Nq}),
+                mtt(W("mtp.L0.attn.q_norm"), bf, {D}), mtt(W("mtp.L0.attn.k_norm"), bf, {D}),
+                mtt(c_cos, f32, {32, V}), mtt(c_sin, f32, {32, V}), mtt(c_rows, i32, {V}),
+                mtt(v_.attn_gated, bf, {D, G * V, KV}), mtt(v_.qsa_gate, bf, {NH * D, V}),
+                mtt(v_.qsa_sel_k, bf, {D, S, KV}), mtt(v_.qsa_sel_v, bf, {D, S, KV}),
+                mtt(v_.qsa_k_new, bf, {D, V, KV}), mtt(v_.qsa_v_new, bf, {D, V, KV}),
+            };
+            kv_wait_cnt = m_add_tpc(*P, isa_.at("q4m_qsa_qkv_prep_pack_commit_f8s_bf16_gaudi2"), tp, msrf(qp_prm),
+                                    {((NH / 2) + 1) * V, 1, 1, 1, 1}, 0, 24, s_qm, t_qkv.signal_count, s_kv);
+        } else {
+            const int s_qkv = nsob++;
+            const DirectTpcTensor t[] = {
+                mtt(qkv_l, bf, {Nq, V}), mtt(v_.xq_sc, f32, {64, V}),
+                mtt(fp8_sint_addr("mtp.L0.attn.qkv_idx"), f32, {Nq}), mtt(qkv_l, bf, {Nq, V}),
+            };
+            const uint32_t c_qkv = m_add_tpc(*P, isa_.at("q4e_fp8_rescale_bf16_gaudi2"), t, {},
+                                             {(Nq / 128) * V, 1, 1, 1, 1}, 0, 24, s_qm, t_qkv.signal_count, s_qkv);
+            const int s_prep = nsob++;
+            const DirectTpcTensor tp[] = {
+                mtt(qkv_l, bf, {Nq, V}),
+                mtt(W("mtp.L0.attn.q_norm"), bf, {D}), mtt(W("mtp.L0.attn.k_norm"), bf, {D}),
+                mtt(c_cos, f32, {32, V}), mtt(c_sin, f32, {32, V}),
+                mtt(v_.qsa_q, bf, {D, NH, V}), mtt(v_.qsa_gate, bf, {NH * D, V}),
+                mtt(v_.qsa_k_new, bf, {D, V, KV}), mtt(v_.qsa_v_new, bf, {D, V, KV}),
+            };
+            m_add_tpc(*P, isa_.at("attn_qkv_prep_bf16_gaudi2"), tp, seps, {V, 1, 1, 1, 1}, 0, V, s_qkv, c_qkv, s_prep);
             const DirectTpcTensor tkv[] = {
                 mtt(v_.qsa_k_new, bf, {D, V, KV}), mtt(v_.qsa_v_new, bf, {D, V, KV}),
                 mtt(c_rows, i32, {V}),
                 mtt(v_.qsa_sel_k, bf, {D, S, KV}), mtt(v_.qsa_sel_v, bf, {D, S, KV}),
             };
             m_add_tpc(*P, isa_.at("q4e_kv_commit_bf16_gaudi2"), tkv, {}, {KV, V, 1, 1, 1}, 1, V, s_prep, V, s_kv);
+            const DirectTpcTensor tqp[] = {mtt(v_.qsa_q, bf, {D, NH, V}), mtt(v_.attn_gated, bf, {D, G * V, KV})};
+            const uint32_t c_qp = m_add_tpc(*P, isa_.at("q4e_qsa_qpack_v8_bf16_gaudi2"), tqp, {}, {NH * V, 1, 1, 1, 1}, 0, 24, s_prep, V, s_kv);
+            kv_wait_cnt = V + c_qp;
         }
-        const DirectTpcTensor tqp[] = {mtt(v_.qsa_q, bf, {D, NH, V}), mtt(v_.attn_gated, bf, {D, G * V, KV})};
-        const uint32_t c_qp = m_add_tpc(*P, isa_.at("q4e_qsa_qpack_v8_bf16_gaudi2"), tqp, {}, {NH * V, 1, 1, 1, 1}, 0, 24, s_prep, V, s_kv);
 
         const auto& t_qk = mme_.at("v4_qk_2048");
         const auto& t_pv = mme_.at("v4_pv_2048");
         const int s_qk = nsob++;
-        P->add_mme(t_qk, v_.attn_gated,            v_.qsa_sel_k,              v_.qsa_sc,             0, s_kv, V + c_qp, s_qk);
-        P->add_mme(t_qk, v_.attn_gated + q_stride, v_.qsa_sel_k + sel_stride, v_.qsa_sc + sc_stride, 0, -1,   0,        s_qk);
+        P->add_mme(t_qk, v_.attn_gated,            v_.qsa_sel_k,              v_.qsa_sc,             0, s_kv, kv_wait_cnt, s_qk);
+        P->add_mme(t_qk, v_.attn_gated + q_stride, v_.qsa_sel_k + sel_stride, v_.qsa_sc + sc_stride, 0, -1,   0,           s_qk);
 
         const int s_sm = nsob++;
         const DirectTpcTensor tsm[] = {
@@ -1696,19 +1940,19 @@ DirectPlan& Qwen4MoeDirect::get_mtp_v4_plan(uint32_t dense_S) {
     const uint32_t c_moe = v_append_moe(*P, nsob, V, V, "mtp.L0.", v_.h1, mtp_h_cur_.address(), s_hmid, V, s_moe,
                                         "mtp.final_hc.norm", 0, -1, false, /*h_out_tag=*/0);
 
-    // 7. mtp.final_hc read -> v4_lmhead_f8 -> q4e_topk64_part_f8s (4 rows -> v_topk_dev_!)
+    // 7. mtp.final_hc read -> v4_lmhead_f8 -> q4e_topk64_part_f8s (4 rows tightly packed -> 27,648 B!)
     const int s_fx = nsob++;
     const uint32_t c_fx = v_append_hc_read(*P, nsob, V, mtp_h_cur_.address(), "mtp.final_hc.", s_moe, c_moe, s_fx, false, true, true, false);
     const int s_lm = nsob++;
-    const auto& t_lm = mme_.at("v4_lmhead_f8");
-    P->add_mme(t_lm, v_.xq_f8, fp8_q_addr("lm_head"), v_logits_dev_.address(), 0, s_fx, c_fx, s_lm);
+    const auto& t_lm = dv_head_mme(4);
+    P->add_mme(t_lm, v_.xq_f8, dv_head_q(), v_logits_dev_.address(), 0, s_fx, c_fx, s_lm);
     {
         const uint64_t pv_off = 0;
-        const uint64_t pi_off = 256ull * 3ull * 16ull * 4ull;
-        const uint64_t pm_off = pi_off + 256ull * 3ull * 16ull * 4ull;
+        const uint64_t pi_off = 256ull * 3ull * uint64_t(V) * 4ull;
+        const uint64_t pm_off = pi_off + 256ull * 3ull * uint64_t(V) * 4ull;
         const DirectTpcTensor t[] = {
-            mtt(v_logits_dev_.address(), f32, {c.vocab, V}),
-            mtt(fp8_snat_addr("lm_head"), f32, {c.vocab}),
+            mtt(v_logits_dev_.address(), f32, {dv_head_n(), V}),
+            mtt(dv_head_s(), f32, {dv_head_n()}),
             mtt(v_.xq_sc, f32, {64, V}),
             mtt(v_topk_dev_.address() + pv_off, f32, {256, 3, V}),
             mtt(v_topk_dev_.address() + pi_off, i32, {256, 3, V}),
@@ -1734,22 +1978,12 @@ void Qwen4MoeDirect::mtp_step_v4(const int32_t ids[4], const int32_t hidx[4], co
     const int32_t mp = int32_t(depth_pos) + int32_t(m_.mrope_delta_);
     const std::array<int32_t, 3> p4[4] = {{mp, mp, mp}, {mp, mp, mp}, {mp, mp, mp}, {mp, mp, mp}};
 
-    std::memcpy(mtp_ctrl_host_.data() + kMOffIds,  ids_hidx, 32);
-    std::memcpy(mtp_ctrl_host_.data() + kMOffRows, rows,     16);
-    std::memcpy(mtp_ctrl_host_.data() + kMOffPos0, &p0,       4);
-    std::memcpy(mtp_ctrl_host_.data() + kMOffAnc,  anc_mask, 16);
-    m_.build_rope_tables(p4, reinterpret_cast<float*>(mtp_ctrl_host_.data() + kMOffCos),
-                         reinterpret_cast<float*>(mtp_ctrl_host_.data() + kMOffSin));
-
-    const DirectRuntime::PdmaH2D xfers[] = {
-        {mtp_ctrl_host_.data() + kMOffIds,  mtp_ctrl_dev_.address() + kMOffIds,  32u},
-        {mtp_ctrl_host_.data() + kMOffRows, mtp_ctrl_dev_.address() + kMOffRows, 16u},
-        {mtp_ctrl_host_.data() + kMOffPos0, mtp_ctrl_dev_.address() + kMOffPos0,  4u},
-        {mtp_ctrl_host_.data() + kMOffCos,  mtp_ctrl_dev_.address() + kMOffCos,  4u * 32u * 4u},
-        {mtp_ctrl_host_.data() + kMOffSin,  mtp_ctrl_dev_.address() + kMOffSin,  4u * 32u * 4u},
-        {mtp_ctrl_host_.data() + kMOffAnc,  mtp_ctrl_dev_.address() + kMOffAnc,  16u},
-    };
-    rt_->pdma_h2d_scatter_sync(xfers);
+    std::memcpy(mtp_ctrl_host_.data() + kMOffV4Ids,  ids_hidx, 32);
+    std::memcpy(mtp_ctrl_host_.data() + kMOffV4Rows, rows,     16);
+    std::memcpy(mtp_ctrl_host_.data() + kMOffV4Pos0, &p0,       4);
+    std::memcpy(mtp_ctrl_host_.data() + kMOffV4Anc,  anc_mask, 16);
+    m_.build_rope_tables(p4, reinterpret_cast<float*>(mtp_ctrl_host_.data() + kMOffV4Cos),
+                         reinterpret_cast<float*>(mtp_ctrl_host_.data() + kMOffV4Sin));
 
     DirectPlan& P = get_mtp_v4_plan(is_sparse ? 0u : dense_S);
     P.patch_addr(0, mtp_h_cur_.address() + uint64_t(out_h_row) * uint64_t(c.hc_hidden()) * 2ull);
@@ -1761,8 +1995,29 @@ void Qwen4MoeDirect::mtp_step_v4(const int32_t ids[4], const int32_t hidx[4], co
         P.patch_addr(3, kc + kv_stride);
         P.patch_addr(4, vc + kv_stride);
     }
-    P.run();
-    download_v_topk64_all(4, out_tk);
+    constexpr uint64_t pv_off = 0;
+    constexpr uint64_t pi_off = 256ull * 3ull * 4ull * 4ull;
+    constexpr uint64_t pm_off = pi_off + 256ull * 3ull * 4ull * 4ull;
+    constexpr uint64_t v4_tk_bytes = 4ull * (256ull + 256ull + 64ull) * 3ull * 4ull;  // 27,648 B
+    if (v_topk_host_.size() < v4_tk_bytes) v_topk_host_.resize(v_topk_dev_.size());
+    v_topk_cached_V_ = 0;
+    DirectPlan* p1[1] = {&P};
+    rt_->run_chain_io(p1,
+                      mtp_ctrl_host_.data() + kMOffV4Ids, mtp_ctrl_dev_.address() + kMOffV4Ids, kMV4CtrlBytes,
+                      v_topk_dev_.address(), v_topk_host_.data(), v4_tk_bytes);
+    const auto* pv = reinterpret_cast<const float*>(v_topk_host_.data() + pv_off);
+    const auto* pi = reinterpret_cast<const int32_t*>(v_topk_host_.data() + pi_off);
+    const auto* pm = reinterpret_cast<const float*>(v_topk_host_.data() + pm_off);
+    for (uint32_t r = 0; r < 4; ++r) {
+        std::memcpy(out_tk[r].val.data(), pv + size_t(r) * 768, 768 * sizeof(float));
+        std::memcpy(out_tk[r].idx.data(), pi + size_t(r) * 768, 768 * sizeof(int32_t));
+        const float m0 = pm[(size_t(r) * 3 + 0) * 64 + 0];
+        const float m1 = pm[(size_t(r) * 3 + 1) * 64 + 0];
+        const float m2 = pm[(size_t(r) * 3 + 2) * 64 + 0];
+        out_tk[r].max_bound = std::max(m0, std::max(m1, m2));
+        out_tk[r].row_xsc   = pm[(size_t(r) * 3 + 0) * 64 + 1];
+        dv_map_topk(out_tk[r]);
+    }
 }
 
 void Qwen4MoeDirect::mtp_build_tree_after_step0(int32_t anchor_tok, uint32_t p0, const TopK64Part& step0_tk,
@@ -1784,7 +2039,7 @@ void Qwen4MoeDirect::mtp_build_tree_after_step0(int32_t anchor_tok, uint32_t p0,
     const float eff_temp = [&]() {
         if (temp > 1e-6f) return temp;
         const char* e = std::getenv("G2E_Q4M_MTP_TREE_TEMP");
-        return (e && *e) ? std::max(0.15f, float(std::atof(e))) : 0.75f;
+        return (e && *e) ? std::max(0.15f, float(std::atof(e))) : 0.60f;
     }();
     const float inv_t = 1.0f / eff_temp;
     int ru_cursor = 0;
@@ -1796,16 +2051,28 @@ void Qwen4MoeDirect::mtp_build_tree_after_step0(int32_t anchor_tok, uint32_t p0,
     };
 
     auto extract_dist16 = [&](const TopK64Part& tk, std::array<int32_t, 16>& ids16, std::array<float, 16>& q16) {
-        std::array<std::pair<float, int32_t>, 768> cands;
-        for (int i = 0; i < 768; ++i) cands[size_t(i)] = {tk.val[size_t(i)], tk.idx[size_t(i)]};
+        std::array<std::pair<float, int32_t>, 24> cands;
+        int nt = 0;
+        float cut = -3.4e38f;
+        for (int i = 0; i < 768; ++i) {
+            const float v = tk.val[size_t(i)];
+            if (nt == 24 && v <= cut) continue;
+            const int32_t id = tk.idx[size_t(i)];
+            int pos = nt;
+            if (pos == 24) pos = 23; else ++nt;
+            while (pos > 0 && v > cands[size_t(pos - 1)].first) {
+                cands[size_t(pos)] = cands[size_t(pos - 1)];
+                --pos;
+            }
+            cands[size_t(pos)] = {v, id};
+            if (nt == 24) cut = cands[23].first;
+        }
         const int keep_k = (is_sample && top_k > 0 && top_k < 16) ? top_k : 16;
-        std::partial_sort(cands.begin(), cands.begin() + 24, cands.end(),
-                          [](const auto& a, const auto& b) { return a.first > b.first; });
         int n = 0;
         float lg[16]{};
-        ids16.fill(cands[0].second);
+        ids16.fill(nt > 0 ? cands[0].second : 0);
         q16.fill(0.0f);
-        for (int i = 0; i < 24 && n < keep_k; ++i) {
+        for (int i = 0; i < nt && n < keep_k; ++i) {
             const int32_t tid = cands[size_t(i)].second;
             bool dup = false;
             for (int k = 0; k < n; ++k) if (ids16[size_t(k)] == tid) { dup = true; break; }
@@ -1909,69 +2176,95 @@ void Qwen4MoeDirect::mtp_build_tree_after_step0(int32_t anchor_tok, uint32_t p0,
     std::array<float, 4> d1_w{};
     pick_top4_children(pool[0].cands16, pool[0].q16, 1.0f, d1_tok, d1_w);
 
-    // Hybrid MTP Smart-4 (mode == -2):
-    // - High-confidence depth-1 (q1 >= gate1): 1x mtp_step (0.45ms) -> if q2 >= gate2, 2nd mtp_step for Depth-3 chain (max acc=4)!
-    //   Else skip 2nd step (-0.45ms!) and fill 4th slot with best sibling (d1[1] vs d2[1])! ZERO v4_gather at 1M sparse!
-    // - Low-confidence depth-1 (q1 < gate1): fall through to 1x batched mtp_v4 (0.50ms) optimal branching tree!
+    // Hybrid Dynamic MTP Smart-3/4 (mode == -2):
+    // - Low-confidence depth-1 (q1 < low_thr): ZERO extra MTP calls (0.00 ms draft!) -> tv=3 root-branch {anchor, d1[0], d1[1]}
+    //   (8.00 ms/rd!) or tv=4 {anchor, d1[0], d1[1], d1[2]} (8.49 ms/rd) when d1[2] pays for +0.49 ms!
+    // - High-confidence depth-1 (q1 >= gate1): adaptive depth-2..3 chain via ~0.27ms mtp_step + sibling pool,
+    //   selecting tv in {3, 4} (or V=6 if G2E_Q4M_MTP_V6=1) maximizing E(tv)/T(tv)!
+    // - Medium-confidence depth-1: 1x batched mtp_v4 (~0.29ms, 21 nodes) -> dynamic tv in {3, 4} maximizing E(tv)/T(tv)!
+    const bool allow_tv3 = (std::getenv("G2E_Q4M_MTP_TV3") && std::string(std::getenv("G2E_Q4M_MTP_TV3")) == "1");
+    const uint32_t max_tv_cap = []() -> uint32_t {
+        const char* e = std::getenv("G2E_Q4M_MTP_MAX_TV");
+        return (e && *e) ? uint32_t(std::max(2, std::atoi(e))) : 16u;
+    }();
+    const bool allow_v6 = verify_ready(6) && max_tv_cap >= 6u &&
+                          (std::getenv("G2E_Q4M_MTP_V6") && std::string(std::getenv("G2E_Q4M_MTP_V6")) == "1");
+    const bool allow_v8 = verify_ready(8) && max_tv_cap >= 8u &&
+                          (std::getenv("G2E_Q4M_MTP_V8") && std::string(std::getenv("G2E_Q4M_MTP_V8")) == "1");
+    const float mtp_cal = []() {
+        const char* e = std::getenv("G2E_Q4M_MTP_CAL");
+        return (e && *e) ? float(std::atof(e)) : 0.75f;
+    }();
+    const float d2_dec = []() {
+        const char* e = std::getenv("G2E_Q4M_MTP_D2DEC");
+        return (e && *e) ? float(std::atof(e)) : 1.0f;
+    }();
+    const float d3_dec = []() {
+        const char* e = std::getenv("G2E_Q4M_MTP_D3DEC");
+        return (e && *e) ? float(std::atof(e)) : 1.0f;
+    }();
+    bool skip_v4 = false;
+    float draft_spent_ms = 0.0f;
     if (mode == -2) {
+        const float low_thr = []() {
+            const char* e = std::getenv("G2E_Q4M_MTP_LOW_THR");
+            return (e && *e) ? float(std::atof(e)) : 0.40f;
+        }();
         const float gate1 = []() {
             const char* e = std::getenv("G2E_Q4M_MTP_SMART_G1");
-            return (e && *e) ? float(std::atof(e)) : 0.78f;
+            return (e && *e) ? float(std::atof(e)) : 0.86f;
         }();
         const float gate2 = []() {
             const char* e = std::getenv("G2E_Q4M_MTP_SMART_G2");
             return (e && *e) ? float(std::atof(e)) : 0.72f;
         }();
-        if (pool[0].q16[0] >= gate1) {
-            TopK64Part tk1_0;
-            mtp_step(d1_tok[0], mtp_h_cur_.address(), p0, false, false, nullptr, &tk1_0);
-            std::array<int32_t, 16> d2_ids{};
-            std::array<float, 16> d2_q{};
-            extract_dist16(tk1_0, d2_ids, d2_q);
-            std::array<int32_t, 4> d2_tok{};
-            std::array<float, 4> d2_w{};
-            pick_top4_children(d2_ids, d2_q, d1_w[0], d2_tok, d2_w);
-
-            std::memcpy(out.node_cands.data() + 0 * 16, pool[0].cands16.data(), 16 * sizeof(int32_t));
-            std::memcpy(out.node_q.data()     + 0 * 16, pool[0].q16.data(),     16 * sizeof(float));
-            out.tokens[1] = d1_tok[0]; out.par[1] = 0; out.depth[1] = 1; out.rank[1] = 0;
-            std::memcpy(out.node_cands.data() + 1 * 16, d2_ids.data(), 16 * sizeof(int32_t));
-            std::memcpy(out.node_q.data()     + 1 * 16, d2_q.data(),   16 * sizeof(float));
-            out.tokens[2] = d2_tok[0]; out.par[2] = 1; out.depth[2] = 2; out.rank[2] = 0;
-
-            bool any_br = false;
-            if (d2_q[0] >= gate2) {
-                TopK64Part tk2_0;
-                mtp_step(d2_tok[0], mtp_h_cur_.address(), p0 + 1u, false, false, nullptr, &tk2_0);
-                std::array<int32_t, 16> d3_ids{};
-                std::array<float, 16> d3_q{};
-                extract_dist16(tk2_0, d3_ids, d3_q);
-                std::array<int32_t, 4> d3_tok{};
-                std::array<float, 4> d3_w{};
-                pick_top4_children(d3_ids, d3_q, d2_w[0], d3_tok, d3_w);
-                std::memcpy(out.node_cands.data() + 2 * 16, d3_ids.data(), 16 * sizeof(int32_t));
-                std::memcpy(out.node_q.data()     + 2 * 16, d3_q.data(),   16 * sizeof(float));
-                out.tokens[3] = d3_tok[0]; out.par[3] = 2; out.depth[3] = 3; out.rank[3] = 0;
-            } else {
-                any_br = true;
-                if (d1_w[1] >= d2_w[1] && d1_w[1] > 0.0f) {
-                    out.tokens[3] = d1_tok[1]; out.par[3] = 0; out.depth[3] = 1; out.rank[3] = 1;
-                } else if (d2_w[1] > 0.0f) {
-                    out.tokens[3] = d2_tok[1]; out.par[3] = 1; out.depth[3] = 2; out.rank[3] = 1;
-                } else {
-                    out.tokens[3] = d1_tok[0]; out.par[3] = 0; out.depth[3] = 1; out.rank[3] = 103;
-                }
+        const float gate3 = []() {
+            const char* e = std::getenv("G2E_Q4M_MTP_SMART_G3");
+            return (e && *e) ? float(std::atof(e)) : 0.72f;
+        }();
+        if (allow_tv3 && pool[0].q16[0] < low_thr) {
+            // Ultra-fast 0.00 ms draft! Root-branch directly from overlapped Step-0 top-k!
+            skip_v4 = true;
+            for (int r = 0; r < 4; ++r) {
+                if (d1_w[size_t(r)] <= 0.0f) break;
+                pool.push_back(PoolNode{d1_tok[size_t(r)], 0, 1u, r, d1_w[size_t(r)], -1, -1, 0, false, {}, {}});
             }
-            out.count = 4u;
-            out.is_tree = any_br;
-            out.per_node_cands = true;
-            out.has_eq11_q = is_sample;
-            out.s_max = 0;
-            out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            return;
+        } else if (pool[0].q16[0] >= gate1) {
+            skip_v4 = true;
+            // Add all depth-1 siblings from Step 0 (root's dist is already on pool[0])
+            for (int r = 0; r < 4; ++r) {
+                if (d1_w[size_t(r)] <= 0.0f) break;
+                pool.push_back(PoolNode{d1_tok[size_t(r)], 0, 1u, r, d1_w[size_t(r)], -1, -1, 0, false, {}, {}});
+            }
+            int cur_idx = 1;  // pool[1] == d1_tok[0]
+            const int max_steps = allow_v6 ? 4 : 2;  // up to depth 3 (V=4) or depth 5 (V=6)
+            for (int st = 0; st < max_steps; ++st) {
+                TopK64Part tk_st;
+                mtp_step(pool[size_t(cur_idx)].tok, mtp_h_cur_.address(), p0 + uint32_t(st), false, false, nullptr, &tk_st);
+                draft_spent_ms += 0.27f;
+                extract_dist16(tk_st, pool[size_t(cur_idx)].cands16, pool[size_t(cur_idx)].q16);
+                pool[size_t(cur_idx)].has_dist = true;
+                std::array<int32_t, 4> ct{};
+                std::array<float, 4> cw{};
+                const uint32_t next_d = pool[size_t(cur_idx)].depth + 1u;
+                const float d_dec = (next_d == 2u) ? d2_dec : d3_dec;
+                pick_top4_children(pool[size_t(cur_idx)].cands16, pool[size_t(cur_idx)].q16,
+                                   pool[size_t(cur_idx)].W * d_dec, ct, cw);
+                int next_primary = -1;
+                for (int r = 0; r < 4; ++r) {
+                    if (cw[size_t(r)] <= 0.0f) break;
+                    const int idx = int(pool.size());
+                    pool.push_back(PoolNode{ct[size_t(r)], cur_idx, next_d, r, cw[size_t(r)], -1, -1, 0, false, {}, {}});
+                    if (r == 0) next_primary = idx;
+                }
+                const float next_gate = (st == 0) ? gate2 : gate3;
+                if (next_primary < 0 || pool[size_t(cur_idx)].q16[0] < next_gate) break;
+                cur_idx = next_primary;
+            }
         }
     }
 
+    if (!skip_v4) {
     if (is_sparse) {
         if (p0 <= m_.cfg_.indexer_budget) {
             std::array<int32_t, 512> blks{};
@@ -1996,18 +2289,20 @@ void Qwen4MoeDirect::mtp_build_tree_after_step0(int32_t anchor_tok, uint32_t p0,
     // Step 1 (Batched V=4): expand depth-1 nodes [1..4] -> 16 depth-2 candidates!
     TopK64Part tk1[4];
     mtp_step_v4(s1_ids, s1_hidx, s1_anc, p0, 0u, p0, 1u, is_sparse, dense_S, tk1);
+    draft_spent_ms += 0.32f;
 
     auto expand_level = [&](const std::array<int32_t, 4>& par_pool_idx, const TopK64Part tk[4],
                             uint32_t next_depth, std::vector<int32_t>& next_top4) {
         std::vector<PoolNode> cands;
         cands.reserve(16);
+        const float d_dec = (next_depth == 2u) ? d2_dec : d3_dec;
         for (int i = 0; i < 4; ++i) {
             const int32_t pidx = par_pool_idx[size_t(i)];
             extract_dist16(tk[i], pool[size_t(pidx)].cands16, pool[size_t(pidx)].q16);
             pool[size_t(pidx)].has_dist = true;
             std::array<int32_t, 4> ct{};
             std::array<float, 4> cw{};
-            pick_top4_children(pool[size_t(pidx)].cands16, pool[size_t(pidx)].q16, pool[size_t(pidx)].W, ct, cw);
+            pick_top4_children(pool[size_t(pidx)].cands16, pool[size_t(pidx)].q16, pool[size_t(pidx)].W * d_dec, ct, cw);
             for (int r = 0; r < 4; ++r) {
                 if (cw[size_t(r)] <= 0.0f) continue;
                 cands.push_back(PoolNode{ct[size_t(r)], pidx, next_depth, r, cw[size_t(r)], -1, -1, 0, false, {}, {}});
@@ -2025,8 +2320,15 @@ void Qwen4MoeDirect::mtp_build_tree_after_step0(int32_t anchor_tok, uint32_t p0,
     std::vector<int32_t> d2_top4;
     expand_level({1, 2, 3, 4}, tk1, 2u, d2_top4);
 
-    // Step 2 (Batched V=4): expand top-4 depth-2 nodes -> 16 depth-3 candidates! (skipped for mode == -1 fast V=4!)
-    if (mode >= 0 && d2_top4.size() == 4) {
+    // Step 2 (Batched V=4): expand top-4 depth-2 nodes -> 16 depth-3 candidates!
+    // Always runs for mode >= 0; conditionally runs for Smart-4/6/8 (mode == -2) when d2_top4[0].W >= d2_gate!
+    const float d2_gate = []() {
+        const char* e = std::getenv("G2E_Q4M_MTP_D2_GATE");
+        return (e && *e) ? float(std::atof(e)) : 9.0f;
+    }();
+    const bool do_step2 = (d2_top4.size() == 4) &&
+                          ((mode >= 0) || (mode == -2 && pool[size_t(d2_top4[0])].W >= d2_gate));
+    if (do_step2) {
         int32_t s2_ids[4], s2_hidx[4], s2_anc[4];
         std::array<int32_t, 4> par_idx{};
         for (int i = 0; i < 4; ++i) {
@@ -2041,6 +2343,7 @@ void Qwen4MoeDirect::mtp_build_tree_after_step0(int32_t anchor_tok, uint32_t p0,
         }
         TopK64Part tk2[4];
         mtp_step_v4(s2_ids, s2_hidx, s2_anc, p0, 4u, p0 + 1u, 5u, is_sparse, dense_S, tk2);
+        draft_spent_ms += 0.32f;
         std::vector<int32_t> d3_top4;
         expand_level(par_idx, tk2, 3u, d3_top4);
 
@@ -2090,15 +2393,20 @@ void Qwen4MoeDirect::mtp_build_tree_after_step0(int32_t anchor_tok, uint32_t p0,
             }
         }
     }
+    }  // !skip_v4
 
     // Best-first topological tree selection
-    const int max_n = (mode < 0) ? 4 : ((mode == 0) ? 8 : 16);
+    const bool t4_dyn_v6 = (mode == -1) && allow_v6 &&
+                           (std::getenv("G2E_Q4M_MTP_T4_V6") && std::string(std::getenv("G2E_Q4M_MTP_T4_V6")) == "1");
+    const bool smart_dyn = (mode == -2) && (allow_tv3 || allow_v6 || allow_v8);
+    const int max_n = smart_dyn ? ((!skip_v4 && allow_v8) ? 8 : (allow_v6 ? 6 : 4))
+                                : (t4_dyn_v6 ? 6 : ((mode < 0) ? 4 : ((mode == 0) ? 8 : 16)));
     std::vector<int32_t> pool_to_out(pool.size(), -1);
     std::array<int32_t, 16> out_to_pool{};
     out_to_pool.fill(-1);
     pool_to_out[0] = 0;
     out_to_pool[0] = 0;
-    float E8 = 1.0f, E16 = 1.0f;
+    float E3 = 1.0f, E4 = 1.0f, E6 = 1.0f, E8 = 1.0f, E16 = 1.0f;
     int selected = 1;
     while (selected < max_n) {
         int best_p = -1;
@@ -2130,25 +2438,72 @@ void Qwen4MoeDirect::mtp_build_tree_after_step0(int32_t anchor_tok, uint32_t p0,
         out.par[size_t(out_i)]    = pool_to_out[size_t(pool[size_t(best_p)].par)];
         out.depth[size_t(out_i)]  = pool[size_t(best_p)].depth;
         out.rank[size_t(out_i)]   = pool[size_t(best_p)].rank;
-        if (out_i < 8) E8 += best_w;
-        E16 += best_w;
+        const float cw = best_w * mtp_cal;
+        if (out_i < 3) E3 += cw;
+        if (out_i < 4) E4 += cw;
+        if (out_i < 6) E6 += cw;
+        if (out_i < 8) E8 += cw;
+        E16 += cw;
     }
+    const int real_selected = selected;
     while (selected < max_n) {
         const int out_i = selected++;
-        out.tokens[size_t(out_i)] = d1_tok[0];
+        out.tokens[size_t(out_i)] = anchor_tok;
         out.par[size_t(out_i)] = 0;
         out.depth[size_t(out_i)] = 1;
-        out.rank[size_t(out_i)] = out_i;
+        out.rank[size_t(out_i)] = 100 + out_i;
     }
 
     uint32_t pick = uint32_t(max_n);
-    if (mode >= 1) {
+    if (smart_dyn || t4_dyn_v6) {
+        const float sp_off = is_sparse ? 1.30f : 0.0f;
+        const float T3 = 8.00f + sp_off + draft_spent_ms;
+        const float T4 = 8.49f + sp_off + draft_spent_ms;
+        const float T6 = 9.52f + sp_off + draft_spent_ms;
+        const float T8 = 10.40f + sp_off + draft_spent_ms;
+        if (allow_tv3 && mode == -2) {
+            pick = 3u;
+            float best_rate = E3 / T3;
+            if (real_selected > 3) {
+                const float r4 = E4 / T4;
+                if (r4 > best_rate) { best_rate = r4; pick = 4u; }
+            }
+            if (allow_v6 && max_n >= 6 && real_selected > 4) {
+                const float r6 = E6 / T6;
+                if (r6 > best_rate) { best_rate = r6; pick = 6u; }
+            }
+            if (allow_v8 && max_n >= 8 && real_selected > 6) {
+                const float r8 = E8 / T8;
+                if (r8 > best_rate) { best_rate = r8; pick = 8u; }
+            }
+        } else {
+            pick = 4u;
+            float best_rate = E4 / T4;
+            if (allow_v6 && max_n >= 6 && real_selected > 4) {
+                const float r6 = E6 / T6;
+                if (r6 > best_rate) { best_rate = r6; pick = 6u; }
+            }
+            if (allow_v8 && max_n >= 8 && real_selected > 6) {
+                const float r8 = E8 / T8;
+                if (r8 > best_rate) { best_rate = r8; pick = 8u; }
+            }
+        }
+    } else if (mode >= 1) {
         const float ratio_16_8 = [&]() {
             const char* e = std::getenv("G2E_Q4M_MTP_RATIO_16_8");
             if (e && *e) return float(std::atof(e));
             return is_sparse ? 1.15f : 1.18f;
         }();
         if (E16 < ratio_16_8 * E8) pick = 8u;
+    }
+    if (mode == -2 && pick > max_tv_cap) pick = max_tv_cap;
+    if (pick < 4u) {
+        for (uint32_t i = pick; i < 4u; ++i) {
+            out.tokens[i] = anchor_tok;
+            out.par[i] = 0;
+            out.depth[i] = 1;
+            out.rank[i] = int32_t(100u + i);
+        }
     }
     for (uint32_t i = 0; i < pick; ++i) {
         const int32_t pidx = out_to_pool[i];
@@ -2252,16 +2607,28 @@ void Qwen4MoeDirect::mtp_refine_df2_after_step0(int32_t anchor_tok, uint32_t p0,
     };
 
     auto extract_dist16 = [&](const TopK64Part& tk, std::array<int32_t, 16>& ids16, std::array<float, 16>& q16) {
-        std::array<std::pair<float, int32_t>, 768> cands;
-        for (int i = 0; i < 768; ++i) cands[size_t(i)] = {tk.val[size_t(i)], tk.idx[size_t(i)]};
+        std::array<std::pair<float, int32_t>, 24> cands;
+        int nt = 0;
+        float cut = -3.4e38f;
+        for (int i = 0; i < 768; ++i) {
+            const float v = tk.val[size_t(i)];
+            if (nt == 24 && v <= cut) continue;
+            const int32_t id = tk.idx[size_t(i)];
+            int pos = nt;
+            if (pos == 24) pos = 23; else ++nt;
+            while (pos > 0 && v > cands[size_t(pos - 1)].first) {
+                cands[size_t(pos)] = cands[size_t(pos - 1)];
+                --pos;
+            }
+            cands[size_t(pos)] = {v, id};
+            if (nt == 24) cut = cands[23].first;
+        }
         const int keep_k = (is_sample && top_k > 0 && top_k < 16) ? top_k : 16;
-        std::partial_sort(cands.begin(), cands.begin() + 24, cands.end(),
-                          [](const auto& a, const auto& b) { return a.first > b.first; });
         int n = 0;
         float lg[16]{};
-        ids16.fill(cands[0].second);
+        ids16.fill(nt > 0 ? cands[0].second : 0);
         q16.fill(0.0f);
-        for (int i = 0; i < 24 && n < keep_k; ++i) {
+        for (int i = 0; i < nt && n < keep_k; ++i) {
             const int32_t tid = cands[size_t(i)].second;
             bool dup = false;
             for (int k = 0; k < n; ++k) if (ids16[size_t(k)] == tid) { dup = true; break; }
@@ -2444,6 +2811,15 @@ void Qwen4MoeDirect::mtp_refine_df2_after_step0(int32_t anchor_tok, uint32_t p0,
         bool have_alt = false;
 
         if (df_ch0 >= 0 && m_tok[0] == tok_df0) {
+            // Fast pass-through when DFlash2 & MTP agree and DFlash2 is confident: preserve full V=8 DFlash2 chain!
+            const float df_pass = []() {
+                const char* e = std::getenv("G2E_Q4M_HYB_DF_PASS");
+                return (e && *e) ? float(std::atof(e)) : 0.60f;
+            }();
+            if (df_pass <= 1.0f && df2_cond_prob(df_ch0) >= df_pass) {
+                df2_io.ms = df2.ms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                return;
+            }
             // Case A: MTP & DFlash2 AGREE on depth-1 -> 0 mtp_v4 calls, full DFlash2 long chain + MTP root backups!
             int m0_idx = -1;
             for (int r = 0; r < 4; ++r) {
@@ -2636,13 +3012,13 @@ void Qwen4MoeDirect::mtp_refine_df2_after_step0(int32_t anchor_tok, uint32_t p0,
             if (oi < 8) E8 += best_w;
             E16 += best_w;
         }
-        // Silicon-calibrated V15 total round times (Verify + Overlapped Commit/Draft ~1.65 ms):
-        //   Dense:  V=4: 8.13+1.65=9.78 | V=6: 9.12+1.65=10.77 | V=8: 10.00+1.65=11.65 | V=16: 13.22+1.65=14.87
+        // Silicon-calibrated total round times (post-MK + chained PDMA + pruned draft vocab):
+        //   Dense:  V=4: 7.94+1.45=9.39 | V=6: 9.00+1.45=10.45 | V=8: 9.85+1.45=11.30 | V=16: 13.06+1.45=14.51
         //   Sparse: +1.30 ms fixed sparse QSA overhead across all V
-        const float T4  = is_sparse ? 11.08f :  9.78f;
-        const float T6  = is_sparse ? 12.07f : 10.77f;
-        const float T8  = is_sparse ? 12.95f : 11.65f;
-        const float T16 = is_sparse ? 16.17f : 14.87f;
+        const float T4  = is_sparse ? 10.69f :  9.39f;
+        const float T6  = is_sparse ? 11.75f : 10.45f;
+        const float T8  = is_sparse ? 12.60f : 11.30f;
+        const float T16 = is_sparse ? 15.81f : 14.51f;
         uint32_t pick = 4u;
         float best_rate = E4 / T4;
         if (allow_v6 && sel > 4) {

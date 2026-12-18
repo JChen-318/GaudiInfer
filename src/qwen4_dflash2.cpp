@@ -119,7 +119,25 @@ Qwen4ExpDFlash2::Qwen4ExpDFlash2(const DFlash2TargetView& view, DirectRuntime& r
         std::filesystem::exists(tpc_dir + "/q4e_df2_tree16_gaudi2.o")) {
         isa_["q4e_df2_fuse_succ_gaudi2"] = rt_.load_tpc_elf(tpc_dir + "/q4e_df2_fuse_succ_gaudi2.o");
         isa_["q4e_df2_tree16_gaudi2"]    = rt_.load_tpc_elf(tpc_dir + "/q4e_df2_tree16_gaudi2.o");
+        if (std::filesystem::exists(tpc_dir + "/q4e_df2_fuse_succ_dv_gaudi2.o")) {
+            isa_["q4e_df2_fuse_succ_dv_gaudi2"] = rt_.load_tpc_elf(tpc_dir + "/q4e_df2_fuse_succ_dv_gaudi2.o");
+        }
         has_tree16_ = true;
+    }
+    if (view_.dv_vocab > 0 && view_.dv_lm_head_f8_q && view_.dv_ids_dev) {
+        const std::string suf = "_f8_n" + std::to_string(view_.dv_vocab);
+        int loaded_dv = 0;
+        for (const std::string& nm : {"df2_lmhead_7" + suf, "df2_lmhead_8" + suf, "v16_lmhead" + suf}) {
+            if (!mme_.count(nm) && std::filesystem::exists(mme_dir + "/" + nm)) {
+                mme_[nm] = MmeTemplate::load_dir(mme_dir + "/" + nm);
+                ++loaded_dv;
+            }
+        }
+        if (loaded_dv > 0 && isa_.count("q4e_df2_fuse_succ_dv_gaudi2") &&
+            std::getenv("G2E_Q4E_DF2_DV") && std::string(std::getenv("G2E_Q4E_DF2_DV")) == "1") {
+            std::fprintf(stderr, "[q4e_dflash2] pruned draft vocab active: %u/%u tokens (%d MME templates)\n",
+                         view_.dv_vocab, cfg_.vocab, loaded_dv);
+        }
     }
     for (const char* n : kMmeReq) mme_[n] = MmeTemplate::load_dir(mme_dir + "/" + n);
     if (std::filesystem::exists(mme_dir + "/df2_fc_512") &&
@@ -1085,6 +1103,15 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_tree_head_plan(uint32_t B, uint32_t S_dra
     const bool have_lm_f8 = fp8_ready_ && view_.fp8_ready && mme_.count(lm_f8_name);
     const bool use_f8s = have_lm_f8 && isa_.count("q4e_df2_top16_part_f8s_gaudi2") &&
                          !(std::getenv("G2E_Q4E_DF2_F8S") && std::string(std::getenv("G2E_Q4E_DF2_F8S")) == "0");
+    const std::string lm_dv_name = (view_.dv_vocab > 0) ? (lm_f8_name + "_n" + std::to_string(view_.dv_vocab)) : std::string();
+    // DFlash2 head is overlapped behind commit_verify on Lane 2 (~0.10 ms delta vs full 248K), so keep full 248K by default
+    // for maximum code/math/CJK acceptance; opt-in pruned DFlash2 head via G2E_Q4E_DF2_DV=1.
+    const bool use_dv = use_f8s && !also_select && view_.dv_vocab > 0 && view_.dv_lm_head_f8_q && view_.dv_ids_dev &&
+                        isa_.count("q4e_df2_fuse_succ_dv_gaudi2") && mme_.count(lm_dv_name) &&
+                        (std::getenv("G2E_Q4E_DF2_DV") && std::string(std::getenv("G2E_Q4E_DF2_DV")) == "1");
+    const uint32_t head_v = use_dv ? view_.dv_vocab : cfg_.vocab;
+    const uint64_t head_q = use_dv ? view_.dv_lm_head_f8_q : view_.lm_head_f8_q;
+    const uint64_t head_s = use_dv ? view_.dv_lm_head_f8_snat : view_.lm_head_f8_snat;
     if (have_lm_f8) {
         const int s_hq = nsob++;
         {
@@ -1093,10 +1120,10 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_tree_head_plan(uint32_t B, uint32_t S_dra
             };
             P->add_tpc_grid(isa_.at("q4e_row_quant_f8_gaudi2"), t, {}, {S_draft, 1, 1, 1, 1}, 0, S_draft, s_fn, c_fn, s_hq, 0xa);
         }
-        const auto& t_lm_f8 = mme_.at(lm_f8_name);
+        const auto& t_lm_f8 = mme_.at(use_dv ? lm_dv_name : lm_f8_name);
         P->add_mme(t_hp, h_draft, W("sel.hproj"), s_.h_proj, 0, s_fn, c_fn, s_head);
         if (use_f8s) {
-            P->add_mme(t_lm_f8, s_.xq_f8, view_.lm_head_f8_q, logits_dev_.address(), 0, s_hq, S_draft, s_head);
+            P->add_mme(t_lm_f8, s_.xq_f8, head_q, logits_dev_.address(), 0, s_hq, S_draft, s_head);
             head_cnt = t_hp.signal_count + t_lm_f8.signal_count;
         } else {
             const int s_lm = nsob++;
@@ -1123,8 +1150,8 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_tree_head_plan(uint32_t B, uint32_t S_dra
     const int s_t16 = nsob++;
     if (use_f8s) {
         const DirectTpcTensor t[] = {
-            dtt(logits_dev_.address(), f32, {cfg_.vocab, S_draft}),
-            dtt(view_.lm_head_f8_snat, f32, {cfg_.vocab}),
+            dtt(logits_dev_.address(), f32, {head_v, S_draft}),
+            dtt(head_s, f32, {head_v}),
             dtt(s_.xq_sc, f32, {64, S_draft}),
             dtt(s_.t16_val, f32, {64, 3, S_draft}),
             dtt(s_.t16_idx, i32, {64, 3, S_draft}),
@@ -1143,9 +1170,23 @@ DirectPlan& Qwen4ExpDFlash2::get_draft_tree_head_plan(uint32_t B, uint32_t S_dra
                         s_head, head_cnt, s_t16, 0xa);
     }
 
-    // Step 1 of 0Tr-FGCB-Tree: parallel S-TPC top-16 merge + fused_succ = bf16(succ_cb[cands] * h_proj) into SRAM
+    // Step 1 of 0Tr-FGCB-Tree: parallel S-TPC top-16 merge (+ pruned->full remap if use_dv!) + fused_succ into SRAM
     const int s_fuse = run_tree ? nsob++ : -1;
-    {
+    if (use_dv) {
+        const int32_t doff = int32_t(depth_off);
+        const DirectTpcTensor t[] = {
+            dtt(s_.t16_val, f32, {64, 3, S_draft}),
+            dtt(s_.t16_idx, i32, {64, 3, S_draft}),
+            dtt(s_.h_proj, bf, {cfg_.selector_rank, S_draft}),
+            dtt(W("sel.succ"), bf, {cfg_.selector_rank, cfg_.vocab}),
+            dtt(s_.tree_cands, i32, {64, s_tot}),
+            dtt(s_.tree_unary, f32, {64, s_tot}),
+            dtt(s_.fused_succ, bf, {cfg_.selector_rank, 16u, s_tot}),
+            dtt(view_.dv_ids_dev, i32, {head_v}),
+        };
+        P->add_tpc_grid(isa_.at("q4e_df2_fuse_succ_dv_gaudi2"), t, dsrf(doff), {S_draft, 1, 1, 1, 1}, 0, S_draft,
+                        s_t16, t16_tpcs, s_fuse, 0xa);
+    } else {
         const int32_t doff = int32_t(depth_off);
         const DirectTpcTensor t[] = {
             dtt(s_.t16_val, f32, {64, 3, S_draft}),
@@ -1713,7 +1754,8 @@ void Qwen4ExpDFlash2::ingest_context(uint64_t taps_dev_addr, uint32_t T, uint32_
     slots_[active_slot_].ctx_pos = pos0 + T;
 }
 
-DirectPlan* Qwen4ExpDFlash2::prepare_ingest_wave_plan(uint64_t taps_dev_addr, uint32_t T, uint32_t pos0, bool& is_fp8_out) {
+DirectPlan* Qwen4ExpDFlash2::prepare_ingest_wave_plan(uint64_t taps_dev_addr, uint32_t T, uint32_t pos0, bool& is_fp8_out,
+                                                      std::vector<DirectRuntime::PdmaH2D>* h2d_out) {
     is_fp8_out = false;
     if (!ready_ || T == 0 || T > 16u || (T > 8u && !fp8_ingest_fused_)) return nullptr;
     const uint32_t chunk = (T <= 1u) ? 1u : (T <= 8u) ? 8u : 16u;
@@ -1726,7 +1768,11 @@ DirectPlan* Qwen4ExpDFlash2::prepare_ingest_wave_plan(uint64_t taps_dev_addr, ui
         {ctrl_host_.data() + kOffPos0,  ctrl_dev_.address() + kOffPos0,  8u},
         {ctrl_host_.data() + kOffCsCtx, ctrl_dev_.address() + kOffCsCtx, uint32_t(T) * 256u * 4u},
     };
-    rt_.pdma_h2d_scatter_sync(xfers);
+    if (h2d_out) {
+        for (const auto& x : xfers) h2d_out->push_back(x);
+    } else {
+        rt_.pdma_h2d_scatter_sync(xfers);
+    }
     auto& plan = get_ingest_plan(active_slot_, chunk);
     plan.patch_addr(1, taps_dev_addr);
     return &plan;
@@ -1735,7 +1781,9 @@ DirectPlan* Qwen4ExpDFlash2::prepare_ingest_wave_plan(uint64_t taps_dev_addr, ui
 bool Qwen4ExpDFlash2::prepare_ingest_and_draft16_waves(uint64_t taps_dev_addr, uint32_t acc, uint32_t pos0,
                                                        int32_t next_anchor, float temp, const float* rand_u_64,
                                                        bool& ing_f8_out, uint32_t& pass1_nodes_out,
-                                                       std::vector<DirectPlan*>& d_plans_out) {
+                                                       std::vector<DirectPlan*>& d_plans_out,
+                                                       std::vector<DirectRuntime::PdmaH2D>* h2d_out,
+                                                       std::vector<DirectRuntime::PdmaD2H>* d2h_out) {
     ing_f8_out = false;
     pass1_nodes_out = 0;
     d_plans_out.clear();
@@ -1814,7 +1862,15 @@ bool Qwen4ExpDFlash2::prepare_ingest_and_draft16_waves(uint64_t taps_dev_addr, u
         {ctrl_host_.data() + kOffCsCtx,   ctrl_dev_.address() + kOffCsCtx,   uint32_t(acc) * 256u * 4u},
         {ctrl_host_.data() + kOffTreeCfg, ctrl_dev_.address() + kOffTreeCfg, 512u},
     };
-    rt_.pdma_h2d_scatter_sync(xfers);
+    if (h2d_out) {
+        for (const auto& x : xfers) h2d_out->push_back(x);
+    } else {
+        rt_.pdma_h2d_scatter_sync(xfers);
+    }
+    if (d2h_out) {
+        const uint32_t d2h_bytes = 256u + 1024u + 7u * 16u * 4u;
+        d2h_out->push_back({ctrl_dev_.address() + kOffTreeOutStart, ctrl_host_.data() + kOffTreeOutStart, d2h_bytes});
+    }
 
     d_plans_out.reserve(cfg_.layers + 3);
     auto& ing_plan = get_ingest_plan(active_slot_, chunk);
@@ -1829,7 +1885,8 @@ bool Qwen4ExpDFlash2::prepare_ingest_and_draft16_waves(uint64_t taps_dev_addr, u
 }
 
 void Qwen4ExpDFlash2::finalize_overlapped_draft16(uint32_t new_pos, int32_t next_anchor, float temp,
-                                                  const float* rand_u_64, uint32_t pass1_nodes, Draft16Output& out) {
+                                                  const float* rand_u_64, uint32_t pass1_nodes, Draft16Output& out,
+                                                  bool d2h_already_done) {
     slots_[active_slot_].ctx_pos = new_pos;
     out = Draft16Output{};
     out.tokens[0] = next_anchor;
@@ -1838,7 +1895,9 @@ void Qwen4ExpDFlash2::finalize_overlapped_draft16(uint32_t new_pos, int32_t next
 
     const uint32_t s_tot = 7u;
     const uint32_t d2h_bytes = 256u + 1024u + s_tot * 16u * 4u;
-    rt_.pdma_d2h_sync(ctrl_dev_.address() + kOffTreeOutStart, ctrl_host_.data() + kOffTreeOutStart, d2h_bytes);
+    if (!d2h_already_done) {
+        rt_.pdma_d2h_sync(ctrl_dev_.address() + kOffTreeOutStart, ctrl_host_.data() + kOffTreeOutStart, d2h_bytes);
+    }
     const auto* meta = reinterpret_cast<const int32_t*>(ctrl_host_.data() + kOffTreeMeta);
     bool any_branch = false;
     for (uint32_t i = 0; i < pass1_nodes; ++i) {

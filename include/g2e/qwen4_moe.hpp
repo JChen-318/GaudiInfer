@@ -174,8 +174,10 @@ private:
     std::vector<DeviceBuffer> idx_blk_k_;              // [n_qsa], each [cap / 4, 128] BF16
     std::vector<DeviceBuffer> idx_tail_k_[2];          // [2][n_qsa], each [4, 128] BF16
     std::vector<DeviceBuffer> idx_tail_cs_[2];         // [2][n_qsa], each [2, 64] F32
-    std::vector<DeviceBuffer> gdn_ssm_[2];             // [2][n_gdn], each [32, 128, 128] F32
-    std::vector<DeviceBuffer> gdn_conv_[2];            // [2][n_gdn], each [3, 8192] BF16
+    DeviceBuffer gdn_ssm_slab_[2];                     // [2], contiguous [n_gdn, 32, 128, 128] F32
+    DeviceBuffer gdn_conv_slab_[2];                    // [2], contiguous [n_gdn, 3, 8192] BF16
+    std::vector<DeviceBuffer> gdn_ssm_[2];             // [2][n_gdn], non-owning views into gdn_ssm_slab_
+    std::vector<DeviceBuffer> gdn_conv_[2];            // [2][n_gdn], non-owning views into gdn_conv_slab_
     DeviceBuffer ple_conv_[2];                         // [2], each [9, 8192] BF16
     std::array<int64_t, 2> ple_ctx_{};
     // Native 1L MTP slot KV cache (only allocated when cfg_.has_mtp)
@@ -190,6 +192,7 @@ private:
     struct Seq {
         std::vector<DeviceBuffer> k_cache, v_cache, idx_blk_k;
         std::vector<DeviceBuffer> idx_tail_k[2], idx_tail_cs[2];
+        DeviceBuffer gdn_ssm_slab[2], gdn_conv_slab[2];
         std::vector<DeviceBuffer> gdn_ssm[2], gdn_conv[2];
         DeviceBuffer ple_conv[2];
         std::array<int64_t, 2> ple_ctx{};

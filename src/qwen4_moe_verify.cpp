@@ -7,6 +7,7 @@
 #include "g2e/qwen4_dflash2.hpp"
 #include "g2e/numeric.hpp"
 
+#include <set>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -49,6 +50,26 @@ uint32_t v_add_tpc(DirectPlan& P, uint64_t isa, std::span<const DirectTpcTensor>
     const uint32_t act = std::min(tpcs, grid[sdim]);
     P.add_tpc_grid(isa, tensors, srfs, grid, sdim, act, wait_sob, wait_tgt, sig_sob, cmd, tags, split_base, {}, tpc_start);
     return act;
+}
+
+// hc_inject_norm (10 tensors, see q4e_hc_inject_norm_f8s_q8_bf16_gaudi2.c). S > 1: the split kernel on exactly S * V
+// TPCs (one index each, all co-resident) with the split sync buffer; S = 1: the same kernel, one TPC per token,
+// no barrier; S = 0: the original kernel. Bit-identical output in every case.
+template <typename IsaMap>
+uint32_t v_add_hcinj(DirectPlan& P, const IsaMap& isa, uint32_t S, uint64_t sync, std::span<const DirectTpcTensor> thm,
+                     float eps, uint32_t V, int wait_sob, uint32_t wait_tgt, int sig_sob) {
+    if (S == 0 || sync == 0) {
+        return v_add_tpc(P, isa.at("q4e_hc_inject_norm_f8s_q8_bf16_gaudi2"), thm, vsrf(eps), {V, 1, 1, 1, 1}, 0, V,
+                         wait_sob, wait_tgt, sig_sob);
+    }
+    if (S * V > 24) throw std::runtime_error("v_add_hcinj: S * V > 24");
+    std::vector<DirectTpcTensor> t(thm.begin(), thm.end());
+    t.push_back(vtt(sync, DType::I32, {64, 128}));
+    uint32_t srf[2];
+    std::memcpy(&srf[0], &eps, 4);
+    srf[1] = S;
+    return v_add_tpc(P, isa.at("q4m_hc_inject_norm_split_gaudi2"), t, srf, {S * V, 1, 1, 1, 1}, 0, S * V,
+                     wait_sob, wait_tgt, sig_sob);
 }
 
 constexpr uint32_t kMaxU = 128;  // max unique experts for T <= 16 (8 * 16 = 128)
@@ -164,6 +185,14 @@ void Qwen4MoeDirect::init_verify() {
                  m_.cfg_.gdn_conv_channels() == 8192 &&
                  isa_.count("q4m_gdn_chunk16_solve_raw_gaudi2") != 0 &&
                  isa_.count("q4m_gdn_norm_sig_q8_f8s_gaudi2") != 0;
+    gdn_mk_v_  = env_flag("G2E_Q4M_GDN_MK", true) && gdn_bal_v_ &&
+                 isa_.count("q4m_gdn_solve_norm_mk_gaudi2") != 0;
+    moe_mk_v_  = env_flag("G2E_Q4M_MOE_MK", true) &&
+                 isa_.count("q4m_moe_plan_up_dn_mk_gaudi2") != 0;
+    gdn_commit_batch_ = env_flag("G2E_Q4M_GDN_CBATCH", true) &&
+                        m_.cfg_.lin_v_heads == 32u && m_.cfg_.lin_k_dim == 128u && m_.cfg_.lin_v_dim == 128u &&
+                        m_.cfg_.gdn_conv_channels() == 8192u &&
+                        isa_.count("q4m_gdn_commit_batch_f32_gaudi2") != 0;
     if (const char* pm = std::getenv("G2E_Q4M_PLAN_MODE"); pm && *pm) {
         plan_mode_ = std::atoi(pm);
     }
@@ -259,6 +288,19 @@ void Qwen4MoeDirect::init_verify() {
              &v_.mlp_act_f8, &v_.mlp_act_sc, &v_.mlp_ys, &v_.xq_f8, &v_.xq_sc}) {
         *f += base;
     }
+    // Allocate 4-way quarter-split FP32 partial-sum buffer ys_part [H, 4, J, Vmax] (4.0 MiB) in FREE SRAM [21..25 MiB)!
+    // 100% disjoint from T=1 [0..5), Verify [5..16), DFlash2 [16..20.5), and sram_w [34.75..48)!
+    {
+        const uint64_t ys_part_bytes = al256v(Vmax * J * 4ull * H * 4ull);
+        const uint64_t ys_part_off   = 21ull << 20;
+        const uint64_t sram_w_off    = (34ull << 20) + (768ull << 10);
+        if (sram_scratch_ && ys_part_off + ys_part_bytes <= sram_w_off && ys_part_off + ys_part_bytes <= rt_->sram_usable()) {
+            v_.mlp_ys_part = al256v(rt_->sram_base() + ys_part_off);
+        } else {
+            v_ys_part_hbm_ = DeviceBuffer(m_.dev_, ys_part_bytes);
+            v_.mlp_ys_part = v_ys_part_hbm_.address();
+        }
+    }
 
     // Persistent HBM buffers for Verify lazy commit + logits + DFlash2 taps + MTP hc_last
     const uint64_t max_nb = std::max<uint64_t>(1024, m_.blk_cap(m_.max_ctx_));
@@ -308,6 +350,31 @@ uint32_t Qwen4MoeDirect::v_append_hc_read(DirectPlan& P, int& nsob, uint32_t V, 
         const DirectTpcTensor tq[] = {vtt(v_.hn, bf, {HC_H, V}), vtt(v_.xq_f8, f8, {HC_H, V}), vtt(v_.xq_sc, f32, {64, V})};
         prev_cnt = v_add_tpc(P, isa_.at("q4e_row_quant_f8_gaudi2"), tq, {}, {V, 1, 1, 1, 1}, 0, V, s_hn, c_hn, s_q);
         prev_sob = s_q;
+    }
+
+    if (hc1_v_ && quant_f8 && V <= hc1_v_max_ && mk_sync_ != 0 && has_hc_up_f8_t(w_pref + "up")) {
+        // 1-Stage 24-TPC Fully-Fused HC Read (W_down + silu + overlapped w_inj -> RMW -> W_up_f8_T + LUT mix -> RMW -> FP8 q8)!
+        // Eliminates ALL 3 inter-stage SOB handoffs per HC read (243 SOB handoffs across 81 calls)!
+        const uint64_t inj_w_addr = with_inj ? W("inj") : v_.hn;
+        struct { int32_t with_inj; int32_t write_bf16; } hcp{with_inj ? 1 : 0, write_bf16 ? 1 : 0};
+        const DirectTpcTensor thf[] = {
+            vtt(v_.xq_f8, f8, {HC_H, V}),
+            vtt(v_.xq_sc, f32, {64, V}),
+            vtt(fp8_q_addr(w_pref + "down"), f8, {HC_H, R}),
+            vtt(fp8_snat_addr(w_pref + "down"), f32, {R}),
+            vtt(v_.hn, bf, {HC_H, V}),
+            vtt(inj_w_addr, bf, {HC_H, c.hc_count}),
+            vtt(hc_up_f8_t_addr(w_pref + "up"), f8, {256, 2, H / 128, R}),
+            vtt(fp8_snat_bf16_addr(w_pref + "up"), bf, {HC_H}),
+            vtt(v_.hc_d1, bf, {R, V}),
+            vtt(mk_sync_, DType::I32, {64, 128}),
+            vtt(v_.inj_raw, bf, {128, V}),
+            vtt(v_.x_in, bf, {H, V}),
+            vtt(v_.xq_f8, f8, {H, V}),
+            vtt(v_.xq_sc, f32, {64, V}),
+        };
+        return v_add_tpc(P, isa_.at("q4m_hc_fused_v_gaudi2"), thf, vsrf(hcp),
+                         {24u, 1, 1, 1, 1}, 0, 24, prev_sob, prev_cnt, sig_x);
     }
 
     if (hc3_v_ && mme_.count(p + "hc_up") != 0) {
@@ -361,6 +428,28 @@ uint32_t Qwen4MoeDirect::v_append_hc_read(DirectPlan& P, int& nsob, uint32_t V, 
         if (inj_sig_out && sig_inj >= 0) *inj_sig_out = c_inj;
     }
 
+    // 2. Fused V=4 Stage 2+3+4 (silu_qtr + FP8 W_up_f8_T + LUT mix + row_quant_f8 -> 16 TPCs 0..15, 2 SOBs eliminated!)
+    const uint32_t d0_wait = t_dn.signal_count + ((sig_inj >= 0) ? 0u : c_inj);
+    if (hc2_v_ && quant_f8 && V == 4u && R == 256u && mk_sync_ != 0 && has_hc_up_f8_t(w_pref + "up")) {
+        const int32_t wbf = write_bf16 ? 1 : 0;
+        const DirectTpcTensor tu[] = {
+            vtt(v_.hc_d0, bf, {R, 4}),
+            vtt(v_.xq_sc, f32, {64, 4}),
+            vtt(fp8_sint_addr(w_pref + "down"), f32, {R}),
+            vtt(v_.hc_d1, f8, {R, 4}),
+            vtt(v_.hc_d1_sc, f32, {64, 4}),
+            vtt(hc_up_f8_t_addr(w_pref + "up"), f8, {256, 2, H / 128, R}),
+            vtt(fp8_snat_bf16_addr(w_pref + "up"), bf, {HC_H}),
+            vtt(v_.hn, bf, {HC_H, 4}),
+            vtt(mk_sync_, DType::I32, {64, 128}),
+            vtt(v_.x_in, bf, {H, 4}),
+            vtt(v_.xq_f8, f8, {H, 4}),
+            vtt(v_.xq_sc, f32, {64, 4}),
+        };
+        return v_add_tpc(P, isa_.at("q4m_hc_silu_up_mix_q8_v4_gaudi2"), tu, vsrf(wbf),
+                         {16u, 1, 1, 1, 1}, 0, 16, s_d0, d0_wait, sig_x, 0xa, {}, 0, 0);
+    }
+
     // 2. Fused FP8-rescale + silu(0.25*x) + per-row FP8 quant -> v_.hc_d1 (F8 [R, V]), v_.xq_sc (F32 [64, V])
     const int s_d1 = nsob++;
     const uint64_t d1_sc_addr = v_.xq_sc;
@@ -369,7 +458,6 @@ uint32_t Qwen4MoeDirect::v_append_hc_read(DirectPlan& P, int& nsob, uint32_t V, 
         vtt(fp8_sint_addr(w_pref + "down"), f32, {R}),
         vtt(v_.hc_d1, f8, {R, V}), vtt(v_.xq_sc, f32, {64, V}),
     };
-    const uint32_t d0_wait = t_dn.signal_count + ((sig_inj >= 0) ? 0u : c_inj);
     const uint32_t silu_g = (R == 256u) ? V : (V + 3u) / 4u;
     const uint32_t c_d1 = v_add_tpc(P, isa_.at("q4e_hc_silu_qtr_f8s_q8_bf16_gaudi2"), td1, {},
                                     {silu_g, 1, 1, 1, 1}, 0, 24, s_d0, d0_wait, s_d1);
@@ -414,10 +502,14 @@ uint32_t Qwen4MoeDirect::v_append_moe(DirectPlan& P, int& nsob, uint32_t V, uint
     const uint32_t c_shg = v_add_tpc(P, isa_.at("q4e_mlp_shg_bf16_gaudi2"), tshg, {}, {1, 1, 1, 1, 1}, 0, 1, s_xm, c_xm, s_moe, 0xa, {}, 0, 23);
     const uint32_t gsh_cnt = t_gsh.signal_count;
 
-    // 3+4. Fused 1-TPC route_plan256 (OR split route256 -> moe_plan256) OVERLAPPED with q4e_sh_act_f8s on upper TPCs!
+    // 3+4. Fused 1-TPC route_plan256 (OR split route256 -> moe_plan256, OR RMW-barrier plan+up+dn megakernel)
+    //      OVERLAPPED with q4e_sh_act_f8s on upper TPCs!
+    const bool use_moe_mk = !fused_rp_ && moe_mk_v_ && moe_fused_mode_ == 0 && mk_sync_ != 0 &&
+                            isa_.count("q4m_moe_plan_up_dn_mk_gaudi2") != 0;
     const int s_sha = nsob++;
     const int s_pl = nsob++;
     uint32_t c_sha = 0;
+    uint32_t c_pl_wait = 1;
     if (fused_rp_) {
         {
             const int32_t pm = plan_mode_;
@@ -447,7 +539,7 @@ uint32_t Qwen4MoeDirect::v_append_moe(DirectPlan& P, int& nsob, uint32_t V, uint
             c_sha = v_add_tpc(P, isa_.at("q4e_sh_act_f8s_bf16_gaudi2"), t, {}, {V, 1, 1, 1, 1}, 0, sh_tpcs, s_gsh, gsh_cnt, s_sha, 0xa, {}, 0, sh_tpc0);
         }
     } else {
-        const int s_rt = nsob++;
+        const int s_rt = use_moe_mk ? s_pl : nsob++;
         uint32_t c_rt = 0;
         {
             const int32_t use_f8s = 1;
@@ -471,9 +563,15 @@ uint32_t Qwen4MoeDirect::v_append_moe(DirectPlan& P, int& nsob, uint32_t V, uint
             const uint32_t sh_tpc0 = (t_valid + sh_tpcs <= 24u) ? (24u - sh_tpcs) : 0u;
             c_sha = v_add_tpc(P, isa_.at("q4e_sh_act_f8s_bf16_gaudi2"), t, {}, {V, 1, 1, 1, 1}, 0, sh_tpcs, s_gsh, gsh_cnt, s_sha, 0xa, {}, 0, sh_tpc0);
         }
-        const bool use_fused_moe = (moe_fused_mode_ >= 2) || (moe_fused_mode_ == 1 && V >= 6u);
-        {
-            const int32_t pm = use_fused_moe ? 4 : plan_mode_;
+        if (use_moe_mk) {
+            c_pl_wait = c_rt;
+        } else {
+            const bool use_fused4 = (moe_fused_mode_ == 5) &&
+                                    isa_.count("q4m_moe_fused4_f8b128_gaudi2") &&
+                                    isa_.count("q4m_moe_combine_p4_hc_norm_q8_gaudi2") &&
+                                    mk_sync_ != 0 && v_.mlp_ys_part != 0;
+            const bool use_fused_moe = !use_fused4 && ((moe_fused_mode_ >= 2) || (moe_fused_mode_ == 1 && V >= 6u));
+            const int32_t pm = use_fused4 ? 5 : (use_fused_moe ? 4 : plan_mode_);
             const DirectTpcTensor t[] = {
                 vtt(v_.mlp_idx, i32, {J, t_valid}),
                 vtt(v_.u_exp, i32, {kMaxU + 1}),
@@ -491,9 +589,39 @@ uint32_t Qwen4MoeDirect::v_append_moe(DirectPlan& P, int& nsob, uint32_t V, uint
     const auto& t_shdn = mme_.at(p + "mlp_shdn");
     P.add_mme(t_shdn, v_.mlp_sh_act, W("mlp.sh_dn"), v_.mlp_sh_dn, 0, s_sha, c_sha, s_moe);
 
-    // 6. V8 Single-Launch Hybrid 24-TPC LPT Native [128,128]-Block FP8 Routed MoE (Fused w13+SwiGLU+w2 OR Split Up->Down!)
-    const bool use_fused_moe = !fused_rp_ && ((moe_fused_mode_ >= 2) || (moe_fused_mode_ == 1 && V >= 6u));
-    if (use_fused_moe) {
+    // 6. V8 Single-Launch Hybrid 24-TPC LPT Native [128,128]-Block FP8 Routed MoE
+    //    (RMW-Barrier plan+up+dn Megakernel OR 4-Way Quarter-Split Fused OR Whole-Expert Fused OR Split Up->Down!)
+    const bool use_fused4 = !fused_rp_ && !use_moe_mk && (moe_fused_mode_ == 5) &&
+                            isa_.count("q4m_moe_fused4_f8b128_gaudi2") &&
+                            isa_.count("q4m_moe_combine_p4_hc_norm_q8_gaudi2") &&
+                            mk_sync_ != 0 && v_.mlp_ys_part != 0;
+    const bool use_fused_moe = !fused_rp_ && !use_moe_mk && !use_fused4 && ((moe_fused_mode_ >= 2) || (moe_fused_mode_ == 1 && V >= 6u));
+    if (use_moe_mk) {
+        const int32_t pm = plan_mode_;
+        const DirectTpcTensor tmk[] = {
+            vtt(v_.mlp_idx, i32, {J, t_valid}),
+            vtt(v_.xq_f8, f8, {H, V}), vtt(v_.xq_sc, f32, {64, V}),
+            vtt(v_.u_m4, i32, {33, 24}), vtt(v_.u_exp, i32, {kMaxU + 1}), vtt(v_.u_tok, i32, {kMaxM, kMaxU}),
+            vtt(W("w13.q"), f8, {2 * F, H, E}), vtt(W("w13.s"), f32, {((2 * F) / 128) * (H / 128), E}),
+            vtt(W("w2.q"), f8, {H, F, E}), vtt(W("w2.s"), f32, {(H / 128) * (F / 128), E}),
+            vtt(v_.mlp_act_f8, f8, {256, F / 128, J, V}), vtt(v_.mlp_act_sc, f32, {F / 128, J, V}),
+            vtt(v_.mlp_ys, bf, {H, J, V}),
+            vtt(mk_sync_, i32, {64, 128}),
+        };
+        v_add_tpc(P, isa_.at("q4m_moe_plan_up_dn_mk_gaudi2"), tmk, vsrf(pm), {24, 1, 1, 1, 1}, 0, 24, s_pl, c_pl_wait, s_moe);
+    } else if (use_fused4) {
+        const DirectTpcTensor tf4[] = {
+            vtt(v_.xq_f8, f8, {H, V}), vtt(v_.xq_sc, f32, {64, V}),
+            vtt(v_.u_m4, i32, {33, 24}), vtt(v_.u_exp, i32, {kMaxU + 1}), vtt(v_.u_tok, i32, {kMaxM, kMaxU}),
+            vtt(W("w13.q"), f8, {2 * F, H, E}), vtt(W("w13.s"), f32, {((2 * F) / 128) * (H / 128), E}),
+            vtt(W("w2.q"), f8, {H, F, E}), vtt(W("w2.s"), f32, {(H / 128) * (F / 128), E}),
+            vtt(v_.mlp_act_f8, f8, {256, 4, 24}),
+            vtt(v_.mlp_act_f8 + 32768ull, f32, {64, 4, 24}),
+            vtt(mk_sync_, i32, {64, 24}),
+            vtt(v_.mlp_ys_part, f32, {H, 4, J, V}),
+        };
+        v_add_tpc(P, isa_.at("q4m_moe_fused4_f8b128_gaudi2"), tf4, {}, {24, 1, 1, 1, 1}, 0, 24, s_pl, 1, s_moe);
+    } else if (use_fused_moe) {
         const DirectTpcTensor tf[] = {
             vtt(v_.xq_f8, f8, {H, V}), vtt(v_.xq_sc, f32, {64, V}),
             vtt(v_.u_m4, i32, {33, 24}), vtt(v_.u_exp, i32, {kMaxU + 1}), vtt(v_.u_tok, i32, {kMaxM, kMaxU}),
@@ -527,12 +655,44 @@ uint32_t Qwen4MoeDirect::v_append_moe(DirectPlan& P, int& nsob, uint32_t V, uint
         }
     }
 
-    // 7. Fused MoE Combine + Shared Expert + MLP HC Inject + Next-Layer HC Norm + Per-Row FP8 Quant!
+    // 7. Fused MoE Combine + Shared Expert + MLP HC Inject + Next-Layer HC Norm + Per-Row FP8 Quant (+ Fused Tap Mean for fused4)!
     // When save_hc_last (L==39 & has_mtp), write h_out directly into v_hc_last_ in HBM (also read by head_plan)!
     const uint64_t final_h_out = save_hc_last ? v_hc_last_.address() : h_out;
     const bool has_tap = (tap_dst != 0 && tap_idx >= 0);
-    const int s_cb = has_tap ? nsob++ : final_sig;
     const uint64_t next_nw = weight_addr(next_ahc_norm);
+    if (use_fused4) {
+        struct { float eps; int32_t tap_idx; } cb_prm{c.eps, has_tap ? tap_idx : -1};
+        const DirectTpcTensor tcb[] = {
+            vtt(v_.mlp_ys_part, f32, {H, 4, J, V}), vtt(v_.mlp_rw, f32, {J, V}),
+            vtt(v_.mlp_sh_dn, bf, {H, V}), vtt(v_.mlp_sh_gate, bf, {1, V}),
+            vtt(h_mid, bf, {HC_H, V}), vtt(v_.inj_raw, bf, {128, V}),
+            vtt(next_nw, bf, {HC_H}),
+            vtt(final_h_out, bf, {HC_H, V}), vtt(v_.hn, bf, {HC_H, V}),
+            vtt(v_.xq_f8, f8, {HC_H, V}), vtt(v_.xq_sc, f32, {64, V}),
+            vtt(has_tap ? tap_dst : final_h_out, bf, {5 * H, V}),
+        };
+        const int cb_tags[] = {-1, -1, -1, -1, -1, -1, -1, h_out_tag, -1, -1, -1, -1};
+        return v_add_tpc(P, isa_.at("q4m_moe_combine_p4_hc_norm_q8_gaudi2"), tcb, vsrf(cb_prm),
+                         {t_valid, 1, 1, 1, 1}, 0, t_valid, s_moe, t_shdn.signal_count + 24u + c_minj + c_shg, final_sig,
+                         0xa, h_out_tag >= 0 ? std::span<const int>(cb_tags) : std::span<const int>{});
+    }
+    if (has_tap && isa_.count("q4m_moe_combine_tap_hc_norm_q8_gaudi2") != 0) {
+        struct { float eps; int32_t tap_idx; } cb_prm{c.eps, tap_idx};
+        const DirectTpcTensor tcb[] = {
+            vtt(v_.mlp_ys, bf, {H, J, V}), vtt(v_.mlp_rw, f32, {J, V}),
+            vtt(v_.mlp_sh_dn, bf, {H, V}), vtt(v_.mlp_sh_gate, bf, {1, V}),
+            vtt(h_mid, bf, {HC_H, V}), vtt(v_.inj_raw, bf, {128, V}),
+            vtt(next_nw, bf, {HC_H}),
+            vtt(final_h_out, bf, {HC_H, V}), vtt(v_.hn, bf, {HC_H, V}),
+            vtt(v_.xq_f8, f8, {HC_H, V}), vtt(v_.xq_sc, f32, {64, V}),
+            vtt(tap_dst, bf, {5 * H, V}),
+        };
+        const int cb_tags[] = {-1, -1, -1, -1, -1, -1, -1, h_out_tag, -1, -1, -1, -1};
+        return v_add_tpc(P, isa_.at("q4m_moe_combine_tap_hc_norm_q8_gaudi2"), tcb, vsrf(cb_prm),
+                         {t_valid, 1, 1, 1, 1}, 0, t_valid, s_moe, t_shdn.signal_count + 24u + c_minj + c_shg, final_sig,
+                         0xa, h_out_tag >= 0 ? std::span<const int>(cb_tags) : std::span<const int>{});
+    }
+    const int s_cb = has_tap ? nsob++ : final_sig;
     const DirectTpcTensor tcb[] = {
         vtt(v_.mlp_ys, bf, {H, J, V}), vtt(v_.mlp_rw, f32, {J, V}),
         vtt(v_.mlp_sh_dn, bf, {H, V}), vtt(v_.mlp_sh_gate, bf, {1, V}),
@@ -753,7 +913,25 @@ DirectPlan& Qwen4MoeDirect::get_v_gdn_plan(uint32_t V, uint32_t t_valid, uint32_
         uint32_t c_slv = 0;
         const int s_oq = nsob++;
         uint32_t c_oq = 0;
-        if (gdn_bal_v_) {
+        if (gdn_bal_v_ && gdn_mk_v_ && mk_sync_ != 0 && isa_.count("q4m_gdn_solve_norm_mk_gaudi2")) {
+            const DirectTpcTensor tmk[] = {
+                vtt(v_.gdn_pr, f32, {DV, 2 * V, HV}),
+                vtt(qkv_c_l, bf, {Cg, V}),
+                vtt(meta_l, f32, {576, HV}),
+                vtt(c_par, i32, {V}),
+                vtt(u_l, f32, {DV, V, HV}),
+                vtt(v_.attn_gated, f32, {HV * DV, V}),
+                vtt(v_.gdn_qkvz, bf, {Cg + HV * DV, V}),
+                vtt(v_.xq_sc, f32, {64, V}),
+                vtt(fp8_sint_addr(LwV(L, "gdn.qkvz")), f32, {Cg + HV * DV}),
+                vtt(W("gdn.norm"), bf, {DV}),
+                vtt(v_.xq_f8, f8, {HV * DV, V}),
+                vtt(v_.xq_sc, f32, {64, V}),
+                vtt(mk_sync_, i32, {64, 128}),
+            };
+            c_oq = v_add_tpc(*P, isa_.at("q4m_gdn_solve_norm_mk_gaudi2"), tmk, seps,
+                             {24u, 1, 1, 1, 1}, 0, 24, s_skq, t_skq.signal_count + c_vconv, s_oq);
+        } else if (gdn_bal_v_) {
             const DirectTpcTensor ts[] = {
                 vtt(v_.gdn_pr, f32, {DV, 2 * V, HV}),
                 vtt(qkv_c_l, bf, {Cg, V}),
@@ -807,8 +985,8 @@ DirectPlan& Qwen4MoeDirect::get_v_gdn_plan(uint32_t V, uint32_t t_valid, uint32_
             vtt(v_.h1, bf, {HC_H, V}), vtt(v_.hn, bf, {HC_H, V}),
             vtt(v_.xq_f8, f8, {HC_H, V}), vtt(v_.xq_sc, f32, {64, V}),
         };
-        const uint32_t c_hmid = v_add_tpc(*P, isa_.at("q4e_hc_inject_norm_f8s_q8_bf16_gaudi2"), thm, seps,
-                                          {V, 1, 1, 1, 1}, 0, V, s_om, t_out.signal_count + c_ainj, s_hmid);
+        const uint32_t c_hmid = v_add_hcinj(*P, isa_, hcinj_s(V), split_sync_, thm, c.eps, V,
+                                            s_om, t_out.signal_count + c_ainj, s_hmid);
 
         // 6. MoE + fused next-layer ahc.norm + optional DFlash2 tap + optional L39 hc_last save for MTP!
         const std::string next_nw = (L + 1 < c.layers) ? LwV(L + 1, "ahc.norm") : std::string("final_hc.norm");
@@ -1157,7 +1335,7 @@ void Qwen4MoeDirect::append_v_qsa_attn_plans(std::vector<DirectPlan*>& chain, ui
         vtt(v_.h1, bf, {HC_H, V}), vtt(v_.hn, bf, {HC_H, V}),
         vtt(v_.xq_f8, f8, {HC_H, V}), vtt(v_.xq_sc, f32, {64, V}),
     };
-    v_add_tpc(*P, isa_.at("q4e_hc_inject_norm_f8s_q8_bf16_gaudi2"), thm, seps, {V, 1, 1, 1, 1}, 0, V, s_om, t_out.signal_count + c_ainj, -1);
+    v_add_hcinj(*P, isa_, hcinj_s(V), split_sync_, thm, c.eps, V, s_om, t_out.signal_count + c_ainj, -1);
 
     prepare_plan(*P, 1, V);
     auto& ent = v_qsa_attn_plans_[key];
@@ -1217,10 +1395,10 @@ DirectPlan& Qwen4MoeDirect::get_v_head_plan(uint32_t V, int mode) {
         };
         v_add_tpc(*P, isa_.at("q4e_argmax_v8_f8s_gaudi2"), t, {}, {3 * V, 1, 1, 1, 1}, 0, 24, s_lm, t_lm.signal_count, -1);
     } else if (mode == 2) {
-        // Exact 1-pass Top-64 Certificate (lossless T>0 sampling!)
+        // Exact 1-pass Top-64 Certificate packed tightly for V rows (6912 * V bytes, hardware-chained D2H in verify_block!)
         const uint64_t pv_off = 0;
-        const uint64_t pi_off = 256ull * 3ull * 16ull * 4ull;
-        const uint64_t pm_off = pi_off + 256ull * 3ull * 16ull * 4ull;
+        const uint64_t pi_off = 256ull * 3ull * uint64_t(V) * 4ull;
+        const uint64_t pm_off = pi_off + 256ull * 3ull * uint64_t(V) * 4ull;
         const DirectTpcTensor t[] = {
             vtt(v_logits_dev_.address(), f32, {c.vocab, V}),
             vtt(fp8_snat_addr("lm_head"), f32, {c.vocab}),
@@ -1263,6 +1441,7 @@ void Qwen4MoeDirect::verify_block(uint32_t V, std::span<const int32_t> tokens,
     v_orig_pos_ = pos0;
     v_orig_ple_ctx_ = m_.ple_ctx_;
     v_pending_V_ = V;
+    v_topk_cached_V_ = 0;
     v_pending_ = true;
 
     // Build parent array & ancestor bitmask (default linear chain if par empty)
@@ -1366,7 +1545,18 @@ void Qwen4MoeDirect::verify_block(uint32_t V, std::span<const int32_t> tokens,
             (*argmax_out)[r] = idxs[r * 3 + best];
         }
     } else {
-        if (use_chain_io) {
+        if (head_mode == 2) {
+            const uint64_t tk_bytes = uint64_t(V) * (256ull + 256ull + 64ull) * 3ull * 4ull;
+            if (v_topk_host_.size() < tk_bytes) v_topk_host_.resize(v_topk_dev_.size());
+            if (use_chain_io) {
+                rt_->run_chain_io(v_chain_buf_, v_ctrl_host_.data(), v_ctrl_dev_.address(), ctrl_bytes,
+                                  v_topk_dev_.address(), v_topk_host_.data(), tk_bytes);
+                v_topk_cached_V_ = V;
+            } else {
+                rt_->pdma_h2d_sync(v_ctrl_host_.data(), v_ctrl_dev_.address(), ctrl_bytes);
+                rt_->run_chain(v_chain_buf_);
+            }
+        } else if (use_chain_io) {
             rt_->run_chain_io(v_chain_buf_, v_ctrl_host_.data(), v_ctrl_dev_.address(), ctrl_bytes, 0, nullptr, 0);
         } else {
             rt_->pdma_h2d_sync(v_ctrl_host_.data(), v_ctrl_dev_.address(), ctrl_bytes);
@@ -1405,11 +1595,15 @@ void Qwen4MoeDirect::download_v_raw_logits_rescaled(uint32_t row, float row_xsc,
 }
 
 void Qwen4MoeDirect::download_v_topk64_all(uint32_t count, TopK64Part* out) {
+    const uint32_t S = (v_topk_cached_V_ > 0) ? v_topk_cached_V_ : ((v_pending_V_ > 0) ? v_pending_V_ : 16u);
     const uint64_t pv_off = 0;
-    const uint64_t pi_off = 256ull * 3ull * 16ull * 4ull;
-    const uint64_t pm_off = pi_off + 256ull * 3ull * 16ull * 4ull;
-    if (v_topk_host_.size() != v_topk_dev_.size()) v_topk_host_.resize(v_topk_dev_.size());
-    rt_->pdma_d2h_sync(v_topk_dev_.address(), v_topk_host_.data(), v_topk_host_.size());
+    const uint64_t pi_off = 256ull * 3ull * uint64_t(S) * 4ull;
+    const uint64_t pm_off = pi_off + 256ull * 3ull * uint64_t(S) * 4ull;
+    const uint64_t need_bytes = uint64_t(S) * (256ull + 256ull + 64ull) * 3ull * 4ull;
+    if (v_topk_host_.size() < need_bytes) v_topk_host_.resize(v_topk_dev_.size());
+    if (v_topk_cached_V_ == 0) {
+        rt_->pdma_d2h_sync(v_topk_dev_.address(), v_topk_host_.data(), need_bytes);
+    }
     const auto* pv = reinterpret_cast<const float*>(v_topk_host_.data() + pv_off);
     const auto* pi = reinterpret_cast<const int32_t*>(v_topk_host_.data() + pi_off);
     const auto* pm = reinterpret_cast<const float*>(v_topk_host_.data() + pm_off);
@@ -1445,11 +1639,17 @@ void Qwen4MoeDirect::append_v_commit_plans(std::vector<DirectPlan*>& chain, uint
     // Chunk 0 (+PLE) pairs with DFlash2 ingest; chunks 1..3 pair with DFlash2 draft_layer[0..2],
     // freeing draft_layer[3..4] + head_p for zero-cost Lane-1 MTP KV-sync + Step-0 (m01 + m23)!
     const uint32_t n_gdn = m_.n_gdn_;
+    const bool use_batch = gdn_commit_batch_ && (n_gdn == 30u);
     static constexpr std::array<std::pair<uint32_t, uint32_t>, 4> kGdnChunks = {{
         {0u, 7u}, {7u, 15u}, {15u, 22u}, {22u, 30u},
     }};
+    static constexpr std::array<std::pair<uint32_t, uint32_t>, 4> kGdnBatchChunks = {{
+        {0u, 6u}, {6u, 15u}, {15u, 21u}, {21u, 30u},
+    }};
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
-    if (n_gdn == 30u) {
+    if (use_batch) {
+        ranges.assign(kGdnBatchChunks.begin(), kGdnBatchChunks.end());
+    } else if (n_gdn == 30u) {
         ranges.assign(kGdnChunks.begin(), kGdnChunks.end());
     } else {
         const uint32_t ch = std::max<uint32_t>(1u, (n_gdn + 3u) / 4u);
@@ -1480,27 +1680,53 @@ void Qwen4MoeDirect::append_v_commit_plans(std::vector<DirectPlan*>& chain, uint
                           0, 24, -1, 0, -1, 0xa, ptags);
             }
             const auto [b, e] = ranges[pi];
-            for (uint32_t gi = b; gi < e; ++gi) {
-                const uint64_t kq_l   = v_gdn_kq_.address()   + uint64_t(gi) * HV * 32ull * DK * 4;
-                const uint64_t u_l    = v_gdn_u_.address()    + uint64_t(gi) * HV * 16ull * DV * 4;
-                const uint64_t meta_l = v_gdn_meta_.address() + uint64_t(gi) * HV * 576ull * 4;
-                const uint64_t raw_l  = v_gdn_raw_.address()  + uint64_t(gi) * 16ull * Cg * 2;
-                const int tb = 10 + int(gi) * 4;
-                const DirectTpcTensor t[] = {
-                    vtt(m_.gdn_ssm_[ssm_side][gi].address(), f32, {DK, DV, HV}),
-                    vtt(kq_l, f32, {DK, 2 * V, HV}),
-                    vtt(u_l, f32, {DV, V, HV}),
-                    vtt(meta_l, f32, {576, HV}),
-                    vtt(c_acc, i32, {1}), vtt(c_path, i32, {16}),
-                    vtt(m_.gdn_ssm_[1 - ssm_side][gi].address(), f32, {DK, DV, HV}),
-                    vtt(m_.gdn_conv_[side][gi].address(), bf, {Cg, KC - 1}),
-                    vtt(raw_l, bf, {Cg, 16}),
-                    vtt(m_.gdn_conv_[1 - side][gi].address(), bf, {Cg, KC - 1}),
-                };
-                const int tags[] = {tb + 0, -1, -1, -1, -1, -1, tb + 1, tb + 2, -1, tb + 3};
-                // IMPORTANT: 16 TPCs for HV=32 (exact 2 heads/TPC so tid = start[0]>>1 covers 0..15 cleanly!)
-                v_add_tpc(*P, isa_.at("q4e_gdn_conv_rank16_commit_f32_gaudi2"), t, {}, {HV, 1, 1, 1, 1}, 0, HV / 2,
-                          -1, 0, -1, 0xa, tags);
+            if (use_batch) {
+                constexpr uint32_t NL = 3u;
+                const int32_t v_i32 = int32_t(V);
+                for (uint32_t g0 = b; g0 < e; g0 += NL) {
+                    const uint64_t kq_l   = v_gdn_kq_.address()   + uint64_t(g0) * HV * 32ull * DK * 4;
+                    const uint64_t u_l    = v_gdn_u_.address()    + uint64_t(g0) * HV * 16ull * DV * 4;
+                    const uint64_t meta_l = v_gdn_meta_.address() + uint64_t(g0) * HV * 576ull * 4;
+                    const uint64_t raw_l  = v_gdn_raw_.address()  + uint64_t(g0) * 16ull * Cg * 2;
+                    const int tb = 10 + int(g0) * 4;
+                    const DirectTpcTensor t[] = {
+                        vtt(m_.gdn_ssm_[ssm_side][g0].address(), f32, {DK, DV, HV, NL}),
+                        vtt(kq_l, f32, {DK, 32u * HV * NL}),
+                        vtt(u_l, f32, {DV, 16u * HV * NL}),
+                        vtt(meta_l, f32, {576, HV, NL}),
+                        vtt(c_acc, i32, {1}), vtt(c_path, i32, {16}),
+                        vtt(m_.gdn_ssm_[1 - ssm_side][g0].address(), f32, {DK, DV, HV, NL}),
+                        vtt(m_.gdn_conv_[side][g0].address(), bf, {Cg, KC - 1, NL}),
+                        vtt(raw_l, bf, {Cg, 16, NL}),
+                        vtt(m_.gdn_conv_[1 - side][g0].address(), bf, {Cg, KC - 1, NL}),
+                    };
+                    const int tags[] = {tb + 0, -1, -1, -1, -1, -1, tb + 1, tb + 2, -1, tb + 3};
+                    // 3 layers x 32 heads = 96 heads across ALL 24 TPCs (exact 4 heads/TPC, 100% utilization!)
+                    v_add_tpc(*P, isa_.at("q4m_gdn_commit_batch_f32_gaudi2"), t, vsrf(v_i32), {HV * NL, 1, 1, 1, 1},
+                              0, 24, -1, 0, -1, 0xa, tags);
+                }
+            } else {
+                for (uint32_t gi = b; gi < e; ++gi) {
+                    const uint64_t kq_l   = v_gdn_kq_.address()   + uint64_t(gi) * HV * 32ull * DK * 4;
+                    const uint64_t u_l    = v_gdn_u_.address()    + uint64_t(gi) * HV * 16ull * DV * 4;
+                    const uint64_t meta_l = v_gdn_meta_.address() + uint64_t(gi) * HV * 576ull * 4;
+                    const uint64_t raw_l  = v_gdn_raw_.address()  + uint64_t(gi) * 16ull * Cg * 2;
+                    const int tb = 10 + int(gi) * 4;
+                    const DirectTpcTensor t[] = {
+                        vtt(m_.gdn_ssm_[ssm_side][gi].address(), f32, {DK, DV, HV}),
+                        vtt(kq_l, f32, {DK, 2 * V, HV}),
+                        vtt(u_l, f32, {DV, V, HV}),
+                        vtt(meta_l, f32, {576, HV}),
+                        vtt(c_acc, i32, {1}), vtt(c_path, i32, {16}),
+                        vtt(m_.gdn_ssm_[1 - ssm_side][gi].address(), f32, {DK, DV, HV}),
+                        vtt(m_.gdn_conv_[side][gi].address(), bf, {Cg, KC - 1}),
+                        vtt(raw_l, bf, {Cg, 16}),
+                        vtt(m_.gdn_conv_[1 - side][gi].address(), bf, {Cg, KC - 1}),
+                    };
+                    const int tags[] = {tb + 0, -1, -1, -1, -1, -1, tb + 1, tb + 2, -1, tb + 3};
+                    v_add_tpc(*P, isa_.at("q4e_gdn_conv_rank16_commit_f32_gaudi2"), t, {}, {HV, 1, 1, 1, 1}, 0, HV / 2,
+                              -1, 0, -1, 0xa, tags);
+                }
             }
             prepare_plan(*P, 1, V);
             gdn_c.push_back(std::move(P));
@@ -1518,7 +1744,8 @@ void Qwen4MoeDirect::append_v_commit_plans(std::vector<DirectPlan*>& chain, uint
                 P.patch_addr(1, m_.ple_conv_[1 - side].address());
             }
             const auto [b, e] = ranges[pi];
-            for (uint32_t gi = b; gi < e; ++gi) {
+            const uint32_t step = use_batch ? 3u : 1u;
+            for (uint32_t gi = b; gi < e; gi += step) {
                 const int tb = 10 + int(gi) * 4;
                 P.patch_addr(tb + 0, m_.gdn_ssm_[ssm_side][gi].address());
                 P.patch_addr(tb + 1, m_.gdn_ssm_[1 - ssm_side][gi].address());
@@ -1753,10 +1980,12 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
                 std::memcpy(sin_p + k * 32, sin_p + src * 32, 32 * sizeof(float));
             }
         }
-        rt_->pdma_h2d_sync(v_ctrl_host_.data() + kVOffAcc, v_ctrl_dev_.address() + kVOffAcc, kVOffPle - kVOffAcc);
-    } else {
-        rt_->pdma_h2d_sync(v_ctrl_host_.data() + kVOffAcc, v_ctrl_dev_.address() + kVOffAcc, kVOffCos - kVOffAcc);
     }
+    const DirectRuntime::PdmaH2D v_ctrl_h2d{
+        v_ctrl_host_.data() + kVOffAcc,
+        v_ctrl_dev_.address() + kVOffAcc,
+        uint32_t((need_compact ? kVOffPle : kVOffCos) - kVOffAcc),
+    };
 
     const uint32_t slot = m_.active_slot_;
     const int side = m_.state_side_, ssm_side = m_.ssm_side_;
@@ -1829,8 +2058,11 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
         DirectPlan* mtp_kv_p = nullptr;
         std::vector<DirectPlan*> mtp_t1_ps;
         int side_after = m_.mtp_side_;
+        std::vector<DirectRuntime::PdmaH2D> h2d_xfers;
+        h2d_xfers.reserve(8);
+        h2d_xfers.push_back(v_ctrl_h2d);
         if (prepare_mtp_wave_plans(acc, std::span<const int32_t>(mtp_next.data(), acc), v_orig_pos_,
-                                   next_draft->mtp_topk64, mtp_kv_p, mtp_t1_ps, side_after) &&
+                                   next_draft->mtp_topk64, mtp_kv_p, mtp_t1_ps, side_after, 2u, 2u, &h2d_xfers) &&
             !mtp_t1_ps.empty()) {
             const size_t n_gdn = v_gdn_commit_plans_.at(std::make_tuple(V, side, ssm_side)).plans.size();
             const uint32_t cap = m_.cap_;
@@ -1852,7 +2084,7 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
             bool df2_ing_f8 = false;
             DirectPlan* df2_ing_p = nullptr;
             if (m_.dflash2_active()) {
-                df2_ing_p = m_.dflash2_->prepare_ingest_wave_plan(v_taps_dev_.address(), acc, v_orig_pos_, df2_ing_f8);
+                df2_ing_p = m_.dflash2_->prepare_ingest_wave_plan(v_taps_dev_.address(), acc, v_orig_pos_, df2_ing_f8, &h2d_xfers);
             }
 
             std::vector<DirectPlan*> l1_plans;
@@ -1891,10 +2123,13 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
                 }
             }
 
-            rt_->run_waves(waves);
+            std::vector<DirectRuntime::PdmaD2H> d2h_xfers;
+            d2h_xfers.reserve(2);
+            append_mtp_step0_d2h(next_draft->mtp_topk64, d2h_xfers);
+            rt_->run_waves_io(waves, h2d_xfers, d2h_xfers);
             m_.mtp_side_ = side_after;
             m_.mtp_pos_  = v_orig_pos_ + acc;
-            next_draft->mtp_pred = read_mtp_step0_result(next_draft->mtp_topk64, next_draft->mtp_tk_out);
+            next_draft->mtp_pred = read_mtp_step0_result(next_draft->mtp_topk64, next_draft->mtp_tk_out, true);
             next_draft->mtp_done = true;
             commit_ran = true;
             if (df2_ing_p) {
@@ -1927,9 +2162,14 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
             bool df2_ing_f8 = false;
             uint32_t df2_p1_nodes = 16;
             std::vector<DirectPlan*> d_plans;
+            std::vector<DirectRuntime::PdmaH2D> h2d_xfers;
+            std::vector<DirectRuntime::PdmaD2H> d2h_xfers;
+            h2d_xfers.reserve(10);
+            d2h_xfers.reserve(2);
+            h2d_xfers.push_back(v_ctrl_h2d);
             if (m_.dflash2_->prepare_ingest_and_draft16_waves(
                     v_taps_dev_.address(), acc, v_orig_pos_, next_draft->next_anchor,
-                    next_draft->temp, next_draft->rand_u_64, df2_ing_f8, df2_p1_nodes, d_plans) &&
+                    next_draft->temp, next_draft->rand_u_64, df2_ing_f8, df2_p1_nodes, d_plans, &h2d_xfers, &d2h_xfers) &&
                 d_plans.size() >= 3u) {
                 const size_t n_dl = d_plans.size() - 3u;
                 // Optional zero-cost Lane-1 MTP KV-only sync (full acc, prefix acc-1, OR full Step-0!) overlapped with DFlash2!
@@ -1945,7 +2185,7 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
                         mtp_next[acc - 1u] = next_draft->next_anchor;
                         const uint32_t t1_lane = ovl_mtp_t1 ? 1u : 2u;
                         if (!prepare_mtp_wave_plans(acc, std::span<const int32_t>(mtp_next.data(), acc), v_orig_pos_,
-                                                    next_draft->mtp_topk64, mtp_kv_p, mtp_t1_ps, mtp_side_after, 1u, t1_lane)) {
+                                                    next_draft->mtp_topk64, mtp_kv_p, mtp_t1_ps, mtp_side_after, 1u, t1_lane, &h2d_xfers)) {
                             mtp_kv_p = nullptr;
                             mtp_t1_ps.clear();
                         }
@@ -1954,7 +2194,7 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
                             std::array<int32_t, 8> mtp_next{};
                             for (uint32_t i = 0; i + 1u < acc; ++i) mtp_next[i] = accepted_tokens[i + 1u];
                             mtp_kv_p = prepare_mtp_kv_only_wave_plan(acc - 1u, std::span<const int32_t>(mtp_next.data(), acc - 1u),
-                                                                     v_orig_pos_, 1u, mtp_side_after);
+                                                                     v_orig_pos_, 1u, mtp_side_after, &h2d_xfers);
                             mtp_did_prefix_only = (mtp_kv_p != nullptr);
                         } else if (acc == 1u) {
                             mtp_did_prefix_only = true;
@@ -1964,7 +2204,7 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
                         for (uint32_t i = 0; i + 1u < acc; ++i) mtp_next[i] = accepted_tokens[i + 1u];
                         mtp_next[acc - 1u] = next_draft->next_anchor;
                         mtp_kv_p = prepare_mtp_kv_only_wave_plan(acc, std::span<const int32_t>(mtp_next.data(), acc),
-                                                                 v_orig_pos_, 1u, mtp_side_after);
+                                                                 v_orig_pos_, 1u, mtp_side_after, &h2d_xfers);
                     }
                 }
                 const bool need_hc_early = (hc_p != nullptr) && (mtp_kv_p != nullptr || !mtp_t1_ps.empty());
@@ -1975,13 +2215,6 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
                     const size_t nb = b_head->stage_count();
                     std::vector<uint16_t> ord;
                     ord.reserve(na + nb);
-                    // Strictly monotonic in both plans (100% deadlock-free!) with anti-phase MME/TPC overlap:
-                    //   1. b_head[0..2] (norm, q8, hproj)
-                    //   2. a_m23[0..na-3] (MTP MoE + final_hc) -> MoE TPC hides behind df2_lmhead MME!
-                    //   3. b_head[3] (df2_lmhead_7_f8 MME, ~245 us)
-                    //   4. a_m23[na-2] (mtp d_lmhead_f8 MME, ~245 us) queued immediately after df2_lmhead
-                    //   5. b_head[4..nb-1] (top16_part + fuse_succ + tree16, ~160 us TPC hides behind mtp d_lmhead!)
-                    //   6. a_m23[na-1] (mtp topk64/argmax TPC, ~15 us)
                     const size_t b_pre = std::min<size_t>(3u, nb);
                     for (size_t k = 0; k < b_pre; ++k) ord.push_back(uint16_t(0x8000u | k));
                     const size_t a_pre = (na >= 2u) ? (na - 2u) : na;
@@ -2003,7 +2236,6 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
                 }
                 waves.push_back({chain[0], d_plans[0], make_ing_ord(chain[0], df2_ing_f8)});
 
-                // Overlap fused kv_compact+qsa_idx_commit (or qsa_idx_commit) with d_plans[1] (df2_embed) -> ZERO trailing waves!
                 if (kq_p) {
                     waves.push_back({kq_p, d_plans[1], interleave_tpc_mme(kq_p, d_plans[1], 1u)});
                 } else {
@@ -2013,7 +2245,7 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
                 size_t gdn_i = 1u;
                 bool mtp_kv_sched = (mtp_kv_p == nullptr);
                 size_t mtp_t1_i = 0u;
-                const size_t mtp_t1_pre = can_ovl_t1 ? (mtp_t1_ps.size() - 1u) : 0u;  // reserve last (m23) for head_p!
+                const size_t mtp_t1_pre = can_ovl_t1 ? (mtp_t1_ps.size() - 1u) : 0u;
                 for (size_t L = 0; L < n_dl; ++L) {
                     DirectPlan* dl_p = d_plans[2u + L];
                     if (gdn_i < n_gdn) {
@@ -2048,11 +2280,12 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
                 if (!mtp_kv_sched) waves.push_back({mtp_kv_p, nullptr, {}});
                 while (mtp_t1_i < mtp_t1_ps.size()) waves.push_back({mtp_t1_ps[mtp_t1_i++], nullptr, {}});
 
-                rt_->run_waves(waves);
+                if (!mtp_t1_ps.empty()) append_mtp_step0_d2h(next_draft->mtp_topk64, d2h_xfers);
+                rt_->run_waves_io(waves, h2d_xfers, d2h_xfers);
                 if (!mtp_t1_ps.empty()) {
                     m_.mtp_side_ = mtp_side_after;
                     m_.mtp_pos_  = v_orig_pos_ + acc;
-                    next_draft->mtp_pred = read_mtp_step0_result(next_draft->mtp_topk64, next_draft->mtp_tk_out);
+                    next_draft->mtp_pred = read_mtp_step0_result(next_draft->mtp_topk64, next_draft->mtp_tk_out, true);
                     next_draft->mtp_done = true;
                 } else if (mtp_did_prefix_only) {
                     if (mtp_kv_p) {
@@ -2067,14 +2300,15 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
                 }
                 m_.dflash2_->finalize_overlapped_draft16(v_orig_pos_ + acc, next_draft->next_anchor,
                                                          next_draft->temp, next_draft->rand_u_64,
-                                                         df2_p1_nodes, *next_draft->out);
+                                                         df2_p1_nodes, *next_draft->out, true);
                 next_draft->done = true;
                 ingested = true;
             }
         }
         if (!ingested) {
             bool ing_f8 = false;
-            DirectPlan* ing_p = m_.dflash2_->prepare_ingest_wave_plan(v_taps_dev_.address(), acc, v_orig_pos_, ing_f8);
+            std::vector<DirectRuntime::PdmaH2D> h2d_xfers{v_ctrl_h2d};
+            DirectPlan* ing_p = m_.dflash2_->prepare_ingest_wave_plan(v_taps_dev_.address(), acc, v_orig_pos_, ing_f8, &h2d_xfers);
             if (ing_p) {
                 std::vector<DirectWave> waves;
                 waves.reserve(chain.size() + 2u);
@@ -2084,14 +2318,14 @@ void Qwen4MoeDirect::commit_verify(uint32_t acc, std::span<const int32_t> path,
                 for (size_t ci = 1; ci < chain.size(); ++ci) {
                     if (chain[ci] != pre_taps) waves.push_back({chain[ci], nullptr, {}});
                 }
-                rt_->run_waves(waves);
+                rt_->run_waves_io(waves, h2d_xfers, {});
                 m_.dflash2_->advance_ctx_pos(v_orig_pos_ + acc);
                 ingested = true;
             }
         }
     }
     if (!ingested) {
-        rt_->run_chain(chain);
+        rt_->run_chain_io(chain, v_ctrl_h2d.src, v_ctrl_h2d.dst, v_ctrl_h2d.bytes, 0, nullptr, 0);
         if (m_.dflash2_active()) {
             m_.dflash2_->ingest_context(v_taps_dev_.address(), acc, v_orig_pos_);
         }
@@ -2171,8 +2405,172 @@ void Qwen4MoeDirect::profile_verify(uint32_t V) {
         for (int r = 0; r < 5; ++r) rt_->run_chain(chain);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5.0;
         std::fprintf(stderr, "[q4m_v%u_prof] FULL 40L run_chain %6.2f ms\n", V, ms);
+        if (V == 4u) {
+            for (uint32_t tv : {2u, 3u}) {
+                std::vector<DirectPlan*> tc;
+                tc.reserve(60);
+                tc.push_back(&get_v_embed_plan(V));
+                for (uint32_t L = 0; L < c.layers; ++L) {
+                    if (c.ple.enabled && L == c.ple.layer_idx) tc.push_back(&get_v_ple_plan(V, slot, side));
+                    if (!c.is_qsa[L]) tc.push_back(&get_v_gdn_plan(V, tv, slot, L, side, ssm_side));
+                    else { append_v_qsa_attn_plans(tc, V, slot, L, side, 256, 0); tc.push_back(&get_v_qsa_moe_plan(V, tv, L)); }
+                }
+                tc.push_back(&get_v_head_plan(V, 1));
+                rt_->run_chain(tc);
+                const auto tt0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < 5; ++r) rt_->run_chain(tc);
+                const double tms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tt0).count() / 5.0;
+                std::fprintf(stderr, "[q4m_v4_prof] FULL 40L tv=%u       %6.2f ms\n", tv, tms);
+            }
+        }
     }
 
+    if (std::getenv("G2E_Q4M_PROF_MOE")) {
+        // Routed-MoE schedule sweep at this V: for the real routing of a few layers, rebuild the per-TPC task
+        // queues (u_m4) on the host with different LPT policies and time up/dn alone (8 chained launches each).
+        const uint32_t H = c.hidden, F = c.moe_inter, E = c.experts, J = c.topk;
+        const auto bf = DType::BF16, f32 = DType::F32, i32 = DType::I32, f8 = DType::F8;
+        auto time8 = [&](uint64_t isa, std::span<const DirectTpcTensor> t) {
+            DirectPlan P(*rt_);
+            int prev = -1;
+            uint32_t cnt = 0;
+            for (int k = 0; k < 8; ++k) {
+                const int sig = (k + 1 < 8) ? k : -1;
+                cnt = v_add_tpc(P, isa, t, {}, {24, 1, 1, 1, 1}, 0, 24, prev, cnt, sig);
+                prev = sig;
+            }
+            P.prepare();
+            P.run();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < 10; ++r) P.run();
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 80.0;
+        };
+        struct Item { int u, k0, cnt; };
+        // cost units (old calibration): whole expert by token count, and per half (gs=2)
+        auto wcost = [](int n) { return n == 1 ? 30 : n == 2 ? 36 : n == 3 ? 48 : 62; };
+        if (std::string(std::getenv("G2E_Q4M_PROF_MOE")) == "2") {
+            // Synthetic: every TPC gets k identical tasks (cnt tokens, gs groups), all experts distinct.
+            const uint32_t L = 3;
+            auto WL = [&](const char* part) { return weight_addr(LwV(L, part)); };
+            std::vector<int32_t> ue(kMaxU + 1, -1), ut(kMaxM * kMaxU, 0);
+            for (int u = 0; u < int(kMaxU); ++u) {
+                ue[u] = (u * 37) % 256;
+                for (int m = 0; m < int(kMaxM); ++m) ut[u * kMaxM + m] = (m % int(V)) | ((u % 8) << 8);
+            }
+            ue[kMaxU] = int(kMaxU);
+            rt_->pdma_h2d_sync(ue.data(), v_.u_exp, ue.size() * 4);
+            rt_->pdma_h2d_sync(ut.data(), v_.u_tok, ut.size() * 4);
+            const DirectTpcTensor tup[] = {
+                vtt(v_.xq_f8, f8, {H, V}), vtt(v_.xq_sc, f32, {64, V}),
+                vtt(v_.u_m4, i32, {33, 24}), vtt(v_.u_m2, i32, {kMaxU + 1}), vtt(v_.u_exp, i32, {kMaxU + 1}),
+                vtt(v_.u_tok, i32, {kMaxM, kMaxU}), vtt(v_.u_slot, i32, {kMaxM, kMaxU}),
+                vtt(WL("w13.q"), f8, {2 * F, H, E}), vtt(WL("w13.s"), f32, {((2 * F) / 128) * (H / 128), E}),
+                vtt(v_.mlp_act_f8, f8, {256, F / 128, J, V}), vtt(v_.mlp_act_sc, f32, {F / 128, J, V}),
+            };
+            const DirectTpcTensor tdn[] = {
+                vtt(v_.mlp_act_f8, f8, {256, F / 128, J, V}), vtt(v_.mlp_act_sc, f32, {F / 128, J, V}),
+                vtt(v_.u_m4, i32, {33, 24}), vtt(v_.u_m2, i32, {kMaxU + 1}), vtt(v_.u_exp, i32, {kMaxU + 1}),
+                vtt(v_.u_tok, i32, {kMaxM, kMaxU}), vtt(v_.u_slot, i32, {kMaxM, kMaxU}),
+                vtt(WL("w2.q"), f8, {H, F, E}), vtt(WL("w2.s"), f32, {(H / 128) * (F / 128), E}),
+                vtt(v_.mlp_ys, bf, {H, J, V}),
+            };
+            struct Cfg { int cnt, gs; std::vector<int> ks; };
+            const Cfg cfgs[] = {{1, 4, {0, 1, 2, 3, 4, 5}}, {1, 2, {1, 2, 3, 4, 6, 8}}, {2, 4, {1, 2, 3}}, {2, 2, {1, 2, 4}}, {4, 4, {1, 2, 3}}};
+            for (const auto& cf : cfgs) {
+                for (int k : cf.ks) {
+                    std::vector<int32_t> m4(33 * 24, 0);
+                    int u = 0;
+                    for (int q = 0; q < k; ++q)
+                        for (int t = 0; t < 24; ++t) {
+                            const int g0 = (cf.gs == 2) ? ((u & 1) << 1) : 0;
+                            m4[t * 33 + q] = ((u % int(kMaxU)) << 6) | (0 << 2) | (cf.cnt - 1) | (g0 << 13) | ((cf.gs - 1) << 16);
+                            ++u;
+                        }
+                    for (int t = 0; t < 24; ++t) m4[t * 33 + 32] = k;
+                    rt_->pdma_h2d_sync(m4.data(), v_.u_m4, m4.size() * 4);
+                    const double us_up = time8(isa_.at("q4m_moe_up_f8b128_m12_gaudi2"), tup);
+                    const double us_dn = time8(isa_.at("q4m_moe_dn_f8b128_m12_gaudi2"), tdn);
+                    const double qpt = k * cf.gs;  // quarters per TPC
+                    std::fprintf(stderr, "[q4m_syn] cnt %d gs %d k %d (q/TPC %4.1f) | up %6.2f us (%5.1f GB/s/TPC) | dn %6.2f us (%5.1f GB/s/TPC)\n",
+                                 cf.cnt, cf.gs, k, qpt, us_up, qpt * 0.5 * 1048.576 / us_up, us_dn, qpt * 0.25 * 1048.576 / us_dn);
+                }
+            }
+            return;
+        }
+        auto hcost = [](int n) { return n == 1 ? 16 : n == 2 ? 22 : n == 3 ? 30 : 48; };
+        for (uint32_t L : {3u, 15u, 27u, 39u}) {
+            get_v_qsa_moe_plan(V, V, L).run();
+            std::vector<int32_t> ue(kMaxU + 1, 0), um4(33 * 24, 0);
+            rt_->pdma_d2h_sync(v_.u_exp, ue.data(), (kMaxU + 1) * 4);
+            rt_->pdma_d2h_sync(v_.u_m4, um4.data(), 33 * 24 * 4);
+            const std::vector<int32_t> dev_m4 = um4;
+            std::vector<Item> items;
+            std::set<int> seen;
+            for (int tpc = 0; tpc < 24; ++tpc)
+                for (int q = 0; q < um4[tpc * 33 + 32]; ++q) {
+                    const int code = um4[tpc * 33 + q];
+                    const int key = code & 0x1fff;
+                    if (seen.insert(key).second) items.push_back({(code >> 6) & 127, (code >> 2) & 15, (code & 3) + 1});
+                }
+            std::sort(items.begin(), items.end(), [&](const Item& x, const Item& y) { return wcost(x.cnt) > wcost(y.cnt); });
+            int tot = 0;
+            for (const auto& it : items) tot += wcost(it.cnt);
+            auto WL = [&](const char* part) { return weight_addr(LwV(L, part)); };
+            const DirectTpcTensor tup[] = {
+                vtt(v_.xq_f8, f8, {H, V}), vtt(v_.xq_sc, f32, {64, V}),
+                vtt(v_.u_m4, i32, {33, 24}), vtt(v_.u_m2, i32, {kMaxU + 1}), vtt(v_.u_exp, i32, {kMaxU + 1}),
+                vtt(v_.u_tok, i32, {kMaxM, kMaxU}), vtt(v_.u_slot, i32, {kMaxM, kMaxU}),
+                vtt(WL("w13.q"), f8, {2 * F, H, E}), vtt(WL("w13.s"), f32, {((2 * F) / 128) * (H / 128), E}),
+                vtt(v_.mlp_act_f8, f8, {256, F / 128, J, V}), vtt(v_.mlp_act_sc, f32, {F / 128, J, V}),
+            };
+            const DirectTpcTensor tdn[] = {
+                vtt(v_.mlp_act_f8, f8, {256, F / 128, J, V}), vtt(v_.mlp_act_sc, f32, {F / 128, J, V}),
+                vtt(v_.u_m4, i32, {33, 24}), vtt(v_.u_m2, i32, {kMaxU + 1}), vtt(v_.u_exp, i32, {kMaxU + 1}),
+                vtt(v_.u_tok, i32, {kMaxM, kMaxU}), vtt(v_.u_slot, i32, {kMaxM, kMaxU}),
+                vtt(WL("w2.q"), f8, {H, F, E}), vtt(WL("w2.s"), f32, {(H / 128) * (F / 128), E}),
+                vtt(v_.mlp_ys, bf, {H, J, V}),
+            };
+            const uint64_t isa_up = isa_.at("q4m_moe_up_f8b128_m12_gaudi2"), isa_dn = isa_.at("q4m_moe_dn_f8b128_m12_gaudi2");
+            std::fprintf(stderr, "[q4m_v%u_moe] L%u U=%d items=%zu sumcost=%d avg=%.1f\n", V, L, ue[kMaxU], items.size(), tot, tot / 24.0);
+            // policy: slack < 0 -> device plan; slack >= 1000 -> never split; else split an item into halves when
+            // placing it whole would exceed avg + slack; "all halves" = slack -1000 (always split).
+            for (int slack : {-1, 100000, 8, 4, 0, -1000}) {
+                std::vector<int32_t> m4(33 * 24, 0);
+                int qmax = 0, cmax = 0;
+                if (slack == -1) {
+                    m4 = dev_m4;
+                } else {
+                    std::vector<int> load(24, 0), qc(24, 0);
+                    const int target = (tot + 23) / 24 + slack;
+                    auto argmin = [&](int skip) { int b = -1; for (int t = 0; t < 24; ++t) if (t != skip && (b < 0 || load[t] < load[b])) b = t; return b; };
+                    auto push = [&](int t, const Item& it, int g0, int gs, int cost) {
+                        m4[t * 33 + qc[t]++] = (it.u << 6) | (it.k0 << 2) | (it.cnt - 1) | (g0 << 13) | ((gs - 1) << 16);
+                        load[t] += cost;
+                    };
+                    for (const auto& it : items) {
+                        const int b = argmin(-1);
+                        if (slack == -1000 || (slack < 1000 && load[b] + wcost(it.cnt) > target)) {
+                            push(b, it, 0, 2, hcost(it.cnt));
+                            push(argmin(b), it, 2, 2, hcost(it.cnt));
+                        } else {
+                            push(b, it, 0, 4, wcost(it.cnt));
+                        }
+                    }
+                    for (int t = 0; t < 24; ++t) { m4[t * 33 + 32] = qc[t]; cmax = std::max(cmax, load[t]); }
+                }
+                for (int t = 0; t < 24; ++t) {
+                    int qs = 0;
+                    for (int q = 0; q < m4[t * 33 + 32]; ++q) qs += ((m4[t * 33 + q] >> 16) & 7) + 1;
+                    qmax = std::max(qmax, qs);
+                }
+                rt_->pdma_h2d_sync(m4.data(), v_.u_m4, m4.size() * 4);
+                const double us_up = time8(isa_up, tup), us_dn = time8(isa_dn, tdn);
+                std::fprintf(stderr, "[q4m_v%u_moe]   %-9s qmax %2d cmax %3d | up %6.2f dn %6.2f sum %6.2f us\n", V,
+                             slack == -1 ? "device" : slack >= 1000 ? "whole" : slack == -1000 ? "halves" : ("wf+" + std::to_string(slack)).c_str(),
+                             qmax, cmax, us_up, us_dn, us_up + us_dn);
+            }
+        }
+    }
     if (V != 8) return;
 
     // Fine-grained chained V=8 sub-op profiler (8x inner ops inside ONE DirectPlan -> zero QMAN/host sync noise!)
@@ -2245,6 +2643,26 @@ void Qwen4MoeDirect::profile_verify(uint32_t V) {
         P.add_mme(m, v_.xq_f8, fp8_q_addr("L0.ahc.down"), v_.hc_d0, 0, ws, wt, sig);
         return m.signal_count;
     }, 81);
+    if (!hc2_v_ && isa_.count("q4m_hc_fused_v_gaudi2") && mk_sync_ != 0 && has_hc_up_f8_t("L0.ahc.up")) {
+        for (uint32_t Vt : {4u, 8u}) {
+            const std::string tag = "tpc:v" + std::to_string(Vt) + "_hc_fused_1stg";
+            sub8(tag.c_str(), [&](DirectPlan& P, int ws, uint32_t wt, int sig) {
+                struct { int32_t with_inj; int32_t write_bf16; } hcp{1, 1};
+                const DirectTpcTensor thf[] = {
+                    vtt(v_.xq_f8, f8, {HC_H, Vt}), vtt(v_.xq_sc, f32, {64, Vt}),
+                    vtt(fp8_q_addr("L0.ahc.down"), f8, {HC_H, R}), vtt(fp8_snat_addr("L0.ahc.down"), f32, {R}),
+                    vtt(v_.hn, bf, {HC_H, Vt}), vtt(WL(0, "ahc.inj"), bf, {HC_H, c.hc_count}),
+                    vtt(hc_up_f8_t_addr("L0.ahc.up"), f8, {256, 2, H / 128, R}),
+                    vtt(fp8_snat_bf16_addr("L0.ahc.up"), bf, {HC_H}),
+                    vtt(v_.hc_d1, bf, {R, Vt}), vtt(mk_sync_, i32, {64, 128}),
+                    vtt(v_.inj_raw, bf, {128, Vt}), vtt(v_.x_in, bf, {H, Vt}),
+                    vtt(v_.xq_f8, f8, {H, Vt}), vtt(v_.xq_sc, f32, {64, Vt}),
+                };
+                return v_add_tpc(P, isa_.at("q4m_hc_fused_v_gaudi2"), thf, vsrf(hcp),
+                                 {24u, 1, 1, 1, 1}, 0, 24, ws, wt, sig);
+            }, 81);
+        }
+    }
     if (isa_.count("q4m_hc_down_v16_f8_gaudi2")) {
         sub8("tpc:v8_hc_down_v16_f8", [&](DirectPlan& P, int ws, uint32_t wt, int sig) {
             const DirectTpcTensor td[] = {
@@ -2276,6 +2694,22 @@ void Qwen4MoeDirect::profile_verify(uint32_t V) {
         const DirectTpcTensor ti[] = {vtt(v_.hn, bf, {HC_H, 8}), vtt(WL(0, "ahc.inj"), bf, {HC_H, c.hc_count}), vtt(v_.inj_raw, bf, {128, 8})};
         return v_add_tpc(P, isa_.at("q4m_hc_inj_mt_bf16_gaudi2"), ti, {}, {8, 1, 1, 1, 1}, 0, 8, ws, wt, sig);
     }, 80);
+    if (isa_.count("q4m_hc_silu_up_mix_q8_v4_gaudi2") && mk_sync_ != 0 && has_hc_up_f8_t("L0.ahc.up")) {
+        sub8("tpc:v4_hc_silu_up_mix", [&](DirectPlan& P, int ws, uint32_t wt, int sig) {
+            const int32_t wbf = 1;
+            const DirectTpcTensor tu[] = {
+                vtt(v_.hc_d0, bf, {R, 4}), vtt(v_.xq_sc, f32, {64, 4}),
+                vtt(fp8_sint_addr("L0.ahc.down"), f32, {R}),
+                vtt(v_.hc_d1, f8, {R, 4}), vtt(v_.hc_d1_sc, f32, {64, 4}),
+                vtt(hc_up_f8_t_addr("L0.ahc.up"), f8, {256, 2, H / 128, R}),
+                vtt(fp8_snat_bf16_addr("L0.ahc.up"), bf, {HC_H}),
+                vtt(v_.hn, bf, {HC_H, 4}), vtt(mk_sync_, i32, {64, 128}),
+                vtt(v_.x_in, bf, {H, 4}), vtt(v_.xq_f8, f8, {H, 4}), vtt(v_.xq_sc, f32, {64, 4}),
+            };
+            return v_add_tpc(P, isa_.at("q4m_hc_silu_up_mix_q8_v4_gaudi2"), tu, vsrf(wbf),
+                             {16u, 1, 1, 1, 1}, 0, 16, ws, wt, sig, 0xa, {}, 0, 0);
+        }, 80);
+    }
     sub8("tpc:v8_hc_silu_q8", [&](DirectPlan& P, int ws, uint32_t wt, int sig) {
         const DirectTpcTensor td[] = {
             vtt(v_.hc_d0, bf, {R, 8}), vtt(v_.xq_sc, f32, {64, 8}),
@@ -2417,7 +2851,7 @@ void Qwen4MoeDirect::profile_verify(uint32_t V) {
         return v_add_tpc(P, isa_.at("q4m_route256_gaudi2"), t, vsrf(u8), {8, 1, 1, 1, 1}, 0, 8, ws, wt, sig);
     }, 40);
     sub8("tpc:v8_moe_plan256", [&](DirectPlan& P, int ws, uint32_t wt, int sig) {
-        const int32_t pm = (moe_fused_mode_ > 0) ? 4 : plan_mode_;
+        const int32_t pm = (moe_fused_mode_ == 5) ? 5 : ((moe_fused_mode_ > 0) ? 4 : plan_mode_);
         const DirectTpcTensor t[] = {
             vtt(v_.mlp_idx, i32, {J, 8}), vtt(v_.u_exp, i32, {kMaxU + 1}),
             vtt(v_.u_tok, i32, {kMaxM, kMaxU}), vtt(v_.u_slot, i32, {kMaxM, kMaxU}),
@@ -2448,27 +2882,56 @@ void Qwen4MoeDirect::profile_verify(uint32_t V) {
     }, 40);
     const double up_mb = double(UC_cnt) * double(2 * F) * double(H) * 1e-6;
     const double dn_mb = double(UC_cnt) * double(H) * double(F) * 1e-6;
-    sub8("tpc:v8_moe_up_v8", [&](DirectPlan& P, int ws, uint32_t wt, int sig) {
-        const DirectTpcTensor t[] = {
-            vtt(v_.xq_f8, f8, {H, 8}), vtt(v_.xq_sc, f32, {64, 8}),
-            vtt(v_.u_m4, i32, {33, 24}), vtt(v_.u_m2, i32, {kMaxU + 1}), vtt(v_.u_exp, i32, {kMaxU + 1}),
-            vtt(v_.u_tok, i32, {kMaxM, kMaxU}), vtt(v_.u_slot, i32, {kMaxM, kMaxU}),
-            vtt(WL(3, "w13.q"), f8, {2 * F, H, E}), vtt(WL(3, "w13.s"), f32, {((2 * F) / 128) * (H / 128), E}),
-            vtt(v_.mlp_act_f8, f8, {256, F / 128, J, 8}), vtt(v_.mlp_act_sc, f32, {F / 128, J, 8}),
-        };
-        return v_add_tpc(P, isa_.at("q4m_moe_up_f8b128_m12_gaudi2"), t, {}, {24, 1, 1, 1, 1}, 0, 24, ws, wt, sig);
-    }, 40, up_mb);
-    sub8("tpc:v8_moe_dn_v8", [&](DirectPlan& P, int ws, uint32_t wt, int sig) {
-        const DirectTpcTensor t[] = {
-            vtt(v_.mlp_act_f8, f8, {256, F / 128, J, 8}), vtt(v_.mlp_act_sc, f32, {F / 128, J, 8}),
-            vtt(v_.u_m4, i32, {33, 24}), vtt(v_.u_m2, i32, {kMaxU + 1}), vtt(v_.u_exp, i32, {kMaxU + 1}),
-            vtt(v_.u_tok, i32, {kMaxM, kMaxU}), vtt(v_.u_slot, i32, {kMaxM, kMaxU}),
-            vtt(WL(3, "w2.q"), f8, {H, F, E}), vtt(WL(3, "w2.s"), f32, {(H / 128) * (F / 128), E}),
-            vtt(v_.mlp_ys, bf, {H, J, 8}),
-        };
-        return v_add_tpc(P, isa_.at("q4m_moe_dn_f8b128_m12_gaudi2"), t, {}, {24, 1, 1, 1, 1}, 0, 24, ws, wt, sig);
-    }, 40, dn_mb);
-    if (isa_.count("q4m_moe_fused_f8b128_gaudi2") && moe_fused_mode_ > 0) {
+    if (moe_fused_mode_ != 5) {
+        sub8("tpc:v8_moe_up_v8", [&](DirectPlan& P, int ws, uint32_t wt, int sig) {
+            const DirectTpcTensor t[] = {
+                vtt(v_.xq_f8, f8, {H, 8}), vtt(v_.xq_sc, f32, {64, 8}),
+                vtt(v_.u_m4, i32, {33, 24}), vtt(v_.u_m2, i32, {kMaxU + 1}), vtt(v_.u_exp, i32, {kMaxU + 1}),
+                vtt(v_.u_tok, i32, {kMaxM, kMaxU}), vtt(v_.u_slot, i32, {kMaxM, kMaxU}),
+                vtt(WL(3, "w13.q"), f8, {2 * F, H, E}), vtt(WL(3, "w13.s"), f32, {((2 * F) / 128) * (H / 128), E}),
+                vtt(v_.mlp_act_f8, f8, {256, F / 128, J, 8}), vtt(v_.mlp_act_sc, f32, {F / 128, J, 8}),
+            };
+            return v_add_tpc(P, isa_.at("q4m_moe_up_f8b128_m12_gaudi2"), t, {}, {24, 1, 1, 1, 1}, 0, 24, ws, wt, sig);
+        }, 40, up_mb);
+        sub8("tpc:v8_moe_dn_v8", [&](DirectPlan& P, int ws, uint32_t wt, int sig) {
+            const DirectTpcTensor t[] = {
+                vtt(v_.mlp_act_f8, f8, {256, F / 128, J, 8}), vtt(v_.mlp_act_sc, f32, {F / 128, J, 8}),
+                vtt(v_.u_m4, i32, {33, 24}), vtt(v_.u_m2, i32, {kMaxU + 1}), vtt(v_.u_exp, i32, {kMaxU + 1}),
+                vtt(v_.u_tok, i32, {kMaxM, kMaxU}), vtt(v_.u_slot, i32, {kMaxM, kMaxU}),
+                vtt(WL(3, "w2.q"), f8, {H, F, E}), vtt(WL(3, "w2.s"), f32, {(H / 128) * (F / 128), E}),
+                vtt(v_.mlp_ys, bf, {H, J, 8}),
+            };
+            return v_add_tpc(P, isa_.at("q4m_moe_dn_f8b128_m12_gaudi2"), t, {}, {24, 1, 1, 1, 1}, 0, 24, ws, wt, sig);
+        }, 40, dn_mb);
+    }
+    if (isa_.count("q4m_moe_fused4_f8b128_gaudi2") && moe_fused_mode_ == 5) {
+        sub8("tpc:v8_moe_fused4_v8", [&](DirectPlan& P, int ws, uint32_t wt, int sig) {
+            const DirectTpcTensor t[] = {
+                vtt(v_.xq_f8, f8, {H, 8}), vtt(v_.xq_sc, f32, {64, 8}),
+                vtt(v_.u_m4, i32, {33, 24}), vtt(v_.u_exp, i32, {kMaxU + 1}), vtt(v_.u_tok, i32, {kMaxM, kMaxU}),
+                vtt(WL(3, "w13.q"), f8, {2 * F, H, E}), vtt(WL(3, "w13.s"), f32, {((2 * F) / 128) * (H / 128), E}),
+                vtt(WL(3, "w2.q"), f8, {H, F, E}), vtt(WL(3, "w2.s"), f32, {(H / 128) * (F / 128), E}),
+                vtt(v_.mlp_act_f8, f8, {256, 4, 24}),
+                vtt(v_.mlp_act_f8 + 32768ull, f32, {64, 4, 24}),
+                vtt(mk_sync_, i32, {64, 24}),
+                vtt(v_.mlp_ys_part, f32, {H, 4, J, 8}),
+            };
+            return v_add_tpc(P, isa_.at("q4m_moe_fused4_f8b128_gaudi2"), t, {}, {24, 1, 1, 1, 1}, 0, 24, ws, wt, sig);
+        }, 40, up_mb + dn_mb);
+        sub8("tpc:v8_moe_comb_p4_q8", [&](DirectPlan& P, int ws, uint32_t wt, int sig) {
+            struct { float eps; int32_t tap_idx; } cp{c.eps, -1};
+            const DirectTpcTensor t[] = {
+                vtt(v_.mlp_ys_part, f32, {H, 4, J, 8}), vtt(v_.mlp_rw, f32, {J, 8}),
+                vtt(v_.mlp_sh_dn, bf, {H, 8}), vtt(v_.mlp_sh_gate, bf, {1, 8}),
+                vtt(v_.h1, bf, {HC_H, 8}), vtt(v_.inj_raw, bf, {128, 8}),
+                vtt(WL(4, "ahc.norm"), bf, {HC_H}),
+                vtt(v_.h0, bf, {HC_H, 8}), vtt(v_.hn, bf, {HC_H, 8}),
+                vtt(v_.xq_f8, f8, {HC_H, 8}), vtt(v_.xq_sc, f32, {64, 8}),
+                vtt(v_.h0, bf, {5 * H, 8}),
+            };
+            return v_add_tpc(P, isa_.at("q4m_moe_combine_p4_hc_norm_q8_gaudi2"), t, vsrf(cp), {8, 1, 1, 1, 1}, 0, 8, ws, wt, sig);
+        }, 40);
+    } else if (isa_.count("q4m_moe_fused_f8b128_gaudi2") && moe_fused_mode_ > 0) {
         sub8("tpc:v8_moe_fused_v8", [&](DirectPlan& P, int ws, uint32_t wt, int sig) {
             const DirectTpcTensor t[] = {
                 vtt(v_.xq_f8, f8, {H, 8}), vtt(v_.xq_sc, f32, {64, 8}),

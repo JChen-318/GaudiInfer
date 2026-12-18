@@ -99,6 +99,9 @@ public:
         // flush_patches / flush_patches_and_upload send the dirty ECBs as PDMA commands of the compute scheduler on
         // the runtime's own stream instead of a Synapse stream copy + synchronisation.
         bool pdma_patches = false;
+        // New plans start with DirectPlan::set_tpc_merge(true): consecutive TPC stages share one ECB (each further
+        // kernel waits on its fence inside the program). Saves ~1.8 us per TPC->TPC dependency.
+        bool tpc_merge = false;
     };
 
     explicit DirectRuntime(const Device& dev);
@@ -155,6 +158,10 @@ public:
     // Steps of one or two plans (DirectWave) back-to-back; the two plans of a step (lanes 1 and 2, DirectPlan::set_lane)
     // run concurrently with their stages dispatched in the step's interleaving order. Returns total elapsed us.
     double run_waves(std::span<const struct DirectWave> steps);
+    // Hardware-chained [dirty ECB patches + optional scatter H2D] -> [DirectWave steps] -> [optional scatter D2H] in ONE host wait!
+    double run_waves_io(std::span<const struct DirectWave> steps,
+                        std::span<const PdmaH2D> h2d = {},
+                        std::span<const PdmaD2H> d2h = {});
 
     bool chain_enabled() const;
 
@@ -220,6 +227,15 @@ public:
     // Before the first stage: lane 1 or 2 gives the plan one half of the private SOBs / monitors (at most 64 SOBs,
     // 24 waiting MME stages, 27 waiting TPC stages), so a lane-1 and a lane-2 plan can run at the same time.
     void set_lane(uint32_t lane);
+    // Experimental, off by default (tests/bench_direct_floor.cpp):
+    //  tpc_merge: append each TPC stage's per-engine programs to the plan's current TPC ECB instead of giving it an
+    //    ECB of its own (its wait still gets its monitors; the program waits on the fence). Not with patch tags.
+    //  tpc_lean: no tpc_cmd write when tpc_cmd == 0, and no engine barrier on the program's closing NOP.
+    void set_tpc_merge(bool on);
+    void set_tpc_lean(bool on);
+    //  mme_merge: every MME stage (with or without a wait) goes into the plan's current MME ECB chunk (a wait becomes
+    //    a fence before its descriptors), so dependent MME stages stop costing one ECB each. Not with patch tags.
+    void set_mme_merge(bool on);
     uint32_t lane() const;
     // Stages so far (consecutive MME stages without a wait form one stage).
     size_t stage_count() const;

@@ -10,7 +10,7 @@ Native C++ on SynapseAI · Direct MME + SRAM · Custom TPC kernels · LLM/VLM ·
 [![Language](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#build)
 [![SDK](https://img.shields.io/badge/SynapseAI-1.24-6E40C9)](#requirements)
 [![API](https://img.shields.io/badge/API-OpenAI%20%2F%20ComfyUI-10A37F)](#api)
-[![Models](https://img.shields.io/badge/models-Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next%20%7C%20Qwen3.8--27B%20%7C%20H3-FF6A00)](#models)
+[![Models](https://img.shields.io/badge/models-Mistral5--95B%20%7C%20Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next%20%7C%20Qwen3.8--27B%20%7C%20H3-FF6A00)](#models)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -20,6 +20,7 @@ Native C++ on SynapseAI · Direct MME + SRAM · Custom TPC kernels · LLM/VLM ·
 
 GaudiInfer (`g2e` in the code) runs native C++ LLM/VLM and multimodal diffusion inference engines on a **single Intel Gaudi2 (96 GiB HBM2E)** card — directly on SynapseAI + custom TPC-C kernels + Direct MME/SRAM execution, with zero PyTorch or Python on the inference path:
 
+- **NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano, 95.2B / 6.7B active MXFP4 512E MoE + 32L GDP + 8L Sparse MQA + Built-in MTP-3)** — **0-Synapse Direct-SCAL** prefill & decode (~3 s warm-up), up to **1M-token context** (only ~10 GiB KV at full 1M), **100% lossless** BF16 DSA indexer + BF16 `lm_head` + exact pure-VPU Top-2048, sustained **`5,115–5,230 tok/s`** prefill from 8K through 256K (`50.46 s` TTFT @ 256K), **`125–204 tok/s`** single-stream decode (`13.0–21.1 ms` ITL across 512–256K), lossless adaptive batching (**`320–366 tok/s`** @ `C=4`, **`478–500 tok/s`** @ `C=8`), and Tekken v15 `[THINK]` / tool-call parsing (`g2e_mistral5_server` / `g2e_server`).
 - **Qwen4-35B-A3B-FP8 (40L MoE 256E top-8 + Hybrid-4/8 MTP+DFlash2 + Vision)** — up to **1M-token context**, Rolling-SRAM sparse QSA prefill (`25.8K tok/s` @ 256K, `24.6K tok/s` @ 512K, `352 MiB` Synapse workspace enabling 1M + 512K coexistence in HBM), lossless Hybrid-4/8 speculative decoding (`11.6–14.2 ms` ITL, `152–202 tok/s` across 512–512K over OpenAI API; up to `270–377 tok/s` on code/math), and 5s SSE prefill keep-alive (`g2e_server`).
 - **Qwen3.8-Flash-Next (48L MoE 512E top-10 NVFP4 + Host-RAM PLE + DFlash2 + Vision)** — up to **256K-token context**, native NVFP4 Rolling-SRAM MoE with `12.4K tok/s` prefill and flat `134.4 tok/s` 6-workload average decode through 128K (`g2e_server`).
 - **Qwen3.8-27B (FP8 + DSpeed / DSpine-b16 + Vision)** — 262K-context LLM/VLM with R=32 tree / DSpine speculative decoding and continuous batching (`g2e_server`).
@@ -41,6 +42,41 @@ GaudiInfer (`g2e` in the code) runs native C++ LLM/VLM and multimodal diffusion 
 | 🌐 **OpenAI-compatible server** | `/v1/chat/completions` and `/v1/completions` with streaming, a C++ tokenizer and Jinja chat template (identical to HF), the Qwen3 tool-call parser, an optional reasoning parser, usage stats with `cached_tokens`, and image input. |
 
 ## Performance
+
+### NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano MXFP4 MoE, 512 to 256K, up to 1M Context)
+
+Measured with **[llm_speedtest](https://github.com/gengchaogit/llm_speedtest)** on a single Gaudi2 card over the OpenAI-compatible API (`mistral5-nano-95b`, 0-Synapse Direct-SCAL MXFP4 MoE, 100% lossless BF16 DSA indexer + BF16 `lm_head`, built-in MTP-3 speculation, concurrency 1, 10 prompt lengths from 512 to 262,144 tokens). **All 10 runs succeeded.** Raw CSV: [docs/benchmarks/mistral5-nano-95b_llm_speedtest_512-256k.csv](docs/benchmarks/mistral5-nano-95b_llm_speedtest_512-256k.csv).
+
+| Peak prefill | 128K TTFT | 256K TTFT | Decode (512–256K) | Inter-token latency (mean) |
+|:---:|:---:|:---:|:---:|:---:|
+| **5,230 tok/s**<br><sub>8K prompt (`5,213` @ 256K)</sub> | **26.98 s**<br><sub>4,878 tok/s</sub> | **50.46 s**<br><sub>5,213 tok/s</sub> | **153.0 tok/s**<br><sub>125.0–203.5 across 512–256K</sub> | **17.3 ms**<br><sub>13.0–21.1 ms through 256K</sub> |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/m5-prefill-dark.svg">
+  <img alt="NemoChonk-Nano-95B-A7B prefill throughput from 512 to 256K" src="docs/images/m5-prefill-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/m5-decode-dark.svg">
+  <img alt="NemoChonk-Nano-95B-A7B decode throughput from 512 to 256K" src="docs/images/m5-decode-light.svg" width="760">
+</picture>
+
+- **0-Synapse Direct-SCAL & 100% lossless long context**: Rolling-SRAM MXFP4 Prefill MoE + BF16 DSA indexer + 6-stage pigeonhole-bracketed pure-VPU exact IEEE-754 Top-2048 sustains **5,115–5,230 tok/s** from 8K all the way to **256K** (`50.46 s` TTFT at 256K; **512K** also verified live at **4,412–4,474 tok/s** / `114–119 s` TTFT). Because only 8+1 MQA layers carry KV caches (`kv_heads=1`), a full **1M-token** context occupies only **~10 GiB** of HBM, leaving room for >3M tokens across concurrent slots.
+- **Flat lossless decode & high-throughput concurrency**: Built-in MTP-3 keeps single-stream decode at **125.0–203.5 tok/s** (`13.0–21.1 ms` ITL across 512–256K, `125.0 tok/s` at 256K). Under concurrent load, lossless adaptive batching (`G2E_M5_MTP_MAX_BATCH=5`) delivers **320–366 tok/s** at `C=4` (batched MTP-3) and **478–500 tok/s** at `C=8` (`16.1–16.8 ms` ITL).
+- **Fast host prefix cache**: Coalesced 32-layer GDP + MQA KV host snapshots with reusable 64 MiB pinned DMA staging skip redundant prefill on multi-turn sessions.
+
+| Prompt (tokens) | TTFT | Inter-token | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 512 | 442 ms | 13.03 ms | 1,318.00 | 195.74 |
+| 1,024 | 507 ms | 13.82 ms | 2,200.63 | 203.54 |
+| 2,048 | 667 ms | 16.20 ms | 3,252.93 | 157.68 |
+| 4,096 | 961 ms | 17.67 ms | 4,428.21 | 148.55 |
+| 8,192 | 1,604 ms | 17.97 ms | 5,230.24 | 156.31 |
+| 16,384 | 3,183 ms | 18.05 ms | 5,217.08 | 140.65 |
+| 32,768 | 6,485 ms | 17.70 ms | 5,114.98 | 141.49 |
+| 65,536 | 12.87 s | 18.07 ms | 5,127.86 | 130.86 |
+| 131,072 | 26.98 s | 19.60 ms | 4,878.38 | 130.63 |
+| 262,144 | 50.46 s | 21.11 ms | 5,213.29 | 124.97 |
 
 ### Qwen4-35B-A3B-FP8 (512 to 512K, up to 1M Context)
 
@@ -392,7 +428,7 @@ A zero-dependency Python 3 stdlib workbench (`monitor/server.py`, port `8002`) i
 ```
 
 - **Monitor-first landing page**: real-time Gaudi2 AIP utilization, HBM, 54V+12V power, temperature, SoC clock, live throughput charts, live Host-RAM prefix-cache budget control, engine logs, and one-click single-card engine switcher.
-- **Multimodal creation workspaces**: Qwen4 / Qwen3.8 / Inkling-2-Mini Chat + Vision, Qwen-Image-2.1 T2I/Edit, MiniMax-H3-Image 2K/4K & Multi-Ref Edit, MiniMax-H3 T2VA/I2VA/FL2VA Video+Audio, and a persistent Gallery with one-click cross-model handoff (image → edit / video first-frame / VLM vision analysis).
+- **Multimodal creation workspaces**: Mistral 5 Nano / Qwen4 / Qwen3.8 / Inkling-2-Mini Chat + Vision, Qwen-Image-2.1 T2I/Edit, MiniMax-H3-Image 2K/4K & Multi-Ref Edit, MiniMax-H3 T2VA/I2VA/FL2VA Video+Audio, and a persistent Gallery with one-click cross-model handoff (image → edit / video first-frame / VLM vision analysis).
 - **Bilingual UI & Light/Dark themes**: instant **中 / EN** toggle in the top bar.
 
 ## Architecture
@@ -436,13 +472,16 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-This builds the isolated per-model engine libraries, per-model custom TPC kernel libraries (`libg2e_tpc_{qwen35,qwen4_moe,qwen4_exp,inkling,h3}.so`), dedicated model servers (`build/g2e_qwen35_server`, `build/g2e_qwen4_moe_server`, `build/g2e_qwen4_exp_server`, `build/g2e_inkling2_server`, `build/g2e_qwen21_server`, `build/g2e_h3_image_server`, `build/g2e_h3_server`), and the auto-dispatching wrapper `build/g2e_server`. You can also build a single model in isolation (e.g. `cmake --build build --target g2e_qwen4_moe_server`) without rebuilding or invalidating other models' TPC libraries or recipe caches. Set `SYNAPSEAI_ROOT` if the SDK is not installed under `/usr`.
+This builds the isolated per-model engine libraries, per-model custom TPC kernel libraries (`libg2e_tpc_{qwen35,qwen4_moe,qwen4_exp,inkling,mistral5,h3}.so`), dedicated model servers (`build/g2e_mistral5_server`, `build/g2e_qwen35_server`, `build/g2e_qwen4_moe_server`, `build/g2e_qwen4_exp_server`, `build/g2e_inkling2_server`, `build/g2e_qwen21_server`, `build/g2e_h3_image_server`, `build/g2e_h3_server`), and the auto-dispatching wrapper `build/g2e_server`. You can also build a single model in isolation (e.g. `cmake --build build --target g2e_mistral5_server` or `g2e_qwen4_moe_server`) without rebuilding or invalidating other models' TPC libraries or recipe caches. Set `SYNAPSEAI_ROOT` if the SDK is not installed under `/usr`.
 
 ## Models
 
 Convert the checkpoints into `.g2w` weight packs once:
 
 ```bash
+# NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano MXFP4 MoE, 1M context, built-in MTP-3)
+python3 tools/convert_mistral5.py       /models/NemoChonk-Nano-95B-A7B-Preview  packs/nemochonk-nano-95b.g2w
+
 # Qwen4-35B-A3B-FP8 (40L MoE, 1M context) + DFlash2 + Vision
 python3 tools/convert_qwen4_moe.py      /models/Qwen4-35B-A3B-FP8          packs/qwen4-35b-a3b-fp8.g2w
 python3 tools/convert_qwen4_dflash2.py  /models/Qwen4-35B-A3B-DFlash2      packs/qwen4-35b-a3b-dflash2.g2w
@@ -468,6 +507,14 @@ Keeping the packs on a RAM disk (for example `/dev/shm`) brings server start-up 
 ## Run
 
 ```bash
+# NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano MXFP4, 0-Synapse Direct-SCAL, 1M context, built-in MTP-3)
+sudo ./build/g2e_mistral5_server \
+    --model-dir    /models/NemoChonk-Nano-95B-A7B-Preview \
+    --target-pack  packs/nemochonk-nano-95b.g2w \
+    --served-model-name mistral5-nano-95b \
+    --port 8000 --max-model-len 1048576 --slots 8 \
+    --spec-mode auto --mtp-k 3 --reasoning-parser mistral
+
 # Qwen4-35B-A3B-FP8 (1M context, Hybrid-4/8 MTP+DFlash2 auto speculation)
 sudo ./build/g2e_server \
     --model-dir    /models/Qwen4-35B-A3B-FP8 \
@@ -504,12 +551,12 @@ Override host paths or serving options via environment variables (`G2E_HOST_MODE
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--max-model-len` | 32768 | Longest prompt + completion (up to 1048576 on Qwen4-35B-A3B / Inkling-2-Mini; 262144 on Qwen3.8-27B / Qwen3.8-Flash-Next) |
+| `--max-model-len` | 32768 | Longest prompt + completion (up to 1048576 on Mistral 5 Nano / Qwen4-35B-A3B / Inkling-2-Mini; 262144 on Qwen3.8-27B / Qwen3.8-Flash-Next) |
 | `--slots` | 8 | Requests resident at once |
 | `--kv-cache-gib` | 0 (auto) | KV budget shared by all slots |
 | `--draft-pack` | none | Enables DFlash2 / DSpeed / DSpine / DSpark speculative decoding |
 | `--vision-pack` | none | Enables image input (`data:` URLs) |
-| `--reasoning-parser` | none | `qwen3`: splits `<think>` into `reasoning_content` |
+| `--reasoning-parser` | none | `qwen3`: splits `<think>` into `reasoning_content`; `mistral`: splits `[THINK]` & Tekken v15 tool calls |
 | `--api-key` | none | Require `Authorization: Bearer <key>` |
 
 ## API
@@ -543,16 +590,18 @@ Requests and responses follow vLLM's OpenAI-compatible server, so existing clien
 | `G2E_Q4M_QSA_LONG_STRIDE` | Qwen4 QSA prefill query stride (`1` default = full-resolution, zero subsampling; `auto`/`2`/`4`/`8` opt-in for extra 512K–1M prefill speed) |
 | `G2E_Q4M_QSA_FAST_SM` | Qwen4 SDPA softmax mode (`0` default = standard `SDPA_DEFAULT_SOFTMAX`; `1` opt-in `SDPA_SOFTMAX_HF8_1C`) |
 | `G2E_Q4M_QSA_QTILE`, `G2E_Q4M_QSA_MSEL` | Qwen4 QSA prefill tile size (`256` default, or `128`) and selected blocks per tile (`640` default, up to `1024`) |
+| `G2E_M5_MTP_MAX_BATCH` | Mistral 5 Nano lossless adaptive batch threshold (`5` default: batched MTP-3 for `B ≤ 5`, batched `B×1` for `B ≥ 6`, reaching `478–500 tok/s` at `C=8`) |
+| `G2E_M5_FP8_IK`, `G2E_M5_FP8_LM` | Mistral 5 Nano indexer-K / `lm_head` precision (`0` default = 100% lossless BF16; `1` opt-in FP8) |
 
 ## Repository layout
 
 ```
-apps/                 per-model OpenAI servers (g2e_qwen35_server, g2e_qwen4_moe_server, g2e_qwen4_exp_server,
-                      g2e_inkling2_server) + shared HTTP frontend (apps/server/) + auto-dispatching g2e_server,
-                      g2e_qwen21_server, g2e_h3_image_server, g2e_h3_server, g2e_h3_cli
-include/g2e/, src/    isolated per-model SynapseAI + Direct MME/SRAM modules (g2e_base + g2e_qwen35, g2e_qwen4_moe,
-                      g2e_qwen4_exp, g2e_inkling2, g2e_h3, g2e_qwen21) with content-hashed recipe caching
-tpc/flashinfer_gaudi/ per-model custom TPC-C kernel libraries (libg2e_tpc_{qwen35,qwen4_moe,qwen4_exp,inkling,h3}.so)
+apps/                 per-model OpenAI servers (g2e_mistral5_server, g2e_qwen35_server, g2e_qwen4_moe_server,
+                      g2e_qwen4_exp_server, g2e_inkling2_server) + shared HTTP frontend (apps/server/) + auto-dispatching
+                      g2e_server, g2e_qwen21_server, g2e_h3_image_server, g2e_h3_server, g2e_h3_cli
+include/g2e/, src/    isolated per-model SynapseAI + Direct MME/SRAM modules (g2e_base + g2e_mistral5, g2e_qwen35,
+                      g2e_qwen4_moe, g2e_qwen4_exp, g2e_inkling2, g2e_h3, g2e_qwen21) with content-hashed recipe caching
+tpc/flashinfer_gaudi/ per-model custom TPC-C kernel libraries (libg2e_tpc_{mistral5,qwen35,qwen4_moe,qwen4_exp,inkling,h3}.so)
 monitor/              GaudiInfer Studio & Monitor WebUI (bilingual ZH/EN, zero pip deps)
 docs/                 benchmark CSVs (docs/benchmarks/), SVG charts (docs/images/), model docs
 tools/                weight converters (.g2w packs), MME descriptors, and launchers
@@ -563,6 +612,7 @@ third_party/          cpp-httplib, nlohmann/json, stb_image, llama.cpp unicode /
 
 GaudiInfer is under active development and targets single-card Gaudi2 deployments.
 
+- [x] NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano MXFP4 MoE, 0-Synapse Direct-SCAL prefill & decode, 100% lossless BF16 DSA + exact pure-VPU Top-2048 + built-in MTP-3, 1M context, `5,230 tok/s` prefill through 256K, `125–204 tok/s` `C=1` / `478–500 tok/s` `C=8`)
 - [x] Qwen4-35B-A3B-FP8 (1M context, Rolling-SRAM QSA prefill `25.8K tok/s`, Hybrid-4/8 MTP+DFlash2 lossless tree speculation, `352 MiB` QSA workspace, 5s SSE keep-alive)
 - [x] Qwen3.8-Flash-Next (48L 512E NVFP4 MoE + Host-RAM PLE + DFlash2, `12.4K tok/s` prefill, flat `134–140 tok/s` through 128K)
 - [x] Qwen3.8-27B FP8 target, DSpeed (R=32 Direct tree) & DSpine speculation (greedy and sampled), 262K context, continuous batching, prefix cache, vision input, optional FP8 KV cache
@@ -577,5 +627,5 @@ GaudiInfer is under active development and targets single-card Gaudi2 deployment
 ## Acknowledgements
 
 - [cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [stb_image](https://github.com/nothings/stb), and the unicode and Jinja code of [llama.cpp](https://github.com/ggml-org/llama.cpp) (vendored under `third_party/` with their licenses).
-- The Qwen team for the Qwen3.8 models, and the DSpine authors for the speculative drafter.
+- Mistral AI (`NemoChonk-Nano-95B-A7B-Preview`), the Qwen team (`Qwen4` / `Qwen3.8`), and the DSpine / DFlash2 authors.
 - Intel Habana for the Gaudi2 SynapseAI SDK and the TPC toolchain.

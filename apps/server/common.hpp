@@ -179,6 +179,8 @@ public:
     // Model-family hooks used by the shared OpenAI frontend
     virtual bool is_inkling() const { return false; }
     virtual bool is_qwen4() const { return false; }
+    virtual bool is_mistral5() const { return false; }
+    virtual std::string render_chat(const ojson& vars) const { return tpl->render(vars); }
     virtual bool has_vision() const = 0;
     virtual VisionImage preprocess_rgb(const uint8_t* rgb, int w, int h) const = 0;
     virtual int32_t image_token() const = 0;
@@ -263,5 +265,6 @@ std::unique_ptr<ServerBackend> make_qwen35_backend(Options opt);
 std::unique_ptr<ServerBackend> make_qwen4_moe_backend(Options opt);
 std::unique_ptr<ServerBackend> make_qwen4_exp_backend(Options opt);
 std::unique_ptr<ServerBackend> make_inkling2_backend(Options opt);
+std::unique_ptr<ServerBackend> make_mistral5_backend(Options opt);
 
 }  // namespace g2e::server

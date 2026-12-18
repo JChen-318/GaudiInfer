@@ -10,7 +10,7 @@
 [![Language](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#编译)
 [![SDK](https://img.shields.io/badge/SynapseAI-1.24-6E40C9)](#环境要求)
 [![API](https://img.shields.io/badge/API-OpenAI%20%2F%20ComfyUI-10A37F)](#api)
-[![Models](https://img.shields.io/badge/models-Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next%20%7C%20Qwen3.8--27B%20%7C%20H3-FF6A00)](#模型准备)
+[![Models](https://img.shields.io/badge/models-Mistral5--95B%20%7C%20Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next%20%7C%20Qwen3.8--27B%20%7C%20H3-FF6A00)](#模型准备)
 
 [English](README.md) · **简体中文**
 
@@ -20,6 +20,7 @@
 
 GaudiInfer（代码里叫 `g2e`）在**单张 Intel Gaudi2（96 GiB HBM2E）**上提供多套原生 C++ 大模型与多模态扩散推理引擎，直接调用 SynapseAI、自研 TPC-C 内核与 Direct MME/SRAM，推理路径零 PyTorch、零 Python：
 
+- **NemoChonk-Nano-95B-A7B-Preview（Mistral 5 Nano，95.2B / 6.7B 激活 MXFP4 512E MoE + 32L GDP + 8L 稀疏 MQA + 原生 MTP-3）** — **零 Synapse 全链路 Direct-SCAL** prefill 与 decode（启动预热仅约 3 秒），支持最高 **1M（104.8 万）上下文**（满 1M KV 仅占约 10 GiB HBM），**100% 无损** BF16 DSA 索引器 + BF16 `lm_head` + 纯 VPU 精确 Top-2048，8K–256K prefill 稳态 **`5,115–5,230 tok/s`**（256K 首字 `50.46 s`），512–256K 单路解码 **`125–204 tok/s`**（平均出字间隔 `17.3 ms`，区间 `13.0–21.1 ms`），无损自适应多并发合批（`C=4` **`320–366 tok/s`**、`C=8` **`478–500 tok/s`**），原生支持 Tekken v15 `[THINK]` 思考解析与工具调用（`g2e_mistral5_server` / `g2e_server`）。
 - **Qwen4-35B-A3B-FP8（40L 256E top-8 MoE + Hybrid-4/8 MTP+DFlash2 + Vision）** — 支持最高 **1M（104.8 万）上下文**、Rolling-SRAM 稀疏 QSA prefill（256K 实测 `25.8K tok/s`、512K `24.6K tok/s`，Synapse 临时工作区仅 `352 MiB`，支持 1M + 512K 同驻 HBM）、100% 无损 Hybrid-4/8 联合草稿树投机解码（512–512K OpenAI 接口平均 ITL `13.1 ms`、`152–202 tok/s`，代码/数学推理最高 `270–377 tok/s`）与长 Prefill 5 秒 SSE `: keep-alive` 心跳保活（`g2e_server`）。
 - **Qwen3.8-Flash-Next（48L 512E top-10 NVFP4 MoE + Host-RAM PLE + DFlash2 + Vision）** — 支持最高 **256K 上下文**、原生 NVFP4 Rolling-SRAM MoE，prefill 峰值 `12.4K tok/s`，6 类全场景 512–128K 平均解码 `134.4 tok/s` 且至 128K 零衰减（`g2e_server`）。
 - **Qwen3.8-27B（FP8 + DSpeed / DSpine-b16 + Vision）** — 支持 262K 上下文、R=32 树形 / DSpine 投机解码与连续批处理的 LLM/VLM 引擎（`g2e_server`）。
@@ -41,6 +42,41 @@ GaudiInfer（代码里叫 `g2e`）在**单张 Intel Gaudi2（96 GiB HBM2E）**�
 | 🌐 **兼容 OpenAI 的服务** | `/v1/chat/completions` 和 `/v1/completions`，支持流式输出。C++ 实现的分词器和 Jinja 对话模板（与 HF 结果一致）、Qwen3 工具调用解析、可选的推理内容解析、带 `cached_tokens` 的用量统计，以及图片输入。 |
 
 ## 性能
+
+### NemoChonk-Nano-95B-A7B-Preview（Mistral 5 Nano MXFP4 MoE，512 到 256K 实测，最高支持 1M 上下文）
+
+用 **[llm_speedtest](https://github.com/gengchaogit/llm_speedtest)** 在单张 Gaudi2 上通过 OpenAI 兼容接口实测（`mistral5-nano-95b`，零 Synapse Direct-SCAL MXFP4 MoE，100% 无损 BF16 DSA 索引器 + BF16 `lm_head` + 原生 MTP-3 投机解码，并发 1，512 到 262,144 token 共 10 档长度）。**10 组全部成功。** 原始结果 CSV：[docs/benchmarks/mistral5-nano-95b_llm_speedtest_512-256k.csv](docs/benchmarks/mistral5-nano-95b_llm_speedtest_512-256k.csv)。
+
+| prefill 峰值 | 128K 首 token | 256K 首 token | 单路解码（512–256K） | 出字间隔（均值） |
+|:---:|:---:|:---:|:---:|:---:|
+| **5,230 tok/s**<br><sub>8K prompt（256K 仍达 `5,213`）</sub> | **26.98 s**<br><sub>4,878 tok/s</sub> | **50.46 s**<br><sub>5,213 tok/s</sub> | **153.0 tok/s**<br><sub>512–256K 区间 125.0–203.5</sub> | **17.3 ms**<br><sub>全区间仅 13.0–21.1 ms</sub> |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/m5-prefill-dark.svg">
+  <img alt="NemoChonk-Nano-95B-A7B prefill 吞吐（512 到 256K）" src="docs/images/m5-prefill-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/m5-decode-dark.svg">
+  <img alt="NemoChonk-Nano-95B-A7B 解码吞吐（512 到 256K）" src="docs/images/m5-decode-light.svg" width="760">
+</picture>
+
+- **零 Synapse 全链路 Direct-SCAL 与 100% 无损长上下文**：Rolling-SRAM MXFP4 Prefill MoE + BF16 DSA 索引器 + 6 阶段鸽巢分桶纯 VPU 精确 IEEE-754 Top-2048，在 8K 到 **256K** 全区间稳态保持 **5,115–5,230 tok/s**（256K 首字仅 `50.46 s`；**512K** 端到端亦实测达 **4,412–4,474 tok/s** / `114–119 s`）。因仅 8+1 层 MQA 需要 KV 缓存（`kv_heads=1`），满 **1M token** 仅占约 **10 GiB** HBM，单卡多槽位可共享超过 3M token KV 预算。
+- **长文低延迟解码与高并发合批**：原生 MTP-3 投机解码在 512–256K 全区间保持 **125.0–203.5 tok/s**（出字间隔 `13.0–21.1 ms`，256K 仍稳在 `125.0 tok/s`）；多并发下通过无损自适应合批（`G2E_M5_MTP_MAX_BATCH=5`），`C=4` 合批 MTP-3 可达 **320–366 tok/s**，`C=8` 自动切换合批 `B×1` 可达 **478–500 tok/s**（出字间隔 `16.1–16.8 ms`）。
+- **极速主机前缀缓存**：32 层 GDP 状态与 MQA KV 合并 DMA 快照 + 可复用 64 MiB 锁页中转缓冲，多轮对话几乎免重复 prefill。
+
+| prompt（token） | 首 token | 出字间隔 | prefill（tok/s） | 解码（tok/s） |
+|---:|---:|---:|---:|---:|
+| 512 | 442 ms | 13.03 ms | 1,318.00 | 195.74 |
+| 1,024 | 507 ms | 13.82 ms | 2,200.63 | 203.54 |
+| 2,048 | 667 ms | 16.20 ms | 3,252.93 | 157.68 |
+| 4,096 | 961 ms | 17.67 ms | 4,428.21 | 148.55 |
+| 8,192 | 1,604 ms | 17.97 ms | 5,230.24 | 156.31 |
+| 16,384 | 3,183 ms | 18.05 ms | 5,217.08 | 140.65 |
+| 32,768 | 6,485 ms | 17.70 ms | 5,114.98 | 141.49 |
+| 65,536 | 12.87 s | 18.07 ms | 5,127.86 | 130.86 |
+| 131,072 | 26.98 s | 19.60 ms | 4,878.38 | 130.63 |
+| 262,144 | 50.46 s | 21.11 ms | 5,213.29 | 124.97 |
 
 ### Qwen4-35B-A3B-FP8（512 到 512K 阶梯实测，最高支持 1M 上下文）
 
@@ -392,7 +428,7 @@ GaudiInfer（代码里叫 `g2e`）在**单张 Intel Gaudi2（96 GiB HBM2E）**�
 ```
 
 - **默认打开即硬件监控**：实时展示 Gaudi2 AIP 利用率、HBM、54V+12V 总功耗、温度、SoC 频率、吞吐折线图、Host-RAM 前缀缓存实时预算调节、引擎日志，以及监控页顶部的单卡模型一键切换条。
-- **多模态创作工作区**：内置 Qwen4 / Qwen3.8 / Inkling-2-Mini 对话与看图、Qwen-Image-2.1 生图与编辑、MiniMax-H3-Image 2K/4K 多图编辑、MiniMax-H3 音视频生成与持久化作品画廊，支持一键跨模型接力（生图 → 编辑 / 首帧生成视频 / VLM 看图分析）。
+- **多模态创作工作区**：内置 Mistral 5 Nano / Qwen4 / Qwen3.8 / Inkling-2-Mini 对话与看图、Qwen-Image-2.1 生图与编辑、MiniMax-H3-Image 2K/4K 多图编辑、MiniMax-H3 音视频生成与持久化作品画廊，支持一键跨模型接力（生图 → 编辑 / 首帧生成视频 / VLM 看图分析）。
 - **中英文双语与明暗主题**：顶部栏一键切换 **`中 / EN`** 与浅色/深色主题。
 
 ## 架构
@@ -436,13 +472,16 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-会编译完全解耦的各模型独立引擎库、各自独立的 TPC 内核库（`libg2e_tpc_{qwen35,qwen4_moe,qwen4_exp,inkling,h3}.so`）、各模型专用服务器（`build/g2e_qwen35_server`、`build/g2e_qwen4_moe_server`、`build/g2e_qwen4_exp_server`、`build/g2e_inkling2_server`、`build/g2e_qwen21_server`、`build/g2e_h3_image_server`、`build/g2e_h3_server`）以及自动路由封装 `build/g2e_server`。也支持单模型增量编译（如 `cmake --build build --target g2e_qwen4_moe_server`），不会触发其他模型的重新链接或 Synapse recipe 缓存失效。SDK 不在 `/usr` 下时，设置 `SYNAPSEAI_ROOT`。
+会编译完全解耦的各模型独立引擎库、各自独立的 TPC 内核库（`libg2e_tpc_{mistral5,qwen35,qwen4_moe,qwen4_exp,inkling,h3}.so`）、各模型专用服务器（`build/g2e_mistral5_server`、`build/g2e_qwen35_server`、`build/g2e_qwen4_moe_server`、`build/g2e_qwen4_exp_server`、`build/g2e_inkling2_server`、`build/g2e_qwen21_server`、`build/g2e_h3_image_server`、`build/g2e_h3_server`）以及自动路由封装 `build/g2e_server`。也支持单模型增量编译（如 `cmake --build build --target g2e_mistral5_server` 或 `g2e_qwen4_moe_server`），不会触发其他模型的重新链接或 Synapse recipe 缓存失效。SDK 不在 `/usr` 下时，设置 `SYNAPSEAI_ROOT`。
 
 ## 模型准备
 
 先把模型转换成 `.g2w` 权重包，只需要做一次：
 
 ```bash
+# NemoChonk-Nano-95B-A7B-Preview（Mistral 5 Nano MXFP4 MoE，1M 上下文，内置 MTP-3）
+python3 tools/convert_mistral5.py       /models/NemoChonk-Nano-95B-A7B-Preview  packs/nemochonk-nano-95b.g2w
+
 # Qwen4-35B-A3B-FP8（40L MoE，1M 上下文）+ DFlash2 + Vision
 python3 tools/convert_qwen4_moe.py      /models/Qwen4-35B-A3B-FP8          packs/qwen4-35b-a3b-fp8.g2w
 python3 tools/convert_qwen4_dflash2.py  /models/Qwen4-35B-A3B-DFlash2      packs/qwen4-35b-a3b-dflash2.g2w
@@ -469,6 +508,14 @@ python3 tools/convert_vision.py  /models/qwen3.8-27b-fp8         packs/vision.g2
 ## 运行
 
 ```bash
+# NemoChonk-Nano-95B-A7B-Preview（Mistral 5 Nano MXFP4，零 Synapse Direct-SCAL，1M 上下文，内置 MTP-3）
+sudo ./build/g2e_mistral5_server \
+    --model-dir    /models/NemoChonk-Nano-95B-A7B-Preview \
+    --target-pack  packs/nemochonk-nano-95b.g2w \
+    --served-model-name mistral5-nano-95b \
+    --port 8000 --max-model-len 1048576 --slots 8 \
+    --spec-mode auto --mtp-k 3 --reasoning-parser mistral
+
 # Qwen4-35B-A3B-FP8（1M 上下文，Hybrid-4/8 MTP+DFlash2 自动投机）
 sudo ./build/g2e_server \
     --model-dir    /models/Qwen4-35B-A3B-FP8 \
@@ -505,12 +552,12 @@ docker compose up -d
 
 | 参数 | 默认值 | 含义 |
 |---|---|---|
-| `--max-model-len` | 32768 | prompt 加生成的最大长度（Qwen4-35B-A3B / Inkling-2-Mini 最高 1048576；Qwen3.8-27B / Qwen3.8-Flash-Next 最高 262144） |
+| `--max-model-len` | 32768 | prompt 加生成的最大长度（Mistral 5 Nano / Qwen4-35B-A3B / Inkling-2-Mini 最高 1048576；Qwen3.8-27B / Qwen3.8-Flash-Next 最高 262144） |
 | `--slots` | 8 | 同时驻留的请求数 |
 | `--kv-cache-gib` | 0（自动） | 所有槽位共享的 KV 预算 |
 | `--draft-pack` | 无 | 开启 DFlash2 / DSpeed / DSpine / DSpark 投机解码 |
 | `--vision-pack` | 无 | 开启图片输入（`data:` URL） |
-| `--reasoning-parser` | 无 | `qwen3`：把 `<think>` 内容拆到 `reasoning_content` |
+| `--reasoning-parser` | 无 | `qwen3`：把 `<think>` 内容拆到 `reasoning_content`；`mistral`：解析 `[THINK]` 与 Tekken v15 工具调用 |
 | `--api-key` | 无 | 要求请求带 `Authorization: Bearer <key>` |
 
 ## API
@@ -544,16 +591,18 @@ curl http://localhost:8000/v1/chat/completions -H 'Content-Type: application/jso
 | `G2E_Q4M_QSA_LONG_STRIDE` | Qwen4 QSA prefill 查询步长（默认 `1` = 全量无抽样；可选 `auto`/`2`/`4`/`8` 换取更高 512K–1M prefill 吞吐） |
 | `G2E_Q4M_QSA_FAST_SM` | Qwen4 SDPA Softmax 模式（默认 `0` = 标准 `SDPA_DEFAULT_SOFTMAX`；可选 `1` 开启 `SDPA_SOFTMAX_HF8_1C`） |
 | `G2E_Q4M_QSA_QTILE`、`G2E_Q4M_QSA_MSEL` | Qwen4 QSA prefill Tile 大小（默认 `256`，可选 `128`）与每 Tile 选块数（默认 `640`，最高 `1024`） |
+| `G2E_M5_MTP_MAX_BATCH` | Mistral 5 Nano 无损自适应合批阈值（默认 `5`：`B ≤ 5` 走合批 MTP-3，`B ≥ 6` 切合批 `B×1`，`C=8` 可达 `478–500 tok/s`） |
+| `G2E_M5_FP8_IK`、`G2E_M5_FP8_LM` | Mistral 5 Nano 索引器 K / `lm_head` 精度（默认 `0` = 100% 无损 BF16；设为 `1` 可选 FP8） |
 
 ## 目录结构
 
 ```
-apps/                 各模型独立 OpenAI 服务器（g2e_qwen35_server、g2e_qwen4_moe_server、g2e_qwen4_exp_server、
-                      g2e_inkling2_server）+ 公共 HTTP 前端（apps/server/）+ 自动路由 g2e_server、
+apps/                 各模型独立 OpenAI 服务器（g2e_mistral5_server、g2e_qwen35_server、g2e_qwen4_moe_server、
+                      g2e_qwen4_exp_server、g2e_inkling2_server）+ 公共 HTTP 前端（apps/server/）+ 自动路由 g2e_server、
                       g2e_qwen21_server、g2e_h3_image_server、g2e_h3_server、g2e_h3_cli
-include/g2e/, src/    解耦的独立模型引擎模块（g2e_base + g2e_qwen35、g2e_qwen4_moe、g2e_qwen4_exp、g2e_inkling2、
-                      g2e_h3、g2e_qwen21）与基于 .so 内容哈希的 recipe 缓存隔离
-tpc/flashinfer_gaudi/ 按模型拆分的自研 TPC-C 内核库（libg2e_tpc_{qwen35,qwen4_moe,qwen4_exp,inkling,h3}.so）
+include/g2e/, src/    解耦的独立模型引擎模块（g2e_base + g2e_mistral5、g2e_qwen35、g2e_qwen4_moe、g2e_qwen4_exp、
+                      g2e_inkling2、g2e_h3、g2e_qwen21）与基于 .so 内容哈希的 recipe 缓存隔离
+tpc/flashinfer_gaudi/ 按模型拆分的自研 TPC-C 内核库（libg2e_tpc_{mistral5,qwen35,qwen4_moe,qwen4_exp,inkling,h3}.so）
 monitor/              GaudiInfer Studio & Monitor 一体化工作台（中英双语、零 pip 依赖）
 docs/                 实测原始 CSV（docs/benchmarks/）、SVG 图表（docs/images/）、模型说明文档
 tools/                权重转换（生成 .g2w 权重包）、MME 描述符与启动脚本
@@ -564,6 +613,7 @@ third_party/          cpp-httplib、nlohmann/json、stb_image、llama.cpp 的 un
 
 GaudiInfer 仍在积极开发中，面向单卡 Gaudi2 部署。
 
+- [x] NemoChonk-Nano-95B-A7B-Preview（Mistral 5 Nano MXFP4 MoE，零 Synapse Direct-SCAL prefill & decode，100% 无损 BF16 DSA + 纯 VPU 精确 Top-2048 + 内置 MTP-3，1M 上下文，256K prefill `5,213 tok/s`，`C=1` `125–204 tok/s` / `C=8` `478–500 tok/s`）
 - [x] Qwen4-35B-A3B-FP8（1M 上下文、Rolling-SRAM QSA prefill `25.8K tok/s`、Hybrid-4/8 MTP+DFlash2 无损联合树投机、`352 MiB` QSA 工作区、5s SSE 保活）
 - [x] Qwen3.8-Flash-Next（48L 512E NVFP4 MoE + Host-RAM PLE + DFlash2，`12.4K tok/s` prefill，至 128K 解码零衰减 `134–140 tok/s`）
 - [x] Qwen3.8-27B FP8 目标模型、DSpeed（R=32 树形验证）与 DSpine 投机解码（贪心和采样）、262K 上下文、连续批处理、前缀缓存、图片输入、可选 FP8 KV 缓存
@@ -578,5 +628,5 @@ GaudiInfer 仍在积极开发中，面向单卡 Gaudi2 部署。
 ## 致谢
 
 - [cpp-httplib](https://github.com/yhirose/cpp-httplib)、[nlohmann/json](https://github.com/nlohmann/json)、[stb_image](https://github.com/nothings/stb)，以及 [llama.cpp](https://github.com/ggml-org/llama.cpp) 的 unicode 和 Jinja 代码（放在 `third_party/`，附各自的许可证）。
-- Qwen 团队的 Qwen3.8 模型，以及 DSpine 的作者提供的投机草稿模型。
+- Mistral AI（`NemoChonk-Nano-95B-A7B-Preview`）、Qwen 团队（`Qwen4` / `Qwen3.8`），以及 DSpine / DFlash2 作者。
 - Intel Habana 的 Gaudi2 SynapseAI SDK 和 TPC 工具链。

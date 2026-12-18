@@ -108,6 +108,15 @@ add_library(g2e_qwen21 STATIC
 g2e_configure_module(g2e_qwen21)
 target_link_libraries(g2e_qwen21 PUBLIC g2e_base g2e_media_text)
 
+add_library(g2e_mistral5 STATIC
+    src/mistral5.cpp
+    src/mistral5_direct.cpp
+    src/mistral5_direct_decode.cpp
+    src/mistral5_direct_batch.cpp
+    src/mistral5_direct_prefill.cpp)
+g2e_configure_module(g2e_mistral5)
+target_link_libraries(g2e_mistral5 PUBLIC g2e_base)
+
 # Backwards-compatible umbrella target for unit tests and tools.
 add_library(g2e_core INTERFACE)
 target_link_libraries(g2e_core INTERFACE
@@ -125,6 +134,7 @@ add_library(g2e_server_frontend STATIC
     apps/server/frontend.cpp
     src/qwen3_parser.cpp
     src/inkling_parser.cpp
+    src/mistral_parser.cpp
     third_party/httplib/httplib.cpp)
 target_include_directories(g2e_server_frontend PUBLIC apps third_party)
 target_link_libraries(g2e_server_frontend PUBLIC g2e_base g2e_text)
@@ -140,6 +150,9 @@ target_link_libraries(g2e_srv_qwen4_exp PUBLIC g2e_qwen4_exp g2e_server_frontend
 
 add_library(g2e_srv_inkling2 STATIC apps/server/backend_inkling2.cpp)
 target_link_libraries(g2e_srv_inkling2 PUBLIC g2e_inkling2 g2e_server_frontend)
+
+add_library(g2e_srv_mistral5 STATIC apps/server/backend_mistral5.cpp)
+target_link_libraries(g2e_srv_mistral5 PUBLIC g2e_mistral5 g2e_server_frontend)
 
 # Dedicated isolated model servers: each links ONLY its own engine + its own TPC .so library.
 add_executable(g2e_qwen35_server apps/g2e_qwen35_server.cpp)
@@ -162,19 +175,26 @@ target_link_libraries(g2e_inkling2_server PRIVATE g2e_srv_inkling2)
 target_compile_definitions(g2e_inkling2_server PRIVATE G2E_TPC_LIB="$<TARGET_FILE:g2e_tpc_inkling>")
 add_dependencies(g2e_inkling2_server g2e_tpc_inkling g2e_tpc_inkling_objs)
 
+add_executable(g2e_mistral5_server apps/g2e_mistral5_server.cpp)
+target_link_libraries(g2e_mistral5_server PRIVATE g2e_srv_mistral5)
+target_compile_definitions(g2e_mistral5_server PRIVATE G2E_TPC_LIB="$<TARGET_FILE:g2e_tpc_mistral5>")
+add_dependencies(g2e_mistral5_server g2e_tpc_mistral5 g2e_tpc_mistral5_objs)
+
 # Backwards-compatible auto-dispatching server wrapper (probes .g2w header and loads that model's isolated TPC .so).
 add_executable(g2e_server apps/g2e_server.cpp)
-target_link_libraries(g2e_server PRIVATE g2e_srv_qwen35 g2e_srv_qwen4_moe g2e_srv_qwen4_exp g2e_srv_inkling2)
+target_link_libraries(g2e_server PRIVATE g2e_srv_qwen35 g2e_srv_qwen4_moe g2e_srv_qwen4_exp g2e_srv_inkling2 g2e_srv_mistral5)
 target_compile_definitions(g2e_server PRIVATE
     G2E_TPC_LIB_QWEN35="$<TARGET_FILE:g2e_tpc_qwen35>"
     G2E_TPC_LIB_QWEN4_MOE="$<TARGET_FILE:g2e_tpc_qwen4_moe>"
     G2E_TPC_LIB_QWEN4_EXP="$<TARGET_FILE:g2e_tpc_qwen4_exp>"
-    G2E_TPC_LIB_INKLING="$<TARGET_FILE:g2e_tpc_inkling>")
+    G2E_TPC_LIB_INKLING="$<TARGET_FILE:g2e_tpc_inkling>"
+    G2E_TPC_LIB_MISTRAL5="$<TARGET_FILE:g2e_tpc_mistral5>")
 add_dependencies(g2e_server
     g2e_tpc_qwen35 g2e_tpc_qwen35_objs
     g2e_tpc_qwen4_moe g2e_tpc_qwen4_moe_objs
     g2e_tpc_qwen4_exp g2e_tpc_qwen4_exp_objs
-    g2e_tpc_inkling g2e_tpc_inkling_objs)
+    g2e_tpc_inkling g2e_tpc_inkling_objs
+    g2e_tpc_mistral5 g2e_tpc_mistral5_objs)
 
 # ---- MiniMax-H3 native audio-video generation CLI & OpenAI/ComfyUI server ----
 add_executable(g2e_h3_cli apps/g2e_h3_cli.cpp src/h3_pipeline.cpp)

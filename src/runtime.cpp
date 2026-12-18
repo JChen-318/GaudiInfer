@@ -140,23 +140,35 @@ DeviceBuffer::DeviceBuffer(const Device& device, uint64_t bytes) : state_(device
 }
 DeviceBuffer::~DeviceBuffer() { reset(); }
 void DeviceBuffer::reset() noexcept {
-    if (address_) {
+    if (owned_ && address_) {
         cleanup(synDeviceSynchronize(state_->id), "synchronize before free");
         cleanup(synDeviceFree(state_->id, address_, 0), "synDeviceFree");
         g_live -= bytes_;
     }
     address_ = 0;
     bytes_ = 0;
+    owned_ = true;
+}
+DeviceBuffer DeviceBuffer::view(uint64_t offset, uint64_t bytes) const {
+    if (offset > bytes_ || bytes > bytes_ - offset)
+        throw std::out_of_range("g2e: DeviceBuffer::view out of range");
+    DeviceBuffer v;
+    v.state_ = state_;
+    v.address_ = address_ + offset;
+    v.bytes_ = bytes;
+    v.owned_ = false;
+    return v;
 }
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
     : state_(std::move(other.state_)), address_(std::exchange(other.address_, 0)),
-      bytes_(std::exchange(other.bytes_, 0)) {}
+      bytes_(std::exchange(other.bytes_, 0)), owned_(std::exchange(other.owned_, true)) {}
 DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
     if (this != &other) {
         reset();
         state_ = std::move(other.state_);
         address_ = std::exchange(other.address_, 0);
         bytes_ = std::exchange(other.bytes_, 0);
+        owned_ = std::exchange(other.owned_, true);
     }
     return *this;
 }

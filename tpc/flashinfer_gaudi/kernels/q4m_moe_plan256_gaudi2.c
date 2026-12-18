@@ -57,7 +57,7 @@ void main(tensor idx, tensor u_exp, tensor u_tok, tensor u_slot, tensor u_m1, te
         }
     }
 
-    const int use_m2_only = (plan_mode != 4 && (T <= 6 || uc2_tot <= 24));
+    const int use_m2_only = (plan_mode != 4 && plan_mode != 5 && (T <= 6 || uc2_tot <= 24));
 
     int c1 = 0, c2 = 0, c3 = 0, c4 = 0;
     #pragma loop_unroll(1)
@@ -139,7 +139,13 @@ void main(tensor idx, tensor u_exp, tensor u_tok, tensor u_slot, tensor u_m1, te
         int cls_cnt[4] = {c4, c3, c2, c1};
         int cls_gs[4], cls_cost[4];
         int wf_on = 0, wf_target = 68, wf_half = 16;
-        if (plan_mode == 4) {
+        if (plan_mode == 5) {
+            // 4-way quarter-split fused MoE (gs=1 -> 4 quarters/expert across 24 TPCs, ZERO weight duplication!)
+            cls_gs[0] = 1; cls_cost[0] = 22;
+            cls_gs[1] = 1; cls_cost[1] = 18;
+            cls_gs[2] = 1; cls_cost[2] = 15;
+            cls_gs[3] = 1; cls_cost[3] = 12;
+        } else if (plan_mode == 4) {
             cls_cnt[1] = 0;
             cls_gs[0] = 4; cls_cost[0] = 60;
             cls_gs[1] = 4; cls_cost[1] = 48;

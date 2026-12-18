@@ -842,6 +842,7 @@ void DirectRuntime::set_options(const Options& o) {
     if (const int v = env_switch("G2E_DIRECT_SPIN"); v >= 0) s.opt.spin_wait = v;
     if (const int v = env_switch("G2E_DIRECT_MME_DIFF"); v >= 0) s.opt.mme_diff = v;
     if (const int v = env_switch("G2E_DIRECT_PDMA_PATCH"); v >= 0) s.opt.pdma_patches = v;
+    if (const int v = env_switch("G2E_DIRECT_TPC_MERGE"); v >= 0) s.opt.tpc_merge = v;
 }
 
 const DirectRuntime::Options& DirectRuntime::options() const { return impl_->opt; }
@@ -1415,6 +1416,11 @@ struct DirectPlan::Impl {
     uint64_t opt_mask = ~uint64_t(0);
     std::array<uint32_t, 48> dyn_wait_targets{};
     uint32_t lane = 0;
+    bool tpc_merge = false;
+    bool tpc_lean = false;
+    bool mme_merge = false;
+    int mme_merge_stage = -1;  // stage whose MME chunks take the merged descriptors
+    int tpc_merge_stage = -1;  // stage whose single TPC chunk takes the merged programs
     uint32_t fence_id = 3;  // the engines' QMAN fence of this plan's waits (lane 2: fence 2, see set_lane)
     uint32_t sob_off = 0;
     uint32_t mme_mon_end = kMmeMonLimit;
@@ -1425,7 +1431,7 @@ struct DirectPlan::Impl {
     bool any_dirty = false;
     std::vector<PreparedEcb*> dirty_ecbs;
 
-    explicit Impl(DirectRuntime& r, uint32_t /*init_mon*/) : rt(r) {}
+    explicit Impl(DirectRuntime& r, uint32_t /*init_mon*/);
     uint64_t code_bytes = 0, meta_bytes = 0;
     std::shared_ptr<DirectRuntime::Impl::PoolUse> pool_use;
     ~Impl() {
@@ -1438,6 +1444,8 @@ struct DirectPlan::Impl {
         if (plan_meta) scal_free_buffer(plan_meta);
     }
 };
+
+DirectPlan::Impl::Impl(DirectRuntime& r, uint32_t /*init_mon*/) : rt(r), tpc_merge(r.impl().opt.tpc_merge) {}
 
 DirectPlan::DirectPlan(DirectRuntime& rt, uint32_t init_mon) : impl_(std::make_unique<Impl>(rt, init_mon)) {}
 DirectPlan::~DirectPlan() = default;
@@ -1466,6 +1474,9 @@ void DirectPlan::set_mme_chunk_limit(uint32_t n) {
 }
 
 void DirectPlan::end_mme_stage() { impl_->mme_stage_break = true; }
+void DirectPlan::set_tpc_merge(bool on) { impl_->tpc_merge = on; }
+void DirectPlan::set_tpc_lean(bool on) { impl_->tpc_lean = on; }
+void DirectPlan::set_mme_merge(bool on) { impl_->mme_merge = on; }
 
 void DirectPlan::set_opt_id(int id) {
     if (id < -1 || id >= 64) throw std::invalid_argument("direct_mme: opt_id must be -1 or 0..63");
@@ -1530,6 +1541,48 @@ void DirectPlan::add_mme(const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64
                               p.stages.back().opt_id == p.next_opt_id &&
                               (p.next_opt_id < 0 || p.stages.back().sig_sob_rel == sig_sob));
     p.mme_stage_break = false;
+    // mme_merge: put the descriptors into the merge target's chunks; a stage with a wait becomes a phantom stage
+    // (no ECB, only its monitors) and a fence before its descriptors on each engine it uses.
+    if (p.mme_merge && p.mme_merge_stage >= 0 && p.next_opt_id < 0 &&
+        p.stages[size_t(p.mme_merge_stage)].engine_mask == tmpl.engine_mask) {
+        if (patch_tags != std::array<int, 4>{-1, -1, -1, -1})
+            throw std::invalid_argument("direct_mme: mme_merge does not support patch tags");
+        if (wait_sob >= 0) {
+            Impl::Stage ph;
+            ph.group = SCAL_MME_COMPUTE_GROUP;
+            ph.sig_sob_rel = sig_sob;
+            ph.sig_credits = tmpl.signal_count;
+            ph.wait_sob = wait_sob;
+            ph.wait_target = wait_target;
+            ph.fence_id = st_fence;
+            ph.engine_mask = tmpl.engine_mask;
+            ph.mon_first = p.next_mme_mon;
+            p.next_mme_mon += 2;
+            p.stages.push_back(std::move(ph));
+        }
+        auto& tg = p.stages[size_t(p.mme_merge_stage)];
+        bool fenced[2] = {false, false};
+        for (const auto& d : tmpl.descs) {
+            if (d.engine > 1) throw std::runtime_error("direct_mme: invalid MME engine index");
+            if (tg.cnt[d.engine] >= p.mme_chunk_limit) tg.flush_mme_chunk();
+            if (wait_sob >= 0 && !fenced[d.engine]) {
+                push_fence(tg.cur[d.engine], st_fence);
+                fenced[d.engine] = true;
+            }
+            auto w = d.words;
+            auto set = [&](uint32_t off, uint32_t val) { w[(off - 8) / 4] = val; };
+            set(0x08, uint32_t(c1)); set(0x0c, uint32_t(c1 >> 32));
+            set(0x10, uint32_t(c0)); set(0x14, uint32_t(c0 >> 32));
+            set(0x18, uint32_t(a));  set(0x1c, uint32_t(a >> 32));
+            set(0x20, uint32_t(b));  set(0x24, uint32_t(b >> 32));
+            set(0x14c, uint32_t(mmDCORE2_SYNC_MNGR_OBJS_BASE + sob_idx * 4));
+            push_regs_bulk(tg.cur[d.engine], 0xb008, w.data(), 182, false);
+            tg.last[d.engine].clear();
+            push_reg(tg.cur[d.engine], 0xb004, 0x3ff, false);
+            ++tg.cnt[d.engine];
+        }
+        return;
+    }
     if (!append_prev) {
         Impl::Stage st;
         st.group = SCAL_MME_COMPUTE_GROUP;
@@ -1545,6 +1598,7 @@ void DirectPlan::add_mme(const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64
             p.next_mme_mon += 2;
         }
         p.stages.push_back(std::move(st));
+        if (p.mme_merge && p.next_opt_id < 0) p.mme_merge_stage = int(p.stages.size() - 1);
     }
     const uint32_t stage_idx = uint32_t(p.stages.size() - 1);
     auto& st = p.stages.back();
@@ -1789,13 +1843,15 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
                     }
                 }
             }
-            push_reg(progs[i], uint16_t(0xb000 + offsetof(gaudi2::block_tpc, tpc_cmd)), tpc_cmd, true);
+            if (!(p.tpc_lean && tpc_cmd == 0))
+                push_reg(progs[i], uint16_t(0xb000 + offsetof(gaudi2::block_tpc, tpc_cmd)), tpc_cmd, true);
             push_reg(progs[i], uint16_t(0xb000 + offsetof(gaudi2::block_tpc, tpc_execute)), 1, false);
         } else {
             if (wait_sob >= 0) push_fence(progs[i], p.fence_id);
-            push_reg(progs[i], uint16_t(0xb000 + offsetof(gaudi2::block_tpc, tpc_cmd)), tpc_cmd, true);
+            if (!(p.tpc_lean && tpc_cmd == 0))
+                push_reg(progs[i], uint16_t(0xb000 + offsetof(gaudi2::block_tpc, tpc_cmd)), tpc_cmd, true);
         }
-        push_finish(progs[i], true);
+        push_finish(progs[i], !p.tpc_lean);
     }
     if (!tensor_patch_tags.empty()) {
         for (size_t ti = 0; ti < tensors.size(); ++ti) {
@@ -1809,6 +1865,52 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
             }
         }
     }
+    // tpc_merge: append this kernel to the merge target's ECB. Every engine runs its ECBs in queue order, so a
+    // stage that keeps its own ECB (optional stages, which run() may skip, and delta stages) ends the target: a
+    // later kernel merged into an earlier ECB would run before it. Lane plans (run_waves) are never merged.
+    const bool can_merge = p.tpc_merge && p.lane == 0 && st.opt_id < 0;
+    if (!can_merge) p.tpc_merge_stage = -1;
+    if (can_merge) {
+        bool fits = p.tpc_merge_stage >= 0;
+        if (fits) {
+            const auto& tgt = p.stages[size_t(p.tpc_merge_stage)].chunks.back();
+            for (uint32_t i = 0; i < 24 && fits; ++i) fits = tgt[i].size() + progs[i].size() <= 8000u;
+        }
+        if (fits) {
+            const uint32_t tstage = uint32_t(p.tpc_merge_stage);
+            auto& tgs = p.stages[tstage];
+            auto& tgt = tgs.chunks.back();
+            const uint32_t tchunk = uint32_t(tgs.chunks.size() - 1);
+            // A program may only end with its NOP: drop the previous closing NOP (the next tpc_cmd write keeps the
+            // engine barrier unless tpc_lean drops it too).
+            uint32_t base[24];
+            for (uint32_t i = 0; i < 24; ++i) {
+                tgt[i].resize(tgt[i].size() - sizeof(packet_nop));
+                base[i] = uint32_t(tgt[i].size());
+                tgt[i].insert(tgt[i].end(), progs[i].begin(), progs[i].end());
+            }
+            // Patch points recorded above for this stage now live in the target's chunk, shifted per engine.
+            for (auto& [tag, locs] : p.patches) {
+                (void)tag;
+                for (auto& loc : locs) {
+                    if (loc.stage != stage_idx) continue;
+                    loc.stage = tstage; loc.chunk = tchunk;
+                    loc.off_lo += base[loc.engine]; loc.off_hi += base[loc.engine];
+                }
+            }
+            for (auto& [tag, locs] : p.srf_patches) {
+                (void)tag;
+                for (auto& loc : locs) {
+                    if (loc.stage != stage_idx) continue;
+                    loc.stage = tstage; loc.chunk = tchunk;
+                    loc.off += base[loc.engine];
+                }
+            }
+            p.stages.push_back(std::move(st));  // no ECB of its own: it only arms its monitors
+            return;
+        }
+        p.tpc_merge_stage = int(p.stages.size());
+    }
     st.chunks.push_back(std::move(progs));
     p.stages.push_back(std::move(st));
 }
@@ -1818,6 +1920,7 @@ void DirectPlan::add_tpc_grid_delta(std::span<const std::pair<uint32_t, uint64_t
     auto& p = *impl_;
     if (p.prepared) throw std::logic_error("direct_mme: plan already prepared");
     if (!tpcs || tpcs > 24) throw std::invalid_argument("direct_mme: bad TPC delta count");
+    p.tpc_merge_stage = -1;  // own ECB: later kernels must not be merged into an earlier one (queue order)
     const uint32_t done_sob = p.rt.impl().chain_enabled ? p.rt.impl().chain_sob : p.rt.host_sob();
     const uint32_t sob_idx = sig_sob < 0 ? done_sob : (p.rt.sob_base() + p.sob_off + uint32_t(sig_sob));
     if (sig_sob < 0) p.host_credits += tpcs;
@@ -1941,6 +2044,16 @@ void DirectPlan::prepare() {
                                  std::to_string(p.next_mme_mon) + ", tpc=" + std::to_string(p.next_tpc_mon) + ")");
     if (p.host_credits == 0)
         throw std::runtime_error("direct_mme: plan has no stage signaling host SOB");
+    // G2E_DIRECT_DUMP_STAGES=1: one line per prepared plan, one letter per stage (M/T: waits, m/t: no wait).
+    static const bool dump_stages = std::getenv("G2E_DIRECT_DUMP_STAGES") != nullptr;
+    if (dump_stages) {
+        std::string sig;
+        for (const auto& st : p.stages) {
+            const bool mme = st.group == SCAL_MME_COMPUTE_GROUP;
+            sig += st.wait_sob >= 0 ? (mme ? 'M' : 'T') : (mme ? 'm' : 't');
+        }
+        std::fprintf(stderr, "[plan_stages] n=%zu %s\n", p.stages.size(), sig.c_str());
+    }
     // Single-allocation plan preparation: 1 host_shared meta buffer + 1 hbm_shared code buffer + 1 DMA upload/readback!
     // Must be strong-exception-safe so callers can evict idle plans and retry prepare() cleanly without duplicating ecbs or leaking meta!
     size_t num_ecbs = 0;
@@ -2238,29 +2351,69 @@ double DirectRuntime::run_chain_io(std::span<DirectPlan* const> plans,
                                    uint64_t d2h_dev, void* d2h_host, size_t d2h_bytes) {
     auto& s = *impl_;
     if (plans.empty()) return 0.0;
-    if (!s.chain_enabled || plans.size() == 1) {
+    if (!s.chain_enabled) {
         if (h2d_bytes > 0) pdma_h2d_sync(h2d_host, h2d_dev, h2d_bytes);
         const double tot = run_chain(plans);
         if (d2h_bytes > 0) pdma_d2h_sync(d2h_dev, d2h_host, d2h_bytes);
         return tot;
     }
-    bool any_dirty = false;
+    std::vector<DirectPlan*> active;
+    active.reserve(plans.size());
+    size_t dirty_ecb_cnt = 0;
+    size_t patch_bytes = 0;
     for (DirectPlan* pl : plans) {
         if (!pl) continue;
         if (!pl->impl().prepared) pl->prepare();
-        if (pl->impl().any_dirty) any_dirty = true;
+        if (pl->impl().any_dirty) {
+            dirty_ecb_cnt += pl->impl().dirty_ecbs.size();
+            for (PreparedEcb* ecb : pl->impl().dirty_ecbs) patch_bytes += (ecb->shadow.size() + 7u) & ~size_t(7u);
+        }
+        active.push_back(pl);
     }
-    if (any_dirty) flush_patches(plans);
-
-    std::vector<DirectPlan*> active;
-    active.reserve(plans.size());
-    for (DirectPlan* pl : plans)
-        if (pl) active.push_back(pl);
     if (active.empty()) return 0.0;
 
-    const size_t max_io = std::max(h2d_bytes, d2h_bytes);
+    const bool fold_patches = (dirty_ecb_cnt > 0) && s.opt.pdma_patches && (dirty_ecb_cnt <= 32u);
+    if (dirty_ecb_cnt > 0 && !fold_patches) flush_patches(active);
+
+    const size_t h2d_total = ((h2d_bytes + 7u) & ~size_t(7u)) + (fold_patches ? patch_bytes : 0u);
+    const size_t max_io = std::max(h2d_total, d2h_bytes);
     if (max_io > 0) s.ensure_pdma_buf(max_io);
-    if (h2d_bytes > 0) std::memcpy(s.pdma_host, h2d_host, h2d_bytes);
+
+    std::vector<sched_arc_pdma_commands_params_t> h2d_ps;
+    if (h2d_bytes > 0 || fold_patches) {
+        h2d_ps.reserve(1u + dirty_ecb_cnt);
+        size_t off = 0;
+        if (h2d_bytes > 0) {
+            std::memcpy(static_cast<char*>(s.pdma_host) + off, h2d_host, h2d_bytes);
+            h2d_ps.push_back({uint32_t(h2d_bytes), s.pdma_dev + off, h2d_dev});
+            off += (h2d_bytes + 7u) & ~size_t(7u);
+        }
+        if (fold_patches) {
+            for (DirectPlan* pl : active) {
+                auto& p = pl->impl();
+                if (!p.any_dirty) continue;
+                std::sort(p.dirty_ecbs.begin(), p.dirty_ecbs.end(),
+                          [](const PreparedEcb* a, const PreparedEcb* b) { return a->code_dev_addr < b->code_dev_addr; });
+                size_t i = 0;
+                while (i < p.dirty_ecbs.size()) {
+                    const uint64_t dst0 = p.dirty_ecbs[i]->code_dev_addr;
+                    const size_t src_off0 = off;
+                    uint64_t run_bytes = 0;
+                    while (i < p.dirty_ecbs.size() && p.dirty_ecbs[i]->code_dev_addr == dst0 + run_bytes) {
+                        PreparedEcb* ecb = p.dirty_ecbs[i++];
+                        std::memcpy(static_cast<char*>(s.pdma_host) + off, ecb->shadow.data(), ecb->shadow.size());
+                        off += ecb->shadow.size();
+                        run_bytes += ecb->shadow.size();
+                        ecb->dirty = false;
+                    }
+                    off = (off + 7u) & ~size_t(7u);
+                    h2d_ps.push_back({uint32_t(run_bytes), s.pdma_dev + src_off0, dst0});
+                }
+                p.dirty_ecbs.clear();
+                p.any_dirty = false;
+            }
+        }
+    }
 
     constexpr uint32_t kChunkBudget = 20480u;
     const uint64_t base = mmDCORE2_SYNC_MNGR_OBJS_BASE;
@@ -2270,11 +2423,15 @@ double DirectRuntime::run_chain_io(std::span<DirectPlan* const> plans,
     s.begin();
     uint32_t chunk_start_pi = s.pi;
 
-    // Hardware-chained H2D before Plan 0 (0 host round-trip!)
-    if (h2d_bytes > 0) {
+    // Hardware-chained H2D (+ folded dirty ECB patches) before Plan 0 (0 host round-trip!)
+    if (!h2d_ps.empty()) {
+        const uint32_t h2d_sigs = uint32_t((h2d_ps.size() + 1u) / 2u);
         s.lbw(base + s.chain_sob * 4, 0);
-        s.arm_only(s.chain_mon_fence, s.chain_sob, 1);
-        s.emit_pdma_1(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, s.pdma_dev, h2d_dev, uint32_t(h2d_bytes), s.chain_sob);
+        s.arm_only(s.chain_mon_fence, s.chain_sob, h2d_sigs);
+        for (size_t i = 0; i < h2d_ps.size(); i += 2) {
+            const uint32_t cnt = (i + 2 <= h2d_ps.size()) ? 2u : 1u;
+            s.emit_pdma_batch(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, &h2d_ps[i], cnt, s.chain_sob);
+        }
         s.fence_wait(Impl::kChainFenceId, 1);
     }
 
@@ -2379,14 +2536,30 @@ void DirectRuntime::wait_chain(uint32_t in_flight) {
 // stages are dispatched interleaved in the given order (each engine executes its stages in dispatch order, so the
 // order decides which plan an engine serves first), and the next step starts when both have finished.
 double DirectRuntime::run_waves(std::span<const DirectWave> steps) {
+    return run_waves_io(steps, {}, {});
+}
+
+double DirectRuntime::run_waves_io(std::span<const DirectWave> steps,
+                                   std::span<const PdmaH2D> h2d,
+                                   std::span<const PdmaD2H> d2h) {
     auto& s = *impl_;
-    if (steps.empty()) return 0.0;
+    if (steps.empty()) {
+        if (!h2d.empty()) pdma_h2d_scatter_sync(h2d);
+        if (!d2h.empty()) pdma_d2h_scatter_sync(d2h);
+        return 0.0;
+    }
     if (!s.chain_enabled) throw std::runtime_error("direct_mme: run_waves needs the on-device chaining");
     std::vector<DirectPlan*> all;
+    size_t dirty_ecb_cnt = 0;
+    size_t patch_bytes = 0;
     for (const auto& w : steps)
         for (DirectPlan* pl : {w.a, w.b})
             if (pl) {
                 if (!pl->impl().prepared) pl->prepare();
+                if (pl->impl().any_dirty) {
+                    dirty_ecb_cnt += pl->impl().dirty_ecbs.size();
+                    for (PreparedEcb* ecb : pl->impl().dirty_ecbs) patch_bytes += (ecb->shadow.size() + 7u) & ~size_t(7u);
+                }
                 all.push_back(pl);
             }
     for (const auto& w : steps) {
@@ -2394,9 +2567,68 @@ double DirectRuntime::run_waves(std::span<const DirectWave> steps) {
         if (w.b && (w.a->impl().lane == 0 || w.b->impl().lane == 0 || w.a->impl().lane == w.b->impl().lane))
             throw std::invalid_argument("direct_mme: the two plans of a wave step need different lanes");
     }
-    bool any_dirty = false;
-    for (DirectPlan* pl : all) any_dirty |= pl->impl().any_dirty;
-    if (any_dirty) flush_patches(all);
+    const bool fold_patches = (dirty_ecb_cnt > 0) && s.opt.pdma_patches && (dirty_ecb_cnt <= 32u);
+    if (dirty_ecb_cnt > 0 && !fold_patches) flush_patches(all);
+
+    size_t h2d_total = fold_patches ? patch_bytes : 0u;
+    for (const auto& x : h2d) h2d_total += (size_t(x.bytes) + 7u) & ~size_t(7u);
+    size_t d2h_total = 0;
+    for (const auto& x : d2h) d2h_total += (size_t(x.bytes) + 7u) & ~size_t(7u);
+    const size_t max_io = std::max(h2d_total, d2h_total);
+    if (max_io > 0) s.ensure_pdma_buf(max_io);
+
+    std::vector<sched_arc_pdma_commands_params_t> h2d_ps;
+    if (h2d_total > 0) {
+        h2d_ps.reserve(h2d.size() + dirty_ecb_cnt);
+        size_t off = 0;
+        for (const auto& x : h2d) {
+            if (!x.bytes) continue;
+            std::memcpy(static_cast<char*>(s.pdma_host) + off, x.src, x.bytes);
+            h2d_ps.push_back({x.bytes, s.pdma_dev + off, x.dst});
+            off += (size_t(x.bytes) + 7u) & ~size_t(7u);
+        }
+        if (fold_patches) {
+            for (DirectPlan* pl : all) {
+                auto& p = pl->impl();
+                if (!p.any_dirty) continue;
+                std::sort(p.dirty_ecbs.begin(), p.dirty_ecbs.end(),
+                          [](const PreparedEcb* a, const PreparedEcb* b) { return a->code_dev_addr < b->code_dev_addr; });
+                size_t i = 0;
+                while (i < p.dirty_ecbs.size()) {
+                    const uint64_t dst0 = p.dirty_ecbs[i]->code_dev_addr;
+                    const size_t src_off0 = off;
+                    uint64_t run_bytes = 0;
+                    while (i < p.dirty_ecbs.size() && p.dirty_ecbs[i]->code_dev_addr == dst0 + run_bytes) {
+                        PreparedEcb* ecb = p.dirty_ecbs[i++];
+                        std::memcpy(static_cast<char*>(s.pdma_host) + off, ecb->shadow.data(), ecb->shadow.size());
+                        off += ecb->shadow.size();
+                        run_bytes += ecb->shadow.size();
+                        ecb->dirty = false;
+                    }
+                    off = (off + 7u) & ~size_t(7u);
+                    h2d_ps.push_back({uint32_t(run_bytes), s.pdma_dev + src_off0, dst0});
+                }
+                p.dirty_ecbs.clear();
+                p.any_dirty = false;
+            }
+        }
+    }
+
+    std::vector<sched_arc_pdma_commands_params_t> d2h_ps;
+    std::vector<std::tuple<size_t, void*, uint32_t>> d2h_cp;
+    if (d2h_total > 0) {
+        d2h_ps.reserve(d2h.size());
+        d2h_cp.reserve(d2h.size());
+        size_t off = 0;
+        for (const auto& x : d2h) {
+            if (!x.bytes) continue;
+            d2h_ps.push_back({x.bytes, x.src, s.pdma_dev + off});
+            d2h_cp.push_back({off, x.dst, x.bytes});
+            off += (size_t(x.bytes) + 7u) & ~size_t(7u);
+        }
+    }
+    const bool has_d2h = !d2h_ps.empty();
+    const uint32_t d2h_sigs = has_d2h ? uint32_t((d2h_ps.size() + 1u) / 2u) : 0u;
 
     auto need = [&](const DirectWave& w) { return est_plan_cmd_bytes(w.a->impl()) + (w.b ? est_plan_cmd_bytes(w.b->impl()) : 0u) + 128u; };
     constexpr uint32_t kChunkBudget = 20480u;
@@ -2406,11 +2638,25 @@ double DirectRuntime::run_waves(std::span<const DirectWave> steps) {
     uint32_t flight_bytes = 0;
     s.begin();
     uint32_t chunk_start_pi = s.pi;
+
+    // Hardware-chained H2D (+ folded dirty ECB patches) before Wave 0 (0 host round-trips!)
+    if (!h2d_ps.empty()) {
+        const uint32_t h2d_sigs = uint32_t((h2d_ps.size() + 1u) / 2u);
+        s.lbw(base + s.chain_sob * 4, 0);
+        s.arm_only(s.chain_mon_fence, s.chain_sob, h2d_sigs);
+        for (size_t i = 0; i < h2d_ps.size(); i += 2) {
+            const uint32_t cnt = (i + 2 <= h2d_ps.size()) ? 2u : 1u;
+            s.emit_pdma_batch(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, &h2d_ps[i], cnt, s.chain_sob);
+        }
+        s.fence_wait(Impl::kChainFenceId, 1);
+    }
+
     for (size_t i = 0; i < steps.size(); ++i) {
         const auto& w = steps[i];
         const bool is_final = i + 1 == steps.size();
         const uint32_t cur_chunk = s.pi - chunk_start_pi;
-        const uint32_t need_this = need(w), need_next = is_final ? 0u : need(steps[i + 1]);
+        const uint32_t d2h_pad = (has_d2h && i + 2 == steps.size()) ? (d2h_sigs * 64u + 128u) : 0u;
+        const uint32_t need_this = need(w), need_next = is_final ? 0u : (need(steps[i + 1]) + d2h_pad);
         // the ring keeps the commands of the chunks still in flight: wait for the oldest when this step may not fit
         while (!flight.empty() && flight_bytes + cur_chunk + need_this + need_this / 4 + 2048 > kOwnRing - 2048) {
             s.wait_fence(1);
@@ -2424,7 +2670,9 @@ double DirectRuntime::run_waves(std::span<const DirectWave> steps) {
         const uint32_t cred_b = w.b ? (w.b->impl().host_credits - compute_skip_sig(w.b->impl(), skip_b)) : 0u;
         const uint32_t credits = cred_a + cred_b;
         s.lbw(base + s.chain_sob * 4, 0);
-        const uint32_t cmon = is_final ? s.chain_mon_host : (is_chunk_end ? s.chain_mon_both : s.chain_mon_fence);
+        const uint32_t cmon = is_final
+            ? (has_d2h ? s.chain_mon_fence : s.chain_mon_host)
+            : (is_chunk_end ? s.chain_mon_both : s.chain_mon_fence);
         s.arm_only(cmon, s.chain_sob, credits);
         if (!w.b) {
             emit_plan_stages(s, pa, skip_a);
@@ -2444,7 +2692,13 @@ double DirectRuntime::run_waves(std::span<const DirectWave> steps) {
             for (size_t k = 0; k < pb.stages.size(); ++k)
                 if (!seen_b[k]) emit_stage(s, pb, pb.stages[k], skip_b);
         }
-        if (!is_final) s.fence_wait(Impl::kChainFenceId, 1);
+        if (!is_final || has_d2h) s.fence_wait(Impl::kChainFenceId, 1);
+        if (is_final && has_d2h) {
+            for (size_t j = 0; j < d2h_ps.size(); j += 2) {
+                const uint32_t cnt = (j + 2 <= d2h_ps.size()) ? 2u : 1u;
+                s.emit_pdma_batch(SCAL_PDMA_RX_GROUP, PDMA_DIR_DEV2HOST, &d2h_ps[j], cnt, s.host_sob);
+            }
+        }
         if (is_final || is_chunk_end) {
             s.submit();
             flight.push_back(s.pi - chunk_start_pi);
@@ -2458,7 +2712,13 @@ double DirectRuntime::run_waves(std::span<const DirectWave> steps) {
             }
         }
     }
-    if (!flight.empty()) s.wait_fence(flight.size());
+    if (!flight.empty()) {
+        const uint32_t wait_cnt = uint32_t(flight.size() - 1u) + (has_d2h ? d2h_sigs : 1u);
+        s.wait_fence(wait_cnt);
+    }
+    for (const auto& [off, dst, nb] : d2h_cp) {
+        std::memcpy(dst, static_cast<const char*>(s.pdma_host) + off, nb);
+    }
     return now_us() - t0;
 }
 

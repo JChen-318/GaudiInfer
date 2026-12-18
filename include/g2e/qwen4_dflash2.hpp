@@ -31,6 +31,11 @@ struct DFlash2TargetView {
     uint64_t isa_row_quant_f8 = 0;
     uint64_t isa_fp8_rescale_bf16 = 0;
     uint64_t isa_fp8_rescale_f32 = 0;
+    // Optional pruned draft vocab (0 = disabled / full vocab). Shared with MTP!
+    uint32_t dv_vocab = 0;
+    uint64_t dv_lm_head_f8_q = 0;
+    uint64_t dv_lm_head_f8_snat = 0;
+    uint64_t dv_ids_dev = 0;
 };
 
 struct Qwen4DFlash2Config {
@@ -117,19 +122,23 @@ public:
     // Prepare a lane-2 DirectPlan for single-chunk context ingest (1 <= T <= 16) so callers (commit_verify /
     // commit_verify16) can overlap ingest MME with GDN commit TPC in ONE DirectRuntime::run_waves() submission.
     // Returns nullptr if T==0 || T>16 || !ready_. Caller must call advance_ctx_pos(pos0 + T) after wave runs.
-    DirectPlan* prepare_ingest_wave_plan(uint64_t taps_dev_addr, uint32_t T, uint32_t pos0, bool& is_fp8_out);
+    DirectPlan* prepare_ingest_wave_plan(uint64_t taps_dev_addr, uint32_t T, uint32_t pos0, bool& is_fp8_out,
+                                         std::vector<DirectRuntime::PdmaH2D>* h2d_out = nullptr);
     void advance_ctx_pos(uint32_t new_pos) { slots_[active_slot_].ctx_pos = new_pos; }
 
     // Prepare Lane-2 DirectPlans for ONE fused `ingest + Pass-1 0Tr-FGCB-Tree draft` wave sequence
-    // (uploads both ingest and draft control blocks in ONE pdma_h2d_scatter_sync).
+    // (uploads both ingest and draft control blocks in ONE pdma_h2d_scatter_sync, or appends to h2d_out/d2h_out for run_waves_io).
     // d_plans_out receives {ing_p, embed_p, layer_p[0..4], head_p} (all Lane 2).
-    // Caller runs them overlapped with Lane-1 Target commit plans via run_waves(), then calls finalize_overlapped_draft16().
+    // Caller runs them overlapped with Lane-1 Target commit plans via run_waves()/run_waves_io(), then calls finalize_overlapped_draft16().
     bool prepare_ingest_and_draft16_waves(uint64_t taps_dev_addr, uint32_t acc, uint32_t pos0,
                                           int32_t next_anchor, float temp, const float* rand_u_64,
                                           bool& ing_f8_out, uint32_t& pass1_nodes_out,
-                                          std::vector<DirectPlan*>& d_plans_out);
+                                          std::vector<DirectPlan*>& d_plans_out,
+                                          std::vector<DirectRuntime::PdmaH2D>* h2d_out = nullptr,
+                                          std::vector<DirectRuntime::PdmaD2H>* d2h_out = nullptr);
     void finalize_overlapped_draft16(uint32_t new_pos, int32_t next_anchor, float temp,
-                                     const float* rand_u_64, uint32_t pass1_nodes, Draft16Output& out);
+                                     const float* rand_u_64, uint32_t pass1_nodes, Draft16Output& out,
+                                     bool d2h_already_done = false);
 
     // Propose 7 draft tokens starting from `anchor_id` at position `pos` (= current context length).
     void draft(int32_t anchor_id, uint32_t pos, DraftOutput& out);

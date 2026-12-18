@@ -119,6 +119,8 @@ Qwen4MoeDirect::Qwen4MoeDirect(Qwen4Moe& m) : m_(m) {
     }
 
     rt_ = std::make_unique<DirectRuntime>(m_.dev_);
+    // tpc_merge stays off: measured 2026-12-07 it gives no gain in real plans (the scheduler already runs ahead of
+    // kernels >= ~5 us) and bigger merged ECBs make per-round patch uploads ~0.5 ms slower at T=1.
     rt_->set_options({.spin_wait = true, .mme_diff = true, .pdma_patches = true});
     for (const char* k : kKernels) isa_[k] = rt_->load_tpc_elf(tpc_dir + "/" + k + ".o");
     if (std::filesystem::exists(tpc_dir + "/q4e_img_scatter_bf16_gaudi2.o")) {
@@ -145,11 +147,44 @@ Qwen4MoeDirect::Qwen4MoeDirect(Qwen4Moe& m) : m_(m) {
     if (std::filesystem::exists(tpc_dir + "/q4m_moe_fused_f8b128_gaudi2.o")) {
         isa_["q4m_moe_fused_f8b128_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4m_moe_fused_f8b128_gaudi2.o");
     }
+    if (std::filesystem::exists(tpc_dir + "/q4m_moe_fused4_f8b128_gaudi2.o")) {
+        isa_["q4m_moe_fused4_f8b128_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4m_moe_fused4_f8b128_gaudi2.o");
+    }
+    if (std::filesystem::exists(tpc_dir + "/q4m_moe_combine_p4_hc_norm_q8_gaudi2.o")) {
+        isa_["q4m_moe_combine_p4_hc_norm_q8_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4m_moe_combine_p4_hc_norm_q8_gaudi2.o");
+    }
+    if (std::filesystem::exists(tpc_dir + "/q4m_gdn_solve_norm_mk_gaudi2.o")) {
+        isa_["q4m_gdn_solve_norm_mk_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4m_gdn_solve_norm_mk_gaudi2.o");
+    }
+    if (std::filesystem::exists(tpc_dir + "/q4m_moe_plan_up_dn_mk_gaudi2.o")) {
+        isa_["q4m_moe_plan_up_dn_mk_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4m_moe_plan_up_dn_mk_gaudi2.o");
+    }
+    if (std::filesystem::exists(tpc_dir + "/q4m_moe_combine_tap_hc_norm_q8_gaudi2.o")) {
+        isa_["q4m_moe_combine_tap_hc_norm_q8_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4m_moe_combine_tap_hc_norm_q8_gaudi2.o");
+    }
+    if (std::filesystem::exists(tpc_dir + "/q4m_gdn_commit_batch_f32_gaudi2.o")) {
+        isa_["q4m_gdn_commit_batch_f32_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4m_gdn_commit_batch_f32_gaudi2.o");
+    }
     if (std::filesystem::exists(tpc_dir + "/q4m_hc_fused_t1_gaudi2.o")) {
         isa_["q4m_hc_fused_t1_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4m_hc_fused_t1_gaudi2.o");
     }
+    if (std::filesystem::exists(tpc_dir + "/q4m_hc_fused_v_gaudi2.o")) {
+        isa_["q4m_hc_fused_v_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4m_hc_fused_v_gaudi2.o");
+    }
+    if (std::filesystem::exists(tpc_dir + "/q4m_hc_silu_up_mix_q8_v4_gaudi2.o")) {
+        isa_["q4m_hc_silu_up_mix_q8_v4_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4m_hc_silu_up_mix_q8_v4_gaudi2.o");
+    }
     if (std::filesystem::exists(tpc_dir + "/q4m_hc_up_mix_q8_t1_gaudi2.o")) {
         isa_["q4m_hc_up_mix_q8_t1_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4m_hc_up_mix_q8_t1_gaudi2.o");
+    }
+    // Verify hc_inject_norm split across S TPCs per token (bit-identical; opt-in via G2E_Q4M_HCINJ_SPLIT).
+    if (std::filesystem::exists(tpc_dir + "/q4m_hc_inject_norm_split_gaudi2.o")) {
+        isa_["q4m_hc_inject_norm_split_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4m_hc_inject_norm_split_gaudi2.o");
+        // Off by default. 1 = S from split_factor(V); s1|s2|s4 = force S (s1: one TPC per token, pipelined loads).
+        const char* e = std::getenv("G2E_Q4M_HCINJ_SPLIT");
+        const std::string ev = e ? e : "";
+        hcinj_split_ = ev == "1" || ev == "s1" || ev == "s2" || ev == "s4";
+        if (ev.size() == 2 && ev[0] == 's') hcinj_force_s_ = uint32_t(ev[1] - '0');
     }
     const bool want_tk_par = !(std::getenv("G2E_Q4M_TK_PAR") && std::string(std::getenv("G2E_Q4M_TK_PAR")) == "0");
     if (want_tk_par) {
@@ -202,6 +237,16 @@ Qwen4MoeDirect::Qwen4MoeDirect(Qwen4Moe& m) : m_(m) {
     hc1_t1_ = env_flag("G2E_Q4M_HC1_T1", true) &&
               m_.cfg_.hidden == 2048u && m_.cfg_.hc_hidden() == 8192u && m_.cfg_.hc_lowrank == 256u &&
               isa_.count("q4m_hc_fused_t1_gaudi2") != 0;
+    if (const char* e = std::getenv("G2E_Q4M_HC1_V"); e && *e && std::string(e) != "0" &&
+        m_.cfg_.hidden == 2048u && m_.cfg_.hc_hidden() == 8192u && m_.cfg_.hc_lowrank == 256u &&
+        isa_.count("q4m_hc_fused_v_gaudi2") != 0) {
+        hc1_v_ = true;
+        const int mv = std::atoi(e);
+        hc1_v_max_ = (mv >= 4) ? uint32_t(mv) : 16u;
+    }
+    hc2_v_ = env_flag("G2E_Q4M_HC2_V", false) &&
+             m_.cfg_.hidden == 2048u && m_.cfg_.hc_hidden() == 8192u && m_.cfg_.hc_lowrank == 256u &&
+             isa_.count("q4m_hc_silu_up_mix_q8_v4_gaudi2") != 0;
     hc2_t1_ = env_flag("G2E_Q4M_HC2_T1", true) &&
               m_.cfg_.hidden == 2048u && m_.cfg_.hc_hidden() == 8192u && m_.cfg_.hc_lowrank == 256u &&
               isa_.count("q4m_hc_up_mix_q8_t1_gaudi2") != 0 &&
@@ -219,8 +264,13 @@ Qwen4MoeDirect::Qwen4MoeDirect(Qwen4Moe& m) : m_(m) {
                     isa_.count("q4m_gdn_norm_sig_q8_f8s_gaudi2") != 0;
     qsa_prep_f8s_ = env_flag("G2E_Q4M_QSA_F8S", true) &&
                     isa_.count("q4m_qsa_qkv_prep_pack_commit_f8s_bf16_gaudi2") != 0;
-    if (const char* e = std::getenv("G2E_Q4M_MOE_FUSED"); e && *e && isa_.count("q4m_moe_fused_f8b128_gaudi2")) {
-        moe_fused_mode_ = std::atoi(e);
+    if (const char* e = std::getenv("G2E_Q4M_MOE_FUSED"); e && *e) {
+        const int mv = std::atoi(e);
+        if (mv == 5 && isa_.count("q4m_moe_fused4_f8b128_gaudi2") && isa_.count("q4m_moe_combine_p4_hc_norm_q8_gaudi2")) {
+            moe_fused_mode_ = 5;
+        } else if (mv > 0 && mv != 5 && isa_.count("q4m_moe_fused_f8b128_gaudi2")) {
+            moe_fused_mode_ = mv;
+        }
     }
 
     // Allocate T=1 + MTP activation scratch in SRAM [0 .. ~4.2 MiB) (leaves [5..16 MiB) for Verify, [16..24 MiB) for DFlash2!)
@@ -362,9 +412,41 @@ void Qwen4MoeDirect::finish_init() {
         rt_->pdma_h2d_sync(z.data(), hc_sync_hbm_.address(), z.size());
         hc_sync_t1_ = hc_sync_hbm_.address();
     }
+    if (split_sync_ == 0) {
+        split_sync_hbm_ = DeviceBuffer(m_.dev_, kSplitSyncBytes);
+        std::vector<uint8_t> z(kSplitSyncBytes, 0);
+        rt_->pdma_h2d_sync(z.data(), split_sync_hbm_.address(), z.size());
+        split_sync_ = split_sync_hbm_.address();
+    }
+    if (mk_sync_ == 0) {
+        mk_sync_hbm_ = DeviceBuffer(m_.dev_, kMkSyncBytes);
+        std::vector<uint8_t> z(kMkSyncBytes, 0);
+        rt_->pdma_h2d_sync(z.data(), mk_sync_hbm_.address(), z.size());
+        mk_sync_ = mk_sync_hbm_.address();
+    }
     init_verify();
     init_mtp();
     init_pf();
+    // Timing-only ablation: G2E_Q4M_ABLATE=k1,k2,... swaps those TPC kernels for the empty kernel G2E_Q4M_NOOP_ELF,
+    // so a profile shows what each kernel costs inside the real plans (dependency/launch cost stays). Outputs become
+    // garbage: never set this outside profiling, and never list kernels that produce indices (routing/plans).
+    if (const char* ab = std::getenv("G2E_Q4M_ABLATE"); ab && *ab) {
+        const char* ne = std::getenv("G2E_Q4M_NOOP_ELF");
+        if (!ne || !*ne) throw std::runtime_error("q4m_direct: G2E_Q4M_ABLATE needs G2E_Q4M_NOOP_ELF");
+        const uint64_t noop = rt_->load_tpc_elf(ne);
+        std::string list(ab);
+        for (size_t p = 0; p < list.size();) {
+            size_t q = list.find(',', p);
+            if (q == std::string::npos) q = list.size();
+            const std::string k = list.substr(p, q - p);
+            if (!k.empty()) {
+                if (!isa_.count(k)) throw std::runtime_error("q4m_direct: G2E_Q4M_ABLATE: unknown kernel " + k);
+                isa_[k] = noop;
+                std::fprintf(stderr, "[q4m_direct] ABLATE %s -> noop (timing only, outputs invalid)\n", k.c_str());
+            }
+            p = q + 1;
+        }
+    }
     std::fprintf(stderr,
                  "[q4m_direct] ready (scratch=%.2f MiB %s, sram_w=%zu+%zu+%zu+%zu, chain=%d, fp8_dense=%d, verify=%d, mtp=%d, pf=%d, hc1=%d, hc2=%d, hc3=%d/%d, rp=%d(m%d,f%d), gf8=%d, qf8=%d, %zu MME, %zu TPC)\n",
                  double(s_.mtp_h1 + m_.cfg_.hc_hidden() * 2 - (sram_scratch_ ? align256(rt_->sram_base()) : scratch_hbm_.address())) / double(1u << 20),
@@ -779,6 +861,18 @@ void Qwen4MoeDirect::init_sram_weights() {
         sync_bytes = kT1SyncBytes;
         hc_sync_t1_ = sram_start + sync_rel;
         at += sync_bytes;
+        // Split-kernel sync right after it: same zeroed range (also re-zeroed after Rolling-SRAM prefill).
+        if (at + kSplitSyncBytes <= budget) {
+            split_sync_ = sram_start + at;
+            sync_bytes += kSplitSyncBytes;
+            at += kSplitSyncBytes;
+        }
+        // Megakernel & self-fence sync right after split_sync_: auto-zeroed at init & restore_sram_weights().
+        if (at + kMkSyncBytes <= budget) {
+            mk_sync_ = sram_start + at;
+            sync_bytes += kMkSyncBytes;
+            at += kMkSyncBytes;
+        }
     }
 
     if (at == 0) return;

@@ -106,29 +106,32 @@ private:
         Qwen4MoeDirect::MtpDraftOutput next_mtp;
         std::vector<std::vector<std::pair<int32_t, double>>> next_mtp_q;
         bool adapt_use_df2 = true;
+        bool adapt_pure_df2 = false;
         bool adapt_cur_was_suffix = false;
         bool adapt_cur_was_df2 = true;
         bool adapt_mtp_synced = false;
-        float adapt_ema_df2 = 290.0f;
-        float adapt_ema_mtp = 222.0f;
-        double adapt_last_post_ms = 1.80;
-        int adapt_df2_rds = 0, adapt_mtp_rds = 0;
-        int adapt_probe_iv = 48, adapt_probe_cd = 48, adapt_mtp_hi = 0, adapt_ng_cd = 0;
+        float adapt_ema_df2 = 300.0f;
+        float adapt_ema_mtp = 265.0f;
+        double adapt_last_post_ms = 1.25;
+        int adapt_df2_rds = 0, adapt_mtp_rds = 0, adapt_df2_lo = 0;
+        int adapt_probe_iv = 64, adapt_probe_cd = 64, adapt_mtp_hi = 0, adapt_ng_cd = 0;
         bool adapt_in_probe = false;
         std::unordered_map<uint64_t, uint32_t> adapt_ng16;
         size_t adapt_ng_indexed = 0;
         void reset_adapt(bool init_use_df2) {
             adapt_use_df2 = init_use_df2;
+            adapt_pure_df2 = false;
             adapt_cur_was_suffix = false;
             adapt_cur_was_df2 = init_use_df2;
             adapt_mtp_synced = false;
-            adapt_ema_df2 = 290.0f;
-            adapt_ema_mtp = 222.0f;
-            adapt_last_post_ms = 1.80;
+            adapt_ema_df2 = 300.0f;
+            adapt_ema_mtp = 265.0f;
+            adapt_last_post_ms = 1.25;
             adapt_df2_rds = 0;
             adapt_mtp_rds = 0;
-            adapt_probe_iv = 48;
-            adapt_probe_cd = 48;
+            adapt_df2_lo = 0;
+            adapt_probe_iv = 64;
+            adapt_probe_cd = 64;
             adapt_mtp_hi = 0;
             adapt_ng_cd = 0;
             adapt_in_probe = false;
@@ -840,7 +843,7 @@ private:
             q4m->select_slot(s);
             const auto t_rd0 = std::chrono::steady_clock::now();
             const bool greedy = sp.greedy();
-            const int mtp_tree_mode = greedy ? -2 : -1;  // Smart-4 at T=0, fast Tree-4 at T>0!
+            const int mtp_tree_mode = -2;  // Dynamic MTP Smart-4/6/8 at both T=0 and T>0!
             std::array<float, 64> ru_buf{};
             auto fill_ru = [&]() -> const float* {
                 if (greedy) return nullptr;
@@ -958,7 +961,8 @@ private:
             const bool rd_was_suffix = st.adapt_cur_was_suffix;
             const bool rd_was_df2    = st.adapt_cur_was_df2;
 
-            const uint32_t V = (d16.count == 4u) ? 4u : ((d16.count == 6u) ? 6u : ((d16.count == 8u) ? 8u : 16u));
+            const uint32_t tv = d16.count;
+            const uint32_t V = (tv <= 4u) ? 4u : ((tv <= 6u) ? 6u : ((tv <= 8u) ? 8u : 16u));
             std::vector<std::array<int32_t, 3>> pos3d(V);
             const int64_t delta = q4m->mrope_delta();
             for (uint32_t k = 0; k < V; ++k) {
@@ -972,21 +976,21 @@ private:
             if (greedy) {
                 std::vector<int32_t> v_am;
                 q4m->direct()->verify_block(V, std::span<const int32_t>(d16.tokens.data(), V), pos3d,
-                                            std::span<const int32_t>(d16.par.data(), V), false, nullptr, &v_am);
+                                            std::span<const int32_t>(d16.par.data(), V), false, nullptr, &v_am, false, tv);
                 int32_t cur = 0;
                 acc_path.push_back(0); acc_toks.push_back(d16.tokens[0]);
                 while (true) {
                     const int32_t tok = v_am[size_t(cur)];
                     emitted.push_back(tok);
                     int32_t nxt = -1;
-                    for (int32_t n = cur + 1; n < int32_t(V); ++n)
+                    for (int32_t n = cur + 1; n < int32_t(tv); ++n)
                         if (d16.par[size_t(n)] == cur && d16.rank[size_t(n)] < 100 && d16.tokens[size_t(n)] == tok) { nxt = n; break; }
                     if (nxt >= 0) { acc_path.push_back(nxt); acc_toks.push_back(tok); cur = nxt; }
                     else break;
                 }
             } else if (sp.top_k > 0 && sp.top_k <= 64) {
                 q4m->direct()->verify_block(V, std::span<const int32_t>(d16.tokens.data(), V), pos3d,
-                                            std::span<const int32_t>(d16.par.data(), V), true, nullptr, nullptr, true);
+                                            std::span<const int32_t>(d16.par.data(), V), true, nullptr, nullptr, true, tv);
                 Qwen4MoeDirect::TopK64Part tk[16];
                 q4m->direct()->download_v_topk64_all(V, tk);
                 q4e_eq11_verify_tree_dist(d16, [&](int32_t cur) {
@@ -995,16 +999,16 @@ private:
                         q4m->direct()->download_v_raw_logits_rescaled(uint32_t(cur), xsc, q4m_lrow.data());
                         return q4m_lrow.data();
                     });
-                }, st.rng, acc_path, acc_toks, emitted, int32_t(V));
+                }, st.rng, acc_path, acc_toks, emitted, int32_t(tv));
             } else {
                 if (q4m_lrow.size() != Voc) q4m_lrow.resize(Voc);
                 q4m->direct()->verify_block(V, std::span<const int32_t>(d16.tokens.data(), V), pos3d,
-                                            std::span<const int32_t>(d16.par.data(), V), true, nullptr, nullptr, false);
+                                            std::span<const int32_t>(d16.par.data(), V), true, nullptr, nullptr, false, tv);
                 auto fetch_row = [&](int32_t cur) -> const float* {
                     q4m->direct()->download_v_logits_row(uint32_t(cur), q4m_lrow.data());
                     return q4m_lrow.data();
                 };
-                q4e_eq11_verify_tree(d16, fetch_row, Voc, sp, st.rng, acc_path, acc_toks, emitted, int32_t(V));
+                q4e_eq11_verify_tree(d16, fetch_row, Voc, sp, st.rng, acc_path, acc_toks, emitted, int32_t(tv));
             }
             uint32_t m = 0;
             int32_t last_tok = emitted.back();
@@ -1030,15 +1034,28 @@ private:
                         ++st.adapt_df2_rds;
                         const float a = (st.adapt_df2_rds <= 4) ? (1.0f / float(st.adapt_df2_rds)) : 0.14f;
                         st.adapt_ema_df2 = (st.adapt_df2_rds == 1) ? rd_tps : ((1.0f - a) * st.adapt_ema_df2 + a * rd_tps);
-                        if (st.adapt_df2_rds >= 20) { st.adapt_in_probe = false; st.adapt_probe_iv = 32; }
-                        const bool norm_exit = (st.adapt_df2_rds >= 14 && st.adapt_ema_df2 < st.adapt_ema_mtp * 0.91f);
-                        if (norm_exit) {
+                        if (st.adapt_df2_rds >= 16) { st.adapt_in_probe = false; st.adapt_probe_iv = 64; }
+                        if (st.adapt_pure_df2) {
+                            st.adapt_df2_lo = (m <= 2u) ? (st.adapt_df2_lo + 1) : 0;
+                            if (st.adapt_ema_df2 < 320.0f || st.adapt_df2_lo >= 2) {
+                                st.adapt_pure_df2 = false;
+                                st.adapt_df2_lo = 0;
+                            }
+                        } else if (st.adapt_df2_rds >= 4 && st.adapt_ema_df2 >= 335.0f) {
+                            st.adapt_pure_df2 = true;
+                            st.adapt_df2_lo = 0;
+                        }
+                        const bool fast_exit = (st.adapt_df2_rds == 4 && st.adapt_ema_df2 < 230.0f);
+                        const bool norm_exit = (st.adapt_df2_rds >= 6 && st.adapt_ema_df2 < st.adapt_ema_mtp * 0.96f);
+                        if (fast_exit || norm_exit) {
                             st.adapt_use_df2 = false;
+                            st.adapt_pure_df2 = false;
+                            st.adapt_df2_lo = 0;
                             st.adapt_mtp_rds = 0;
                             st.adapt_mtp_hi = 0;
-                            st.adapt_probe_iv = (st.adapt_in_probe && st.adapt_df2_rds <= 16)
-                                                    ? std::min(st.adapt_probe_iv * 2, 96)
-                                                    : 32;
+                            st.adapt_probe_iv = (st.adapt_in_probe && st.adapt_df2_rds <= 12)
+                                                    ? std::min(st.adapt_probe_iv * 2, 160)
+                                                    : 64;
                             st.adapt_probe_cd = st.adapt_probe_iv;
                             st.adapt_in_probe = false;
                         }
@@ -1047,8 +1064,11 @@ private:
                         const float a = (st.adapt_mtp_rds <= 4) ? (1.0f / float(st.adapt_mtp_rds)) : 0.18f;
                         st.adapt_ema_mtp = (st.adapt_mtp_rds == 1) ? rd_tps : ((1.0f - a) * st.adapt_ema_mtp + a * rd_tps);
                         st.adapt_mtp_hi = (m >= 4u) ? (st.adapt_mtp_hi + 1) : 0;
-                        if (--st.adapt_probe_cd <= 0 || st.adapt_mtp_hi >= (mtp_tree_mode == -2 ? 5 : 3)) {
+                        const bool mtp_hot = (st.adapt_mtp_rds >= 10 && st.adapt_ema_mtp >= 295.0f);
+                        if (--st.adapt_probe_cd <= 0 || st.adapt_mtp_hi >= (mtp_tree_mode == -2 ? 5 : 3) || mtp_hot) {
                             st.adapt_use_df2 = true;
+                            st.adapt_pure_df2 = false;
+                            st.adapt_df2_lo = 0;
                             st.adapt_df2_rds = 0;
                             st.adapt_mtp_hi = 0;
                             st.adapt_in_probe = true;
@@ -1080,9 +1100,13 @@ private:
                     if (q4m->dflash2()->draft16_ready()) {
                         nd.out = &st.next_d16;
                         if (can_mtp_a) {
-                            nd.also_mtp_step0 = true;
-                            nd.mtp_topk64 = true;
-                            nd.mtp_tk_out = &step0_tk;
+                            if (st.adapt_pure_df2) {
+                                nd.also_mtp_kv = true;
+                            } else {
+                                nd.also_mtp_step0 = true;
+                                nd.mtp_topk64 = true;
+                                nd.mtp_tk_out = &step0_tk;
+                            }
                         }
                         if (!greedy) {
                             nd.temp = float(sp.temperature);
@@ -1110,17 +1134,23 @@ private:
                 } else if (st.adapt_use_df2) {
                     if (!nd.done) run_df2_fallback(last_tok, pos + m, st.next_d16, greedy ? nullptr : next_ru.data());
                     if (can_mtp_a) {
-                        if (!nd.mtp_done) {
-                            const uint64_t last_hc = q4m->direct()->verify_hc_last_addr() + uint64_t(m - 1u) * hc_stride;
-                            if (m > 1u) {
-                                q4m->direct()->mtp_ingest_kv_only(std::span<const int32_t>(next_toks.data(), m - 1u),
-                                                                  q4m->direct()->verify_hc_last_addr(), pos);
+                        if (st.adapt_pure_df2) {
+                            if (!nd.mtp_kv_done) {
+                                q4m->direct()->mtp_ingest_kv_only(next_toks, q4m->direct()->verify_hc_last_addr(), pos);
                             }
-                            q4m->direct()->mtp_step(last_tok, last_hc, pos + m - 1u, true, false, nullptr, &step0_tk);
+                        } else {
+                            if (!nd.mtp_done) {
+                                const uint64_t last_hc = q4m->direct()->verify_hc_last_addr() + uint64_t(m - 1u) * hc_stride;
+                                if (m > 1u) {
+                                    q4m->direct()->mtp_ingest_kv_only(std::span<const int32_t>(next_toks.data(), m - 1u),
+                                                                      q4m->direct()->verify_hc_last_addr(), pos);
+                                }
+                                q4m->direct()->mtp_step(last_tok, last_hc, pos + m - 1u, true, false, nullptr, &step0_tk);
+                            }
+                            q4m->direct()->mtp_refine_df2_after_step0(last_tok, pos + m, step0_tk,
+                                                                      greedy ? 0.0f : float(sp.temperature), st.next_d16, 3,
+                                                                      fill_ru(), sp.top_k, float(sp.top_p));
                         }
-                        q4m->direct()->mtp_refine_df2_after_step0(last_tok, pos + m, step0_tk,
-                                                                  greedy ? 0.0f : float(sp.temperature), st.next_d16, 3,
-                                                                  fill_ru(), sp.top_k, float(sp.top_p));
                     }
                     st.adapt_cur_was_suffix = false;
                     st.adapt_cur_was_df2 = true;

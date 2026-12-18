@@ -126,6 +126,18 @@ ENGINE_SPECS = {
         "hbm_est": "~50 GiB（含 BF16 权重缓存）+ 动态 KV",
         "speed_hint": "~90–170 tok/s · 8 槽位批量解码",
     },
+    "mistral5": {
+        "id": "mistral5",
+        "name": "Mistral 5 Nano (95B-A7B)",
+        "short": "Mistral5-95B",
+        "subtitle": "MXFP4 512E MoE + GDP (Householder-3) + DSA 稀疏 MQA · 1M 上下文",
+        "kind": "chat",
+        "port": int(os.environ.get("G2E_M5_PORT", "8006")),
+        "binary": "g2e_mistral5_server",
+        "fallback_binary": "g2e_server",
+        "hbm_est": "~55 GiB 权重 + 动态 KV (~35 GiB · 满 1M 仅 10 GiB)",
+        "speed_hint": "MXFP4 原生 TPC · 3 档思考力度 (low/high/max) · 1M 上下文",
+    },
     "qwen21": {
         "id": "qwen21",
         "name": "Qwen-Image-2.1-Turbo",
@@ -161,7 +173,7 @@ ENGINE_SPECS = {
     },
 }
 
-ENGINE_ORDER = ["llm", "qwen4moe", "qwen4exp", "inkling", "qwen21", "h3_image", "h3"]
+ENGINE_ORDER = ["llm", "qwen4moe", "qwen4exp", "inkling", "mistral5", "qwen21", "h3_image", "h3"]
 CHAT_ENGINES = [e for e in ENGINE_ORDER if ENGINE_SPECS[e]["kind"] == "chat"]
 
 REQ_RE = re.compile(
@@ -349,6 +361,26 @@ def build_engine_command(engine_id: str):
             path = pack(env_name, name)
             if os.path.exists(path):
                 cmd.extend([flag, path])
+    elif engine_id == "mistral5":
+        env["G2E_PREFIX_CACHE_GB"] = str(get_prefix_cache_gb())
+        m5_recipes = DATA_DIR / "recipes-mistral5"
+        m5_recipes.mkdir(parents=True, exist_ok=True)
+        env["G2E_RECIPE_CACHE"] = os.environ.get("G2E_M5_RECIPE_CACHE", str(m5_recipes))
+        shm = pathlib.Path("/dev/shm/g2e")
+        pack = lambda env_name, *names: os.environ.get(env_name) or pick_existing(
+            *[d / n for n in names for d in (shm, PACKS_DIR)])
+        cmd = [
+            bin_path,
+            "--model-dir", os.environ.get("G2E_M5_MODEL_DIR", str(MODELS_DIR / "NemoChonk-Nano-95B-A7B-Preview")),
+            "--target-pack", pack("G2E_M5_TARGET_PACK", "nemochonk-nano-95b.g2w"),
+            "--served-model-name", "mistral5-nano-95b",
+            "--host", "0.0.0.0",
+            "--port", port,
+            "--max-model-len", os.environ.get("G2E_M5_MAX_MODEL_LEN", "1048576"),
+            "--slots", os.environ.get("G2E_M5_SLOTS", "4"),
+            "--kv-cache-gib", "0",
+            "--reasoning-parser", "mistral",
+        ]
     elif engine_id == "qwen21":
         cmd = [
             bin_path,

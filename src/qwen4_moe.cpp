@@ -234,6 +234,10 @@ bool Qwen4Moe::attach_dflash2(const WeightPack& draft_pack) {
     view.isa_row_quant_f8    = direct_->tpc_isa("q4e_row_quant_f8_gaudi2");
     view.isa_fp8_rescale_bf16= direct_->tpc_isa("q4e_fp8_rescale_bf16_gaudi2");
     view.isa_fp8_rescale_f32 = direct_->tpc_isa("q4e_fp8_rescale_f32_gaudi2");
+    view.dv_vocab            = direct_->dv_vocab();
+    view.dv_lm_head_f8_q     = view.dv_vocab ? direct_->dv_head_q() : 0;
+    view.dv_lm_head_f8_snat  = view.dv_vocab ? direct_->dv_head_s() : 0;
+    view.dv_ids_dev          = direct_->dv_ids_dev();
 
     auto df = std::make_unique<Qwen4ExpDFlash2>(view, *direct_->runtime(), draft_pack, uint32_t(seqs_.size()));
     if (!df->ready()) return false;
@@ -285,14 +289,16 @@ void Qwen4Moe::alloc_seq_states(Seq& s, uint32_t cap) {
         }
     }
 
+    const uint64_t ssm_l_bytes  = HV * DV * DK * 4;
+    const uint64_t conv_l_bytes = (KC - 1) * Cg * 2;
     for (int side = 0; side < 2; ++side) {
+        s.gdn_ssm_slab[side]  = DeviceBuffer(dev_, uint64_t(n_gdn_) * ssm_l_bytes);
+        s.gdn_conv_slab[side] = DeviceBuffer(dev_, uint64_t(n_gdn_) * conv_l_bytes);
         s.gdn_ssm[side].resize(n_gdn_);
         s.gdn_conv[side].resize(n_gdn_);
-    }
-    for (uint32_t gi = 0; gi < n_gdn_; ++gi) {
-        for (int side = 0; side < 2; ++side) {
-            s.gdn_ssm[side][gi]  = DeviceBuffer(dev_, HV * DV * DK * 4);
-            s.gdn_conv[side][gi] = DeviceBuffer(dev_, (KC - 1) * Cg * 2);
+        for (uint32_t gi = 0; gi < n_gdn_; ++gi) {
+            s.gdn_ssm[side][gi]  = s.gdn_ssm_slab[side].view(uint64_t(gi) * ssm_l_bytes, ssm_l_bytes);
+            s.gdn_conv[side][gi] = s.gdn_conv_slab[side].view(uint64_t(gi) * conv_l_bytes, conv_l_bytes);
         }
     }
 
@@ -322,6 +328,8 @@ void Qwen4Moe::swap_seq(Seq& s) {
     for (int side = 0; side < 2; ++side) {
         std::swap(idx_tail_k_[side], s.idx_tail_k[side]);
         std::swap(idx_tail_cs_[side], s.idx_tail_cs[side]);
+        std::swap(gdn_ssm_slab_[side], s.gdn_ssm_slab[side]);
+        std::swap(gdn_conv_slab_[side], s.gdn_conv_slab[side]);
         std::swap(gdn_ssm_[side], s.gdn_ssm[side]);
         std::swap(gdn_conv_[side], s.gdn_conv[side]);
         std::swap(ple_conv_[side], s.ple_conv[side]);

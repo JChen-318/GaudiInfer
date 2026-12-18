@@ -2,7 +2,7 @@
 // Probes --target-pack, selects that model family's isolated TPC kernel library (libg2e_tpc_<model>.so),
 // and dispatches to the matching backend module.
 // For full build & link isolation, use the dedicated per-model binaries:
-//   g2e_qwen35_server, g2e_qwen4_moe_server, g2e_qwen4_exp_server, g2e_inkling2_server
+//   g2e_mistral5_server, g2e_qwen35_server, g2e_qwen4_moe_server, g2e_qwen4_exp_server, g2e_inkling2_server
 #include "server/common.hpp"
 #include "g2e/runtime.hpp"
 #include "g2e/weights.hpp"
@@ -39,6 +39,12 @@ int main(int argc, char** argv) {
         g2e::set_default_tpc_lib(G2E_TPC_LIB_QWEN4_MOE);
 #endif
         return g2e::server::run_http_server(g2e::server::make_qwen4_moe_backend(std::move(opt)));
+    }
+    if (header.find("\"mistral5\"") != std::string::npos) {
+#ifdef G2E_TPC_LIB_MISTRAL5
+        g2e::set_default_tpc_lib(G2E_TPC_LIB_MISTRAL5);
+#endif
+        return g2e::server::run_http_server(g2e::server::make_mistral5_backend(std::move(opt)));
     }
 #ifdef G2E_TPC_LIB_QWEN35
     g2e::set_default_tpc_lib(G2E_TPC_LIB_QWEN35);

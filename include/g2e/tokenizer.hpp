@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -31,13 +32,17 @@ public:
 
 private:
     void bpe(const std::string& word, std::vector<int32_t>& out) const;
+    void bpe_tekken(const std::string& raw_word, std::vector<int32_t>& out) const;
     std::unordered_map<std::string, int32_t> vocab_;  // byte-level alphabet string -> id
-    std::unordered_map<std::string, int32_t> ranks_;  // "left right" -> merge rank
+    std::unordered_map<std::string, int32_t> ranks_;  // "left right" -> merge rank (or raw bytes -> rank for Tekken)
     std::vector<std::string> bytes_;                  // id -> raw bytes
     std::vector<bool> special_;                       // id -> special added token
     std::vector<std::pair<std::string, int32_t>> added_;  // added tokens, longest first
+    std::array<bool, 256> added_first_{};
     std::string regex_;
     bool ignore_merges_ = false;
+    bool tekken_ = false;
+    int32_t tekken_offset_ = 0;
     mutable std::mutex cache_mutex_;
     mutable std::unordered_map<std::string, std::vector<int32_t>> cache_;
 };

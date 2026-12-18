@@ -5,6 +5,7 @@
 //   -DG2E_TPC_MOD_QWEN4    (Qwen4-35B-A3B-FP8 + Qwen3.8-Flash-Next)
 //   -DG2E_TPC_MOD_INKLING  (Inkling-2-Mini + DSpark + Vision)
 //   -DG2E_TPC_MOD_H3       (MiniMax-H3 Video/Image + Qwen-Image-2.1)
+//   -DG2E_TPC_MOD_MISTRAL5 (Mistral 5 / NemoChonk-Nano-95B-A7B MXFP4)
 // so editing or relinking one model's TPC kernels never changes another model's .so or Synapse recipe cache.
 
 #include <cstring>
@@ -32,8 +33,10 @@
 #include "inkling_gaudi2.hpp"
 #elif defined(G2E_TPC_MOD_H3)
 #include "h3_adaln_bf16_gaudi2.hpp"
+#elif defined(G2E_TPC_MOD_MISTRAL5)
+#include "m5_gaudi2.hpp"
 #else
-#error "Define one of G2E_TPC_MOD_QWEN35, G2E_TPC_MOD_QWEN4, G2E_TPC_MOD_INKLING, G2E_TPC_MOD_H3"
+#error "Define one of G2E_TPC_MOD_QWEN35, G2E_TPC_MOD_QWEN4_*, G2E_TPC_MOD_INKLING, G2E_TPC_MOD_H3, G2E_TPC_MOD_MISTRAL5"
 #endif
 
 namespace {
@@ -196,6 +199,29 @@ constexpr KernelEntry kKernels[] = {
     K_STATIC(H3VvaeBiasSiluMulQuantDqBf16Gaudi2),
     K_STATIC(H3QkNormRopePrepBf16Gaudi2),
     K_STATIC(H3QuantV256Bf16Gaudi2),
+#elif defined(G2E_TPC_MOD_MISTRAL5)
+    K_STATIC(M5WideReadNormGaudi2),
+    K_STATIC(M5WideWriteGaudi2),
+    K_STATIC(M5ClampedRelu2Gaudi2),
+    K_STATIC(M5Route512Gaudi2),
+    K_STATIC(M5MoeUpMxfp4Gaudi2),
+    K_STATIC(M5MoeDnMxfp4Gaudi2),
+    K_STATIC(M5MoeCombineNormGaudi2),
+    K_STATIC(M5Mxfp4DeqBf16Gaudi2),
+    K_STATIC(M5GdpConvSiluGaudi2),
+    K_STATIC(M5GdpRecurF32Gaudi2),
+    K_STATIC(M5GdpOnormGaudi2),
+    K_STATIC(M5LayernormGaudi2),
+    K_STATIC(M5KvCommitGaudi2),
+    K_STATIC(M5IdxScoreGaudi2),
+    K_STATIC(M5MqaGatherKvGaudi2),
+    K_STATIC(M5MqaMaskGaudi2),
+    K_STATIC(M5MqaSparseMaskGaudi2),
+    K_STATIC(M5RowQuantF8Gaudi2),
+    K_STATIC(M5WideReadNormF8Gaudi2),
+    K_STATIC(M5ClampedRelu2F8Gaudi2),
+    K_STATIC(M5GdpChunk16PrepGaudi2),
+    K_STATIC(M5GdpChunk16WyGaudi2),
 #endif
 };
 
