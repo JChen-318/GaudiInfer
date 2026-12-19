@@ -1856,11 +1856,13 @@ void Mistral5::run_chunk(std::span<const int32_t> tokens, bool want_logits,
                       img_inj.end());
     }
 
-    // Fast path 1: 100% Zero-Synapse Direct-SCAL Prefill (T in {16,32,64,128,256,512,1024,2048,4096}, 0..1M context!)
+    // Fast path 1: 100% Zero-Synapse Direct-SCAL Prefill (exact power-of-2 buckets {16..4096}, OR partial
+    // chunks 5..4096 padded internally when exact F32 GDP recurrence is active, 0..1M context!)
+    const bool is_exact_pf_T = (T == 16 || T == 32 || T == 64 || T == 128 || T == 256 ||
+                                T == 512 || T == 1024 || T == 2048 || T == 4096);
     const bool is_direct_pf = !save_snaps && !all_logits && !topk_out && !dump_ && avail <= 1048576u &&
                               direct_ && direct_->prefill_ready() &&
-                              (T == 16 || T == 32 || T == 64 || T == 128 || T == 256 ||
-                               T == 512 || T == 1024 || T == 2048 || T == 4096);
+                              (is_exact_pf_T || (T > 4 && T <= 4096 && direct_->prefill_supports_partial()));
     if (is_direct_pf) {
         const uint32_t req_cap = std::max(Mistral5Direct::prefill_kv_required_cap(avail),
                                           Mistral5Direct::decode_kv_required_cap(avail));
@@ -2514,16 +2516,13 @@ void Mistral5::sync_mtp_after_prefill(std::span<const int32_t> chunk_tokens, uin
             mtp_pos_ = chunk_pos0 + T - 1;
             return;
         }
-        const bool is_dpf_T = (T == 16 || T == 32 || T == 64 || T == 128 ||
-                               T == 256 || T == 512 || T == 1024 || T == 2048 || T == 4096);
-        if (is_dpf_T && direct_ && direct_->prefill_ready() && direct_->mtp_direct_ready()) {
-            std::vector<int32_t> mt_tok(T), mt_row(T);
+        if (T > 4 && T <= 4096 && direct_ && direct_->prefill_ready() && direct_->mtp_direct_ready()) {
+            const uint32_t T_pad = Mistral5Direct::prefill_pad_bucket(T);
+            std::vector<int32_t> mt_tok(T_pad, 0), mt_row(T_pad, -1);
             for (uint32_t t = 0; t + 1 < T; ++t) {
                 mt_tok[t] = chunk_tokens[1 + t];
                 mt_row[t] = int32_t(chunk_pos0 + t);
             }
-            mt_tok[T - 1] = 0;
-            mt_row[T - 1] = -1;
             if (synapse_dirty_) {
                 stream_.synchronize();
                 synapse_dirty_ = false;
@@ -2742,12 +2741,33 @@ std::vector<int32_t> Mistral5::mtp_verify_greedy(int32_t cur_tok, uint32_t depth
     return emitted;
 }
 
+static uint32_t pick_direct_pf_chunk(size_t rem, bool allow_partial) {
+    static constexpr uint32_t kChunksDir[] = {4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 4, 1};
+    static const int partial_pct = [] {
+        const char* e = std::getenv("G2E_M5_PF_PARTIAL");
+        if (!e || !e[0]) return 75;
+        const int v = std::atoi(e);
+        return (v < 0) ? 0 : (v > 100 ? 100 : v);
+    }();
+    if (allow_partial && partial_pct > 0 && rem > 4 && rem < 4096) {
+        const uint32_t pad = Mistral5Direct::prefill_pad_bucket(uint32_t(rem));
+        if (rem == pad || (rem <= 15 && rem >= 5) ||
+            (uint64_t(rem) * 100ull >= uint64_t(partial_pct) * uint64_t(pad))) {
+            return uint32_t(rem);
+        }
+    }
+    for (uint32_t c : kChunksDir) {
+        if (c <= rem) return c;
+    }
+    return 1;
+}
+
 std::vector<float> Mistral5::forward(std::span<const int32_t> tokens, bool want_logits) {
     if (tokens.empty()) return {};
     const auto t0 = std::chrono::steady_clock::now();
     static constexpr uint32_t kChunksSyn[] = {2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 1};
-    static constexpr uint32_t kChunksDir[] = {4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 4, 1};
     const bool use_dir = (direct_ && direct_->prefill_ready() && !dump_);
+    const bool allow_partial = use_dir && direct_->prefill_supports_partial();
     std::vector<float> out;
     size_t off = 0;
     while (off < tokens.size()) {
@@ -2756,9 +2776,7 @@ std::vector<float> Mistral5::forward(std::span<const int32_t> tokens, bool want_
         if (dump_ && rem <= kMaxT) {
             ch = uint32_t(rem);
         } else if (use_dir) {
-            for (uint32_t c : kChunksDir) {
-                if (c <= rem) { ch = c; break; }
-            }
+            ch = pick_direct_pf_chunk(rem, allow_partial);
         } else {
             for (uint32_t c : kChunksSyn) {
                 if (c <= rem) { ch = c; break; }
@@ -2777,17 +2795,15 @@ int32_t Mistral5::forward_argmax(std::span<const int32_t> tokens) {
     if (tokens.empty()) return -1;
     const auto t0 = std::chrono::steady_clock::now();
     static constexpr uint32_t kChunksSyn[] = {2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 1};
-    static constexpr uint32_t kChunksDir[] = {4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 4, 1};
     const bool use_dir = (direct_ && direct_->prefill_ready());
+    const bool allow_partial = use_dir && direct_->prefill_supports_partial();
     int32_t tok = -1;
     size_t off = 0;
     while (off < tokens.size()) {
         const size_t rem = tokens.size() - off;
         uint32_t ch = 1;
         if (use_dir) {
-            for (uint32_t c : kChunksDir) {
-                if (c <= rem) { ch = c; break; }
-            }
+            ch = pick_direct_pf_chunk(rem, allow_partial);
         } else {
             for (uint32_t c : kChunksSyn) {
                 if (c <= rem) { ch = c; break; }

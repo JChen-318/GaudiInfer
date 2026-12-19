@@ -210,6 +210,8 @@ DirectPlan& Mistral5Direct::get_hist_plan(uint32_t T, uint64_t idx_addr) {
     auto it = hist_plans_.find(T);
     if (it == hist_plans_.end()) {
         auto P = std::make_unique<DirectPlan>(*rt_);
+        P->set_tpc_merge(true);
+        P->set_tpc_lean(true);
         const auto i32 = DType::I32;
         const DirectTpcTensor t0[] = {
             dtt(idx_addr, i32, {kTopK, T}),
@@ -247,6 +249,8 @@ DirectPlan& Mistral5Direct::get_gather_plan(uint32_t T, uint64_t lat_addr, uint6
     auto it = gather_plans_.find(T);
     if (it == gather_plans_.end()) {
         auto P = std::make_unique<DirectPlan>(*rt_);
+        P->set_tpc_merge(true);
+        P->set_tpc_lean(true);
         const auto bf = DType::BF16, i32 = DType::I32;
         const DirectTpcTensor t[] = {
             dtt(lat_addr,        bf,  {kLatent, T}),
@@ -610,6 +614,205 @@ void Mistral5Direct::run_prefill_moe(uint32_t T,
     } else {
         rt_->run_chain(chain);
     }
+    last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void Mistral5Direct::finish_prefill_moe_overlapped(uint32_t T,
+                                                   const M5DirectBlockView& bv,
+                                                   uint64_t s_out,
+                                                   uint32_t prev_inflight) {
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::array<uint32_t, kExperts> exp_base{};
+    std::array<int32_t, kExperts> active{};
+    uint32_t n_act = 0, r_tot = 0;
+    for (uint32_t e = 0; e < kExperts; ++e) {
+        exp_base[e] = r_tot;
+        const uint32_t c = uint32_t(host_cnt_[e]);
+        if (c > 0) {
+            active[n_act++] = int32_t(e);
+            r_tot += m5_alloc_rows(c);
+        }
+    }
+    if (r_tot > kFlatRows) {
+        if (prev_inflight > 0) rt_->wait_chain(prev_inflight);
+        throw std::runtime_error("m5_direct: flat rows overflow (" + std::to_string(r_tot) + ")");
+    }
+
+    const uint32_t n_steps = n_act ? ((n_act + kBatch - 1u) / kBatch) : 0u;
+    const uint32_t nc      = n_act ? ((n_steps + kStepsPerChunk - 1u) / kStepsPerChunk) : 0u;
+
+    // Never call lazy DirectPlan::prepare() while prev_inflight > 0 (prepare() uses host_sob & pdma_host).
+    if (prev_inflight > 0) {
+        bool need_prepare = (pf_moe_post_plans_.count(T) == 0) || (combine_plans_.count(T) == 0) || (!act_plan_);
+        for (uint32_t ci = 0; ci < nc && !need_prepare; ++ci) {
+            if (!has_deq_chunk(true, ci) || !has_deq_chunk(false, ci)) need_prepare = true;
+        }
+        if (need_prepare) {
+            rt_->wait_chain(prev_inflight);
+            prev_inflight = 0u;
+        }
+    }
+
+    DirectPlan& pc   = get_combine_plan(T, pfh_.top_rw, bv.moe_norm, pfh_.comb);
+    DirectPlan& p_mp = get_pf_moe_post(T);
+    p_mp.patch_addr(0, bv.ffn_rl);
+    p_mp.patch_addr(1, bv.ffn_nw);
+    p_mp.patch_addr(2, bv.moe_up.q);
+    p_mp.patch_addr(3, bv.sh_w1.q);
+    p_mp.patch_addr(4, bv.sh_w1.s_int);
+    p_mp.patch_addr(5, bv.sh_w2.q);
+    p_mp.patch_addr(6, bv.moe_up.s_int);
+    p_mp.patch_addr(7, bv.sh_w2.s_int);
+    p_mp.patch_addr(8, bv.ffn_wl);
+    p_mp.patch_addr(9, bv.ffn_rt);
+    p_mp.patch_addr(10, s_out);
+
+    if (n_act == 0) {
+        if (prev_inflight > 0) rt_->wait_chain(prev_inflight);
+        DirectPlan* empty_chain[] = {&pc, &p_mp};
+        rt_->run_chain_io(empty_chain, nullptr, 0, 0, 0, nullptr, 0);
+        last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return;
+    }
+
+    // Greedy LPT per-step row balancing (runs on CPU overlapped with prev_inflight on device!)
+    std::sort(active.begin(), active.begin() + n_act, [&](int32_t a, int32_t b) {
+        return host_cnt_[uint32_t(a)] > host_cnt_[uint32_t(b)];
+    });
+    host_e_list_.fill(-1);
+    std::array<uint32_t, kMaxSteps> s_rows{}, s_cnt{};
+    for (uint32_t i = 0; i < n_act; ++i) {
+        const int32_t e = active[i];
+        const uint32_t rw = m5_alloc_rows(uint32_t(host_cnt_[uint32_t(e)]));
+        uint32_t best = 0, best_r = UINT32_MAX;
+        for (uint32_t s = 0; s < n_steps; ++s) {
+            if (s_cnt[s] < kBatch && s_rows[s] < best_r) {
+                best_r = s_rows[s];
+                best = s;
+            }
+        }
+        host_e_list_[best * kBatch + s_cnt[best]++] = e;
+        s_rows[best] += rw;
+    }
+    for (uint32_t s = 0; s < n_steps; ++s) {
+        int32_t* base = host_e_list_.data() + s * kBatch;
+        std::sort(base, base + s_cnt[s], [&](int32_t a, int32_t b) {
+            return m5_tile_bucket(uint32_t(host_cnt_[uint32_t(a)])) <
+                   m5_tile_bucket(uint32_t(host_cnt_[uint32_t(b)]));
+        });
+    }
+
+    DirectPlan& pa = get_act_plan();
+    std::vector<DirectPlan*> w1_ptrs(nc), w2_ptrs(nc), dirty_plans;
+    dirty_plans.reserve(2 * nc + 2);
+    for (uint32_t ci = 0; ci < nc; ++ci) {
+        w1_ptrs[ci] = &get_deq_chunk(true,  ci);
+        w2_ptrs[ci] = &get_deq_chunk(false, ci);
+        w1_ptrs[ci]->patch_addr(0, bv.w1_wq);
+        w1_ptrs[ci]->patch_addr(1, bv.w1_bs);
+        w2_ptrs[ci]->patch_addr(0, bv.w2_wq);
+        w2_ptrs[ci]->patch_addr(1, bv.w2_bs);
+        dirty_plans.push_back(w1_ptrs[ci]);
+        dirty_plans.push_back(w2_ptrs[ci]);
+    }
+    dirty_plans.push_back(&pc);
+    dirty_plans.push_back(&p_mp);
+
+    dyn_->reset();
+    const uint32_t sob_e_abs = rt_->sob_base() + uint32_t(kSobMmeE);
+    const uint32_t sob_o_abs = rt_->sob_base() + uint32_t(kSobMmeO);
+    const uint64_t xf_base   = x_flat_.address();
+    const uint64_t af_base   = act_flat_.address();
+    const uint64_t yf_base   = y_flat_.address();
+
+    std::vector<DirectMmeJob> jobs;
+    jobs.reserve(32);
+    std::vector<DirectPlan*> chain;
+    chain.reserve(2 * nc + 3);
+
+    for (uint32_t ci = 0; ci < nc; ++ci) {
+        const uint32_t b0 = ci * kStepsPerChunk;
+        const uint32_t m  = std::min<uint32_t>(kStepsPerChunk, n_steps - b0);
+        DirectPlan& ch = *w1_ptrs[ci];
+        uint32_t cum_e = 0, cum_o = 0;
+        for (uint32_t s = 0; s < m; ++s) {
+            const uint32_t gb = b0 + s;
+            const uint64_t sram_b = sram_half_[s & 1u];
+            jobs.clear();
+            for (uint32_t k = 0; k < kBatch; ++k) {
+                const int32_t e = host_e_list_[gb * kBatch + k];
+                if (e < 0) continue;
+                const uint64_t b_addr = sram_b + uint64_t(k) * kExpBytes;
+                uint32_t row = exp_base[uint32_t(e)];
+                m5_emit_tiles(uint32_t(host_cnt_[uint32_t(e)]), [&](uint32_t mt) {
+                    const uint64_t a_addr = xf_base + uint64_t(row) * kLatent * 2ull;
+                    const uint64_t c_addr = af_base + uint64_t(row) * kInter  * 2ull;
+                    jobs.push_back({&mme_w1_[m5_tile_idx(mt)], a_addr, b_addr, c_addr, 0});
+                    row += mt;
+                });
+            }
+            const bool is_odd = (s & 1u) != 0;
+            const uint32_t cr = dyn_->set_stage(gb, jobs, true, 24u, 3u, is_odd ? sob_o_abs : sob_e_abs);
+            if (is_odd) cum_o += cr; else cum_e += cr;
+            if (s + 2 < m) ch.set_dyn_wait(int(s), is_odd ? cum_o : cum_e);
+        }
+        ch.set_dyn_wait(int(kStepsPerChunk - 2), cum_e);
+        if (m >= 2) ch.set_dyn_wait(int(kStepsPerChunk - 1), cum_o);
+        const uint64_t mask = ((1ull << m) - 1ull) |
+                              (1ull << kStepsPerChunk) | (m >= 2 ? (1ull << (kStepsPerChunk + 1)) : 0ull);
+        ch.set_opt_mask(mask);
+        chain.push_back(&ch);
+    }
+
+    chain.push_back(&pa);
+
+    for (uint32_t ci = 0; ci < nc; ++ci) {
+        const uint32_t b0 = ci * kStepsPerChunk;
+        const uint32_t m  = std::min<uint32_t>(kStepsPerChunk, n_steps - b0);
+        DirectPlan& ch = *w2_ptrs[ci];
+        uint32_t cum_e = 0, cum_o = 0;
+        for (uint32_t s = 0; s < m; ++s) {
+            const uint32_t gb = b0 + s;
+            const uint64_t sram_b = sram_half_[s & 1u];
+            jobs.clear();
+            for (uint32_t k = 0; k < kBatch; ++k) {
+                const int32_t e = host_e_list_[gb * kBatch + k];
+                if (e < 0) continue;
+                const uint64_t b_addr = sram_b + uint64_t(k) * kExpBytes;
+                uint32_t row = exp_base[uint32_t(e)];
+                m5_emit_tiles(uint32_t(host_cnt_[uint32_t(e)]), [&](uint32_t mt) {
+                    const uint64_t a_addr = af_base + uint64_t(row) * kInter  * 2ull;
+                    const uint64_t c_addr = yf_base + uint64_t(row) * kLatent * 2ull;
+                    jobs.push_back({&mme_w2_[m5_tile_idx(mt)], a_addr, b_addr, c_addr, 0});
+                    row += mt;
+                });
+            }
+            const bool is_odd = (s & 1u) != 0;
+            const uint32_t cr = dyn_->set_stage(kDynBaseW2 + gb, jobs, true, 24u, 3u, is_odd ? sob_o_abs : sob_e_abs);
+            if (is_odd) cum_o += cr; else cum_e += cr;
+            if (s + 2 < m) ch.set_dyn_wait(int(s), is_odd ? cum_o : cum_e);
+        }
+        ch.set_dyn_wait(int(kStepsPerChunk - 2), cum_e);
+        if (m >= 2) ch.set_dyn_wait(int(kStepsPerChunk - 1), cum_o);
+        const uint64_t mask = ((1ull << m) - 1ull) |
+                              (1ull << kStepsPerChunk) | (m >= 2 ? (1ull << (kStepsPerChunk + 1)) : 0ull);
+        ch.set_opt_mask(mask);
+        chain.push_back(&ch);
+    }
+
+    chain.push_back(&pc);
+    chain.push_back(&p_mp);
+
+    // Upload dynamic MME ECBs + e_list + dirty deq/pc/p_mp ECBs in ONE PDMA batch while waiting prev_inflight!
+    const uint32_t e_bytes = uint32_t(n_steps * kBatch * sizeof(int32_t));
+    const std::tuple<const void*, uint64_t, uint32_t> extra[] = {
+        {host_e_list_.data(), s_e_list_, e_bytes},
+    };
+    dyn_->upload_with_extra(extra, prev_inflight, dirty_plans);
+
+    // Execute [w1 ping-pong -> clamped_relu2 -> w2 ping-pong -> combine_norm -> moe_post] in ONE chain!
+    rt_->run_chain(chain);
     last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 

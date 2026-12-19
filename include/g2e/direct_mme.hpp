@@ -65,8 +65,12 @@ public:
     uint32_t set_stage(uint32_t stage_idx, std::span<const DirectMmeJob> jobs,
                        bool has_wait, uint32_t wait_target, uint32_t fence_id, uint32_t sig_sob_abs);
     void upload();
-    // Upload dynamic MME ECBs PLUS extra host->device transfers (e.g. e_lists) in ONE SCAL PDMA batch!
-    void upload_with_extra(std::span<const std::tuple<const void*, uint64_t, uint32_t>> extra);
+    // Upload dynamic MME ECBs PLUS extra host->device transfers (e.g. e_lists) and optional dirty plan ECBs
+    // in ONE SCAL PDMA batch! If prev_inflight > 0 (e.g. prior async submit_chain on disjoint memory), waits
+    // for both the PDMA batch and prev_inflight in a single host fence wait.
+    void upload_with_extra(std::span<const std::tuple<const void*, uint64_t, uint32_t>> extra,
+                           uint32_t prev_inflight = 0,
+                           std::span<DirectPlan* const> flush_plans = {});
 
     uint32_t stage_credits(uint32_t stage_idx) const;
     size_t last_code_bytes() const;
@@ -229,7 +233,7 @@ public:
     void set_lane(uint32_t lane);
     // Experimental, off by default (tests/bench_direct_floor.cpp):
     //  tpc_merge: append each TPC stage's per-engine programs to the plan's current TPC ECB instead of giving it an
-    //    ECB of its own (its wait still gets its monitors; the program waits on the fence). Not with patch tags.
+    //    ECB of its own (its wait still gets its monitors; the program waits on the fence; shifts patch tags too).
     //  tpc_lean: no tpc_cmd write when tpc_cmd == 0, and no engine barrier on the program's closing NOP.
     void set_tpc_merge(bool on);
     void set_tpc_lean(bool on);
