@@ -2,14 +2,20 @@
 // Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, MXFP4 experts) server backend.
 // Isolated module: zero includes or symbols from Qwen3.5 / Qwen4 / Inkling-2 / H3.
 #include "common.hpp"
+#include "m5_vision_cache.hpp"
 
 #include "g2e/mistral5.hpp"
+#include "g2e/nemochonk_vision.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -164,11 +170,244 @@ public:
 
     void load() override { load_m5(); }
     bool is_mistral5() const override { return true; }
-    bool has_vision() const override { return false; }
-    VisionImage preprocess_rgb(const uint8_t*, int, int) const override {
-        throw HttpError(400, "Mistral 5 vision encoder is not loaded");
+    bool has_vision() const override { return m5_vision != nullptr; }
+    VisionImage preprocess_rgb(const uint8_t* rgb, int w, int h) const override {
+        if (!m5_vision) throw HttpError(400, "Mistral 5 vision encoder is not loaded");
+        const PixtralPreprocessConfig cfg{m5_vision->patch_size(), m5_vision->merge_size(), int(m5_max_image_size)};
+        PixtralImage pi = preprocess_pixtral_image(rgb, w, h, cfg);
+        VisionImage vi;
+        vi.grid_h = pi.grid_h;
+        vi.grid_w = pi.grid_w;
+        vi.resized_h = pi.resized_h;
+        vi.resized_w = pi.resized_w;
+        vi.rows_tok = pi.rows_tok;
+        vi.cols_tok = pi.cols_tok;
+        vi.content_hash = sha256_pixtral_image(pi);
+        vi.has_content_hash = true;
+        vi.patches = std::move(pi.patches);
+        return vi;
     }
-    int32_t image_token() const override { return m5 ? m5->config().image_token_id : 10; }
+    int32_t image_token() const override {
+        return m5_vision ? m5_vision->image_token() : (m5 ? m5->config().image_token_id : 10);
+    }
+    std::vector<int32_t> expand_image_tokens(const VisionImage& img) const override {
+        const uint32_t rows_tok = img.rows_tok ? img.rows_tok : img.grid_h / 2u;
+        const uint32_t cols_tok = img.cols_tok ? img.cols_tok : img.grid_w / 2u;
+        return pixtral_image_tokens(rows_tok, cols_tok, image_token(),
+                                    m5_vision ? m5_vision->image_break_token() : 12,
+                                    m5_vision ? m5_vision->image_end_token() : 13);
+    }
+
+    // Token-level Tekken v15 chat renderer: structural tags use exact special
+    // token IDs while message text is tokenized with parse_special=false so
+    // literal "[IMG]" (and other tags) stay ordinary text.  Image tokens are
+    // expanded in emission order and `images` is reordered to stay aligned.
+    std::vector<int32_t> render_chat_tokens(const ojson& vars,
+                                            std::vector<VisionImage>& images,
+                                            std::vector<JobImageSpan>& out_spans) const override {
+        out_spans.clear();
+        const auto& msgs = vars.at("messages");
+        const bool add_gen = vars.value("add_generation_prompt", true);
+        std::string effort = vars.value("reasoning_effort", std::string("high"));
+        if (effort != "low" && effort != "high" && effort != "max") effort = "high";
+
+        // Pass 1: starting image index for every message and total counted images.
+        std::vector<size_t> msg_img_base(msgs.size(), 0);
+        size_t total_counted = 0;
+        for (size_t mi = 0; mi < msgs.size(); ++mi) {
+            msg_img_base[mi] = total_counted;
+            const auto& m = msgs[mi];
+            if (!m.contains("content") || !m["content"].is_array()) continue;
+            for (const auto& p : m["content"]) {
+                const std::string t = p.value("type", "text");
+                if (t == "image_url" || t == "image") ++total_counted;
+            }
+        }
+        if (total_counted != images.size())
+            throw HttpError(400, "image count mismatch between messages and loaded images");
+
+        std::vector<int32_t> out;
+        std::vector<size_t> emit_order;
+
+        auto emit_tag = [&](const char* tag) {
+            const int32_t id = tok->token_id(tag);
+            if (id >= 0) {
+                out.push_back(id);
+            } else {
+                const auto seq = tok->encode(tag, true);
+                out.insert(out.end(), seq.begin(), seq.end());
+            }
+        };
+        auto emit_plain = [&](const std::string& s) {
+            if (s.empty()) return;
+            const auto seq = tok->encode(s, false);
+            out.insert(out.end(), seq.begin(), seq.end());
+        };
+        auto emit_image = [&](size_t img_cursor) {
+            const auto seq = expand_image_tokens(images[img_cursor]);
+            out_spans.push_back({uint32_t(out.size()), uint32_t(seq.size())});
+            out.insert(out.end(), seq.begin(), seq.end());
+            emit_order.push_back(img_cursor);
+        };
+        auto emit_content = [&](const ojson& content, size_t img_cursor) {
+            if (content.is_string()) {
+                emit_plain(content.get<std::string>());
+                return;
+            }
+            if (!content.is_array()) return;
+            std::string pending;
+            for (const auto& p : content) {
+                const std::string t = p.value("type", "text");
+                if (t == "text") {
+                    pending += p.value("text", "");
+                } else if (t == "image_url" || t == "image") {
+                    if (!pending.empty()) {
+                        emit_plain(pending);
+                        pending.clear();
+                    }
+                    emit_image(img_cursor);
+                    ++img_cursor;
+                }
+            }
+            if (!pending.empty()) emit_plain(pending);
+        };
+
+        emit_tag("<s>");
+
+        // System/developer messages -> [SYSTEM_PROMPT]...[/SYSTEM_PROMPT]
+        bool sys_open = false, sys_prev = false;
+        std::string sys_pending;
+        for (size_t mi = 0; mi < msgs.size(); ++mi) {
+            const auto& m = msgs[mi];
+            const std::string role = m.value("role", "");
+            if (role != "system" && role != "developer") continue;
+            const ojson content = m.contains("content") ? m["content"] : ojson("");
+            bool has_text = false, has_img = false;
+            if (content.is_string()) {
+                has_text = !content.get<std::string>().empty();
+            } else if (content.is_array()) {
+                for (const auto& p : content) {
+                    const std::string t = p.value("type", "text");
+                    if (t == "image_url" || t == "image") has_img = true;
+                    else if (t == "text" && !p.value("text", "").empty()) has_text = true;
+                }
+            }
+            if (!has_text && !has_img) continue;
+            if (!sys_open) {
+                emit_tag("[SYSTEM_PROMPT]");
+                sys_open = true;
+            }
+            if (sys_prev) sys_pending += "\n\n";
+            sys_prev = true;
+            size_t img_cursor = msg_img_base[mi];
+            if (content.is_string()) {
+                sys_pending += content.get<std::string>();
+            } else if (content.is_array()) {
+                for (const auto& p : content) {
+                    const std::string t = p.value("type", "text");
+                    if (t == "text") {
+                        sys_pending += p.value("text", "");
+                    } else if (t == "image_url" || t == "image") {
+                        if (!sys_pending.empty()) {
+                            emit_plain(sys_pending);
+                            sys_pending.clear();
+                        }
+                        emit_image(img_cursor);
+                        ++img_cursor;
+                    }
+                }
+            }
+        }
+        if (sys_open) {
+            if (!sys_pending.empty()) {
+                emit_plain(sys_pending);
+                sys_pending.clear();
+            }
+            emit_tag("[/SYSTEM_PROMPT]");
+        }
+
+        // Tools -> [AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]
+        if (vars.contains("tools") && vars["tools"].is_array() && !vars["tools"].empty()) {
+            emit_tag("[AVAILABLE_TOOLS]");
+            emit_plain(json_py_dump(vars["tools"]));
+            emit_tag("[/AVAILABLE_TOOLS]");
+        }
+
+        // Model settings -> [MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]
+        emit_tag("[MODEL_SETTINGS]");
+        emit_plain(std::string("{\"reasoning_effort\": \"") + effort + "\"}");
+        emit_tag("[/MODEL_SETTINGS]");
+
+        // Non-system conversation turns
+        std::vector<size_t> turns;
+        turns.reserve(msgs.size());
+        for (size_t mi = 0; mi < msgs.size(); ++mi) {
+            const std::string role = msgs[mi].value("role", "");
+            if (role != "system" && role != "developer") turns.push_back(mi);
+        }
+        for (size_t ti = 0; ti < turns.size(); ++ti) {
+            const size_t mi = turns[ti];
+            const auto& m = msgs[mi];
+            const bool is_last = (ti + 1 == turns.size());
+            const std::string role = m.value("role", "");
+            if (role == "user") {
+                emit_tag("[INST]");
+                emit_content(m.contains("content") ? m["content"] : ojson(""), msg_img_base[mi]);
+                emit_tag("[/INST]");
+            } else if (role == "assistant") {
+                if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
+                    const std::string rc = m["reasoning_content"].get<std::string>();
+                    if (!rc.empty()) {
+                        emit_tag("[THINK]");
+                        emit_plain(rc);
+                        emit_tag("[/THINK]");
+                    }
+                }
+                if (m.contains("content") && !m["content"].is_null()) {
+                    emit_content(m["content"], msg_img_base[mi]);
+                }
+                if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                    for (const auto& tc : m["tool_calls"]) {
+                        const auto& fn = tc.contains("function") ? tc["function"] : tc;
+                        const std::string fname = fn.value("name", "");
+                        std::string fargs = "{}";
+                        if (fn.contains("arguments")) {
+                            fargs = fn["arguments"].is_string()
+                                ? fn["arguments"].get<std::string>()
+                                : json_py_dump(fn["arguments"]);
+                        }
+                        emit_tag("[TOOL_CALLS]");
+                        emit_plain(fname);
+                        emit_tag("[ARGS]");
+                        emit_plain(fargs);
+                    }
+                }
+                if (!is_last || add_gen) emit_tag("</s>");
+            } else if (role == "tool") {
+                emit_tag("[TOOL_RESULTS]");
+                emit_content(m.contains("content") ? m["content"] : ojson(""), msg_img_base[mi]);
+                emit_tag("[/TOOL_RESULTS]");
+            }
+        }
+
+        if (emit_order.size() != images.size())
+            throw HttpError(400, "the chat template did not place every image");
+
+        bool identity = true;
+        for (size_t i = 0; i < emit_order.size(); ++i) {
+            if (emit_order[i] != i) {
+                identity = false;
+                break;
+            }
+        }
+        if (!identity) {
+            std::vector<VisionImage> reordered;
+            reordered.reserve(images.size());
+            for (size_t idx : emit_order) reordered.push_back(std::move(images[idx]));
+            images = std::move(reordered);
+        }
+        return out;
+    }
 
     // Exact Tekken v15 chat prompt renderer (bit-exact match to mistral-common 2.0.0rc1).
     std::string render_chat(const ojson& vars) const override {
@@ -256,6 +495,8 @@ public:
                       {"device_free_gib", double(device_free_bytes.load(std::memory_order_relaxed)) / double(1ull << 30)},
                       {"device_total_gib", double(device_total_bytes.load(std::memory_order_relaxed)) / double(1ull << 30)}};
         j["engine"] = m5->engine_summary();
+        j["vision"] = has_vision();
+        j["vision_encodes"] = m5_vision_encodes.load(std::memory_order_relaxed);
         j["drafter"] = use_mtp ? ("mtp-" + std::to_string(mtp_k)) : "none";
         if (use_mtp) j["mtp_accept_rate"] = m5->mtp_accept_rate();
         j["prefix_cache"] = {{"host_gib", double(ink_snap_used_bytes.load(std::memory_order_relaxed)) / (1ull << 30)},
@@ -264,7 +505,14 @@ public:
                              {"chunks", 0}, {"snapshots", ink_snap_count.load(std::memory_order_relaxed)},
                              {"hits", ink_snap_hits.load(std::memory_order_relaxed)},
                              {"misses", ink_snap_misses.load(std::memory_order_relaxed)},
-                             {"restored_tokens", ink_snap_restored_tokens.load(std::memory_order_relaxed)}};
+                             {"restored_tokens", ink_snap_restored_tokens.load(std::memory_order_relaxed)},
+                             {"live_hbm_hits", m5_live_hbm_hits.load(std::memory_order_relaxed)}};
+        j["vision_feature_cache"] = {
+            {"hits", m5_vf_hits.load(std::memory_order_relaxed)},
+            {"misses", m5_vf_misses.load(std::memory_order_relaxed)},
+            {"entries", m5_vf_entries.load(std::memory_order_relaxed)},
+            {"host_mib", double(m5_vf_used_bytes.load(std::memory_order_relaxed)) / double(1ull << 20)},
+            {"budget_mib", double(m5_vf_budget_live.load(std::memory_order_relaxed)) / double(1ull << 20)}};
     }
 
     ojson prefix_budget_response(double requested_gb) override {
@@ -277,20 +525,73 @@ public:
         return out;
     }
 
-    std::string banner_suffix() const override { return ", Mistral 5 Nano MXFP4 MoE"; }
+    std::string banner_suffix() const override {
+        return m5_vision ? ", Mistral 5 Nano MXFP4 MoE + Vision" : ", Mistral 5 Nano MXFP4 MoE";
+    }
 
 private:
     std::unique_ptr<Mistral5> m5;
+    std::unique_ptr<NemochonkVision> m5_vision;
+    uint32_t m5_max_image_size = 1540;
+    std::atomic<uint64_t> m5_vision_encodes{0};
+    std::atomic<uint64_t> m5_live_hbm_hits{0};
+    M5VisionFeatCache m5_vf_cache{0};
+    uint64_t m5_vf_budget_cfg = 256ull << 20;
+    std::unique_ptr<HostBuffer> m5_vf_stage;
+    std::atomic<uint64_t> m5_vf_hits{0}, m5_vf_misses{0}, m5_vf_entries{0};
+    std::atomic<uint64_t> m5_vf_used_bytes{0}, m5_vf_budget_live{0};
     uint64_t m5_kv_budget_tokens = 0;
     bool use_mtp = false;
     uint32_t mtp_k = 3;
     uint32_t mtp_max_batch = 5;  // Lossless adaptive MTP: B<=5 uses MTP-3; B>=6 runs B*1 batched decode (568 tok/s & 2.4x lower ITL!)
+
+    static std::vector<M5ImgMeta> build_req_imgs(const Job& job) {
+        if (job.images.size() != job.image_spans.size())
+            throw std::runtime_error("Mistral 5 vision: images/image_spans size mismatch");
+        std::vector<M5ImgMeta> out;
+        out.reserve(job.images.size());
+        for (size_t i = 0; i < job.images.size(); ++i) {
+            const auto& sp = job.image_spans[i];
+            if (uint64_t(sp.tok_start) + uint64_t(sp.tok_len) > job.prompt.size())
+                throw std::runtime_error("Mistral 5 vision: image span out of prompt bounds");
+            if (i > 0 &&
+                uint64_t(sp.tok_start) <
+                    uint64_t(out.back().tok_start) + uint64_t(out.back().tok_len))
+                throw std::runtime_error("Mistral 5 vision: image spans overlap or are unsorted");
+            M5ImgMeta m;
+            m.tok_start = sp.tok_start;
+            m.tok_len = sp.tok_len;
+            const auto& im = job.images[i];
+            if (im.has_content_hash) {
+                m.hash = im.content_hash;
+            } else if (!im.patches.empty() && im.grid_h > 0 && im.grid_w > 0) {
+                PixtralImage pi;
+                pi.resized_w = im.resized_w;
+                pi.resized_h = im.resized_h;
+                pi.grid_h = im.grid_h;
+                pi.grid_w = im.grid_w;
+                pi.rows_tok = im.rows_tok;
+                pi.cols_tok = im.cols_tok;
+                pi.patches = im.patches;
+                m.hash = sha256_pixtral_image(pi);
+            } else {
+                throw std::runtime_error("Mistral 5 vision: image missing content_hash and patch data");
+            }
+            out.push_back(m);
+        }
+        return out;
+    }
 
     struct M5Slot {
         enum Phase : uint8_t { Idle = 0, Prefill = 1, Decode = 2 };
         Phase phase = Idle;
         std::shared_ptr<Job> job;
         std::vector<int32_t> history;
+        std::vector<M5ImgMeta> job_imgs, history_imgs;
+        std::vector<size_t> snap_points;
+        size_t sp_idx = 0;
+        std::unique_ptr<DeviceBuffer> image_feats;
+        std::vector<M5ImageSpan> pending_img_spans;
         uint64_t used = 0;
         GenerationResult r;
         std::chrono::steady_clock::time_point t0{}, t1{};
@@ -302,7 +603,9 @@ private:
 
     struct M5Snap {
         std::vector<int32_t> tokens;
+        std::vector<M5ImgMeta> imgs;
         uint64_t used = 0, bytes = 0;
+        M5SnapKind kind = M5SnapKind::TurnEnd;
         std::vector<float> last_logits;
         std::unique_ptr<uint8_t[], FreeDeleter> buf;
     };
@@ -329,11 +632,42 @@ private:
         }
         ink_snap_used_bytes.store(held, std::memory_order_relaxed);
         ink_snap_count.store(m5_snaps.size(), std::memory_order_relaxed);
+        const uint64_t vf_budget = (m5_vision && m5_snap_budget > 0) ? m5_vf_budget_cfg : 0ull;
+        m5_vf_cache.set_budget(vf_budget);
+        m5_vf_budget_live.store(vf_budget, std::memory_order_relaxed);
+        m5_vf_entries.store(m5_vf_cache.entries(), std::memory_order_relaxed);
+        m5_vf_used_bytes.store(m5_vf_cache.used_bytes(), std::memory_order_relaxed);
         {
             std::lock_guard lk(cfg_mu);
             prefix_budget_pending = false;
         }
         cfg_cv.notify_all();
+    }
+
+    void upload_vf_to_device(const uint8_t* src, const DeviceBuffer& dst, uint64_t offset, uint64_t bytes) {
+        if (!m5_vf_stage) m5_vf_stage = std::make_unique<HostBuffer>(*dev, 8ull << 20);
+        uint64_t done = 0;
+        while (done < bytes) {
+            const uint64_t n = std::min<uint64_t>(m5_vf_stage->size(), bytes - done);
+            std::memcpy(m5_vf_stage->data(), src + done, size_t(n));
+            stream->upload(*m5_vf_stage, 0, dst, offset + done, n);
+            stream->synchronize();
+            done += n;
+        }
+    }
+
+    void download_vf_from_device(const DeviceBuffer& src, uint64_t offset, uint64_t bytes,
+                                 std::vector<uint8_t>& out) {
+        if (!m5_vf_stage) m5_vf_stage = std::make_unique<HostBuffer>(*dev, 8ull << 20);
+        out.resize(size_t(bytes));
+        uint64_t done = 0;
+        while (done < bytes) {
+            const uint64_t n = std::min<uint64_t>(m5_vf_stage->size(), bytes - done);
+            stream->download(src, offset + done, *m5_vf_stage, 0, n);
+            stream->synchronize();
+            std::memcpy(out.data() + done, m5_vf_stage->data(), size_t(n));
+            done += n;
+        }
     }
 
     void load_m5() {
@@ -343,6 +677,12 @@ private:
             ? (opt.model_dir + "/tekken.json")
             : (opt.model_dir + "/tokenizer.json");
         tok = std::make_unique<Tokenizer>(tk);
+        if (const char* vmb = std::getenv("G2E_VISION_FEAT_CACHE_MB"); vmb && *vmb) {
+            const double mb = std::clamp(std::atof(vmb), 0.0, 16384.0);
+            m5_vf_budget_cfg = uint64_t(mb * double(1ull << 20));
+        } else {
+            m5_vf_budget_cfg = 256ull << 20;
+        }
         // Official Mistral 5 Nano recommended defaults
         gen_defaults["temperature"] = 1.0;
         gen_defaults["top_p"] = 1.0;
@@ -353,6 +693,20 @@ private:
         stream = std::make_unique<Stream>(*dev);
         const auto up = target->upload(*dev, *stream);
         std::fprintf(stderr, "[g2e] mistral5 weights %.2f GiB in %.1f s\n", up.gib, up.seconds);
+
+        if (!opt.vision_pack.empty()) {
+            vpack = std::make_unique<WeightPack>(opt.vision_pack);
+            const auto vu = vpack->upload(*dev, *stream);
+            m5_vision = std::make_unique<NemochonkVision>(*dev, *stream, *vpack);
+            m5_max_image_size = m5_vision->max_image_size();
+            if (opt.max_image_pixels > 0) {
+                const uint64_t lo = uint64_t(m5_vision->patch_size()) * uint64_t(m5_vision->merge_size());
+                const uint64_t hi = m5_vision->max_image_size();
+                m5_max_image_size = uint32_t(std::clamp<uint64_t>(opt.max_image_pixels, lo, hi));
+            }
+            std::fprintf(stderr, "[g2e] mistral5 vision weights %.2f GiB in %.1f s (max_image_size=%u)\n",
+                         vu.gib, vu.seconds, m5_max_image_size);
+        }
 
         const uint32_t init_cap = std::min<uint32_t>(opt.max_model_len, 4096u);
         m5 = std::make_unique<Mistral5>(*dev, *stream, *target, opt.max_model_len, opt.slots, init_cap);
@@ -414,6 +768,33 @@ private:
             m5->save_state_host(snap_warm.data());
             m5->load_state_host(snap_warm.data(), 16);
         }
+        if (m5_vision) {
+            const char* wm = std::getenv("G2E_M5_VISION_WARMUP");
+            const bool do_warmup = (!wm || *wm == '\0' || std::atoi(wm) != 0);
+            if (do_warmup) {
+                const auto vw0 = std::chrono::steady_clock::now();
+                {
+                    const uint32_t patch = m5_vision->patch_size();
+                    const uint32_t gh_gw[4][2] = {{8u, 8u}, {16u, 16u}, {32u, 32u}, {62u, 64u}};
+                    DeviceBuffer tmp_out(*dev, 1024ull * m5_vision->out_hidden() * 2ull);
+                    for (const auto& hw : gh_gw) {
+                        const uint32_t gh = hw[0], gw = hw[1];
+                        PixtralImage pi;
+                        pi.grid_h = gh;
+                        pi.grid_w = gw;
+                        pi.rows_tok = gh / 2u;
+                        pi.cols_tok = gw / 2u;
+                        pi.resized_h = gh * patch;
+                        pi.resized_w = gw * patch;
+                        pi.patches.assign(size_t(gh) * gw * 3ull * patch * patch, 0.0f);
+                        m5_vision->encode_device(pi, tmp_out, 0);
+                    }
+                }
+                m5->invalidate_sram();
+                const double vw_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - vw0).count();
+                std::fprintf(stderr, "[g2e] mistral5 vision warmup (buckets 64/256/1024/4096) done in %.1f s\n", vw_s);
+            }
+        }
         m5->reset();
         const double warm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
         std::fprintf(stderr, "[g2e] mistral5 warmup done in %.1f s\n", warm_s);
@@ -432,12 +813,17 @@ private:
         const uint64_t per_tok_b = (uint64_t(m5->config().head_dim) * 2ull * 2ull + ik_per_tok) * mqa_layers;
         m5_kv_budget_tokens = per_tok_b ? kv_budget / per_tok_b : 0;
 
-        if (const char* pgb = std::getenv("G2E_PREFIX_CACHE_GB")) {
+        if (const char* pgb = std::getenv("G2E_PREFIX_CACHE_GB"); pgb && *pgb) {
             m5_snap_budget = uint64_t(std::clamp(std::atof(pgb), 0.0, 512.0) * double(1ull << 30));
         } else {
             m5_snap_budget = 32ull << 30;
         }
         ink_snap_budget_live.store(m5_snap_budget, std::memory_order_relaxed);
+        const uint64_t vf_budget = (m5_vision && m5_snap_budget > 0) ? m5_vf_budget_cfg : 0ull;
+        m5_vf_cache.set_budget(vf_budget);
+        m5_vf_budget_live.store(vf_budget, std::memory_order_relaxed);
+        m5_vf_entries.store(m5_vf_cache.entries(), std::memory_order_relaxed);
+        m5_vf_used_bytes.store(m5_vf_cache.used_bytes(), std::memory_order_relaxed);
 
         m5_slots.resize(opt.slots);
         for (uint32_t s = 1; s < opt.slots; ++s) m5->add_slot(init_cap);
@@ -502,6 +888,8 @@ private:
                     m5->select_slot(i);
                     m5->reset();
                     m5->set_capacity(4096u);
+                    m5_slots[i].history.clear();
+                    m5_slots[i].history_imgs.clear();
                 }
             }
         }
@@ -537,18 +925,67 @@ private:
         return true;
     }
 
-    void m5_snapshot(uint32_t s, const std::vector<int32_t>& toks, size_t n, const std::vector<float>* end_lg) {
-        if (m5_snap_budget == 0 || n < 64) return;
-        const uint64_t bytes = m5->state_bytes(uint32_t(n));
-        if (bytes > m5_snap_budget) return;
-        for (auto& sn : m5_snaps) {
-            if (sn.tokens.size() == n && std::equal(sn.tokens.begin(), sn.tokens.end(), toks.begin())) {
+    void m5_snapshot(uint32_t s, const std::vector<int32_t>& toks, size_t n,
+                     const std::vector<M5ImgMeta>& imgs, const std::vector<float>* end_lg,
+                     M5SnapKind kind) {
+        const size_t min_n = imgs.empty() ? 64u : 16u;
+        if (m5_snap_budget == 0 || n < min_n) return;
+        const uint64_t state_b = m5->state_bytes(uint32_t(n));
+        const uint64_t logits_b = (end_lg && !end_lg->empty())
+            ? uint64_t(end_lg->size()) * sizeof(float) : 0ull;
+        const uint64_t bytes = state_b + logits_b;
+
+        // Exact duplicate: refresh LRU and optionally upgrade with PromptEnd logits.
+        for (size_t si = 0; si < m5_snaps.size(); ++si) {
+            M5Snap& sn = m5_snaps[si];
+            if (sn.tokens.size() == n && sn.imgs == imgs &&
+                std::equal(sn.tokens.begin(), sn.tokens.end(), toks.begin())) {
                 sn.used = ++m5_snap_tick;
+                if (end_lg && !end_lg->empty() && sn.last_logits.empty() &&
+                    sn.bytes + logits_b <= m5_snap_budget) {
+                    uint64_t held = 0;
+                    for (const auto& x : m5_snaps) held += x.bytes;
+                    while (held + logits_b > m5_snap_budget && m5_snaps.size() > 1) {
+                        size_t v = SIZE_MAX;
+                        for (size_t i = 0; i < m5_snaps.size(); ++i) {
+                            if (i == si) continue;
+                            if (v == SIZE_MAX || m5_snaps[i].used < m5_snaps[v].used) v = i;
+                        }
+                        if (v == SIZE_MAX) break;
+                        held -= m5_snaps[v].bytes;
+                        m5_snaps.erase(m5_snaps.begin() + long(v));
+                        if (v < si) --si;
+                    }
+                    M5Snap& cur = m5_snaps[si];
+                    cur.last_logits = *end_lg;
+                    cur.bytes += logits_b;
+                    cur.kind = kind;
+                    held += logits_b;
+                    ink_snap_used_bytes.store(held, std::memory_order_relaxed);
+                    ink_snap_count.store(m5_snaps.size(), std::memory_order_relaxed);
+                }
                 return;
             }
         }
+        if (bytes > m5_snap_budget) return;
+
+        // Capture the new snapshot before mutating m5_snaps (exception-safe).
+        M5Snap sn;
+        sn.tokens.assign(toks.begin(), toks.begin() + long(n));
+        sn.imgs = imgs;
+        sn.bytes = bytes;
+        sn.kind = kind;
+        sn.used = ++m5_snap_tick;
+        sn.buf = alloc_snap_host(state_b);
+        if (end_lg && !end_lg->empty()) sn.last_logits = *end_lg;
+        m5->select_slot(s);
+        m5->save_state_host(sn.buf.get());
+
+        const auto superseded = collect_superseded_snaps(m5_snaps, sn.tokens, sn.imgs, kind);
+        for (size_t idx : superseded) m5_snaps.erase(m5_snaps.begin() + long(idx));
+
         uint64_t held = 0;
-        for (const auto& sn : m5_snaps) held += sn.bytes;
+        for (const auto& x : m5_snaps) held += x.bytes;
         while (held + bytes > m5_snap_budget && !m5_snaps.empty()) {
             size_t v = 0;
             for (size_t i = 1; i < m5_snaps.size(); ++i)
@@ -556,14 +993,6 @@ private:
             held -= m5_snaps[v].bytes;
             m5_snaps.erase(m5_snaps.begin() + long(v));
         }
-        M5Snap sn;
-        sn.tokens.assign(toks.begin(), toks.begin() + long(n));
-        sn.bytes = bytes;
-        sn.used = ++m5_snap_tick;
-        sn.buf = alloc_snap_host(bytes);
-        if (end_lg) sn.last_logits = *end_lg;
-        m5->select_slot(s);
-        m5->save_state_host(sn.buf.get());
         m5_snaps.push_back(std::move(sn));
         ink_snap_used_bytes.store(held + bytes, std::memory_order_relaxed);
         ink_snap_count.store(m5_snaps.size(), std::memory_order_relaxed);
@@ -572,6 +1001,9 @@ private:
     void m5_finish_slot(uint32_t s, const std::string& err = "") {
         auto& st = m5_slots[s];
         if (!st.job) return;
+        const bool want_turn_snap = err.empty() && st.r.finish != "abort" && m5_snap_budget > 0 &&
+                                    !st.history.empty() &&
+                                    size_t(m5->slot_position(s)) == st.history.size();
         const auto now = std::chrono::steady_clock::now();
         if (st.t1.time_since_epoch().count() > 0) {
             st.r.decode_ms = std::chrono::duration<double, std::milli>(now - st.t1).count();
@@ -585,6 +1017,70 @@ private:
         st.job->cv.notify_one();
         st.job.reset();
         st.phase = M5Slot::Idle;
+        if (!err.empty()) {
+            try {
+                m5->select_slot(s);
+                m5->reset();
+            } catch (...) {}
+            st.history.clear();
+            st.history_imgs.clear();
+        }
+        if (want_turn_snap) {
+            try {
+                m5_snapshot(s, st.history, st.history.size(), st.history_imgs, nullptr,
+                            M5SnapKind::TurnEnd);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[g2e] mistral5 slot %u turn snapshot error: %s\n", s, e.what());
+            }
+        }
+        st.image_feats.reset();
+        st.pending_img_spans.clear();
+        st.snap_points.clear();
+        st.sp_idx = 0;
+    }
+
+    size_t live_match_len(uint32_t s, const std::vector<int32_t>& pr,
+                          const std::vector<M5ImgMeta>& req_imgs) const {
+        if (m5_snap_budget == 0) return 0;
+        const auto& st = m5_slots[s];
+        const size_t L = st.history.size();
+        if (!(L > 0 && L < pr.size())) return 0;
+        if (size_t(m5->slot_position(s)) != L) return 0;
+        if (cuts_any_image(req_imgs, L)) return 0;
+        if (!std::equal(st.history.begin(), st.history.end(), pr.begin())) return 0;
+        if (!(st.history_imgs == imgs_in_prefix(req_imgs, L))) return 0;
+        return L;
+    }
+
+    size_t pick_m5_slot(const std::vector<int32_t>& pr,
+                        const std::vector<M5ImgMeta>& req_imgs) const {
+        size_t best = SIZE_MAX;
+        size_t best_live = 0;
+        bool best_fit = false, best_active = false;
+        uint64_t best_used = 0;
+        const uint32_t active = m5 ? m5->slot() : 0;
+        const uint64_t need_rows = std::min<uint64_t>(
+            uint64_t(pr.size()) + 64u, uint64_t(std::numeric_limits<uint32_t>::max()));
+        const uint32_t want_cap = m5 ? m5->round_capacity(uint32_t(need_rows)) : 0u;
+        for (uint32_t s = 0; s < m5_slots.size(); ++s) {
+            const auto& st = m5_slots[s];
+            if (st.phase != M5Slot::Idle) continue;
+            const size_t live = live_match_len(s, pr, req_imgs);
+            const bool fit = m5 && m5->slot_capacity(s) >= want_cap;
+            const bool is_active = (s == active);
+            if (best == SIZE_MAX || live > best_live ||
+                (live == best_live && fit && !best_fit) ||
+                (live == best_live && fit == best_fit && is_active && !best_active) ||
+                (live == best_live && fit == best_fit && is_active == best_active &&
+                 st.used < best_used)) {
+                best = s;
+                best_live = live;
+                best_fit = fit;
+                best_active = is_active;
+                best_used = st.used;
+            }
+        }
+        return best;
     }
 
     void m5_scheduler() {
@@ -592,53 +1088,192 @@ private:
         while (true) {
             apply_pending_prefix_budget();
             // Assign queued jobs to idle slots
-            for (uint32_t s = 0; s < m5_slots.size(); ++s) {
-                if (m5_slots[s].phase != M5Slot::Idle) continue;
+            while (true) {
+                bool have_idle = false;
+                for (const auto& x : m5_slots) {
+                    if (x.phase == M5Slot::Idle) { have_idle = true; break; }
+                }
+                if (!have_idle) break;
                 std::shared_ptr<Job> job;
                 {
                     std::lock_guard lk(sched_mu);
                     if (!queue.empty()) { job = std::move(queue.front()); queue.pop_front(); }
                 }
                 if (!job) break;
+
+                std::vector<M5ImgMeta> req_imgs;
+                try {
+                    req_imgs = build_req_imgs(*job);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[g2e] mistral5 admission error: %s\n", e.what());
+                    {
+                        std::lock_guard lk(job->mu);
+                        job->error = e.what();
+                        job->done = true;
+                    }
+                    job->cv.notify_one();
+                    continue;
+                }
+                const size_t picked = pick_m5_slot(job->prompt, req_imgs);
+                if (picked == SIZE_MAX) {
+                    std::lock_guard lk(sched_mu);
+                    queue.push_front(std::move(job));
+                    break;
+                }
+                const uint32_t s = uint32_t(picked);
                 auto& st = m5_slots[s];
                 st.job = std::move(job);
-                st.r = GenerationResult{};
-                st.r.prompt_tokens = uint32_t(st.job->prompt.size());
-                st.t0 = clk::now();
-                st.t1 = {};
-                st.at = 0;
-                st.used = ++sched_tick;
-                st.rng.seed(st.job->sp.seed >= 0 ? uint64_t(st.job->sp.seed)
-                                                 : uint64_t(clk::now().time_since_epoch().count() ^ (s * 0x9e3779b97f4a7c15ull)));
+                try {
+                    st.r = GenerationResult{};
+                    st.r.prompt_tokens = uint32_t(st.job->prompt.size());
+                    st.t0 = clk::now();
+                    st.t1 = {};
+                    st.at = 0;
+                    st.used = ++sched_tick;
+                    st.rng.seed(st.job->sp.seed >= 0 ? uint64_t(st.job->sp.seed)
+                                                     : uint64_t(clk::now().time_since_epoch().count() ^ (s * 0x9e3779b97f4a7c15ull)));
+                    st.job_imgs = req_imgs;
+                    st.pending_img_spans.clear();
+                    st.snap_points.clear();
+                    st.sp_idx = 0;
+                    st.image_feats.reset();
 
-                // Check longest prefix match in active slot history or Host-RAM snapshot cache
-                const auto& pr = st.job->prompt;
-                size_t best_snap = SIZE_MAX, best_len = 0;
-                for (size_t i = 0; i < m5_snaps.size(); ++i) {
-                    const auto& sn = m5_snaps[i];
-                    if (sn.tokens.size() < pr.size() && sn.tokens.size() > best_len &&
-                        std::equal(sn.tokens.begin(), sn.tokens.end(), pr.begin())) {
-                        best_snap = i;
-                        best_len = sn.tokens.size();
+                    // Longest prefix match: Host-RAM snapshots + live HBM slot history (image-aware, collision-free)
+                    const auto& pr = st.job->prompt;
+                    const size_t live_len = live_match_len(s, pr, req_imgs);
+                    size_t best_snap = SIZE_MAX, best_len = 0;
+                    if (m5_snap_budget > 0) {
+                        for (size_t i = 0; i < m5_snaps.size(); ++i) {
+                            const auto& sn = m5_snaps[i];
+                            const size_t L = sn.tokens.size();
+                            if (L > pr.size() || L <= best_len) continue;
+                            if (L == pr.size() && sn.last_logits.empty()) continue;
+                            if (cuts_any_image(req_imgs, L)) continue;
+                            if (!std::equal(sn.tokens.begin(), sn.tokens.end(), pr.begin())) continue;
+                            if (sn.imgs != imgs_in_prefix(req_imgs, L)) continue;
+                            best_snap = i;
+                            best_len = L;
+                        }
                     }
+                    if (m5_snap_budget > 0 && live_len > 0 && live_len >= best_len) {
+                        // Genuine Live In-HBM reuse: keep the slot's KV/GDP/MTP state as-is and
+                        // continue prefill from token live_len. No reset(), no load_state_host().
+                        m5->select_slot(s);
+                        reserve_kv(s, uint32_t(pr.size() + 64u));
+                        st.at = live_len;
+                        st.r.reused_tokens = uint32_t(live_len);
+                        ink_snap_hits.fetch_add(1, std::memory_order_relaxed);
+                        ink_snap_restored_tokens.fetch_add(live_len, std::memory_order_relaxed);
+                        m5_live_hbm_hits.fetch_add(1, std::memory_order_relaxed);
+                    } else if (best_snap != SIZE_MAX) {
+                        m5->select_slot(s);
+                        auto& sn = m5_snaps[best_snap];
+                        sn.used = ++m5_snap_tick;
+                        reserve_kv(s, uint32_t(pr.size() + 64u));
+                        if (best_len == pr.size()) {
+                            // Exact prompt match: restore KV/GDP/MTP + last logits; zero encodes, zero LLM prefill!
+                            m5->load_state_host(sn.buf.get(), uint32_t(best_len));
+                            st.at = best_len;
+                            st.r.reused_tokens = uint32_t(best_len);
+                            st.history = pr;
+                            st.history_imgs = req_imgs;
+                            ink_snap_hits.fetch_add(1, std::memory_order_relaxed);
+                            ink_snap_restored_tokens.fetch_add(best_len, std::memory_order_relaxed);
+                            const int32_t first = sample_logits(sn.last_logits, st.job->sp, st.rng);
+                            st.t1 = clk::now();
+                            st.r.prompt_ms = std::chrono::duration<double, std::milli>(st.t1 - st.t0).count();
+                            st.pending_tok = first;
+                            st.phase = M5Slot::Decode;
+                            if (!m5_emit(s, first) || m5->position() + 1 >= opt.max_model_len) m5_finish_slot(s);
+                            continue;
+                        }
+                        m5->load_state_host(sn.buf.get(), uint32_t(best_len));
+                        st.at = best_len;
+                        st.r.reused_tokens = uint32_t(best_len);
+                        st.history.assign(pr.begin(), pr.begin() + long(best_len));
+                        st.history_imgs = imgs_in_prefix(req_imgs, best_len);
+                        ink_snap_hits.fetch_add(1, std::memory_order_relaxed);
+                        ink_snap_restored_tokens.fetch_add(best_len, std::memory_order_relaxed);
+                    } else {
+                        m5->select_slot(s);
+                        m5->reset();
+                        st.history.clear();
+                        st.history_imgs.clear();
+                        if (m5_snap_budget > 0) ink_snap_misses.fetch_add(1, std::memory_order_relaxed);
+                    }
+
+                    // Partial hit or miss: encode or upload ONLY the uncached images (tok_start >= st.at)
+                    if (m5_vision) {
+                        const uint32_t out_hidden_v = m5_vision->out_hidden();
+                        auto img_nfeats = [](const VisionImage& im) -> uint32_t {
+                            const uint32_t r = im.rows_tok ? im.rows_tok : (im.grid_h / 2u);
+                            const uint32_t c = im.cols_tok ? im.cols_tok : (im.grid_w / 2u);
+                            return r * c;
+                        };
+                        uint64_t total_bytes = 0;
+                        uint32_t n_uncached = 0;
+                        for (size_t k = 0; k < req_imgs.size(); ++k) {
+                            if (req_imgs[k].tok_start >= st.at) {
+                                total_bytes += uint64_t(img_nfeats(st.job->images[k])) * out_hidden_v * 2ull;
+                                ++n_uncached;
+                            }
+                        }
+                        if (n_uncached > 0) {
+                            st.image_feats = std::make_unique<DeviceBuffer>(*dev, total_bytes);
+                            uint64_t off = 0;
+                            for (size_t k = 0; k < req_imgs.size(); ++k) {
+                                if (req_imgs[k].tok_start < st.at) continue;
+                                const auto& im = st.job->images[k];
+                                const uint32_t rows_tok = im.rows_tok ? im.rows_tok : (im.grid_h / 2u);
+                                const uint32_t cols_tok = im.cols_tok ? im.cols_tok : (im.grid_w / 2u);
+                                const uint32_t n_feats = img_nfeats(im);
+                                const uint64_t img_bytes = uint64_t(n_feats) * out_hidden_v * 2ull;
+                                M5VisionFeatKey fk;
+                                fk.hash = req_imgs[k].hash;
+                                fk.rows_tok = rows_tok;
+                                fk.cols_tok = cols_tok;
+                                fk.out_hidden = out_hidden_v;
+                                const std::vector<uint8_t>* cached = m5_vf_cache.lookup(fk);
+                                if (cached && cached->size() == img_bytes) {
+                                    upload_vf_to_device(cached->data(), *st.image_feats, off, img_bytes);
+                                } else {
+                                    PixtralImage pi;
+                                    pi.resized_w = im.resized_w;
+                                    pi.resized_h = im.resized_h;
+                                    pi.grid_h = im.grid_h;
+                                    pi.grid_w = im.grid_w;
+                                    pi.rows_tok = im.rows_tok;
+                                    pi.cols_tok = im.cols_tok;
+                                    pi.patches = im.patches;
+                                    m5_vision->encode_device(pi, *st.image_feats, off);
+                                    m5->invalidate_sram();
+                                    m5_vision_encodes.fetch_add(1, std::memory_order_relaxed);
+                                    if (m5_vf_cache.enabled() && img_bytes <= m5_vf_cache.budget_bytes()) {
+                                        std::vector<uint8_t> blob;
+                                        download_vf_from_device(*st.image_feats, off, img_bytes, blob);
+                                        m5_vf_cache.insert(fk, std::move(blob));
+                                    }
+                                }
+                                st.pending_img_spans.push_back(M5ImageSpan{
+                                    st.image_feats.get(), off, req_imgs[k].tok_start,
+                                    req_imgs[k].tok_len, n_feats, cols_tok});
+                                off += img_bytes;
+                            }
+                        }
+                        m5_vf_hits.store(m5_vf_cache.hits(), std::memory_order_relaxed);
+                        m5_vf_misses.store(m5_vf_cache.misses(), std::memory_order_relaxed);
+                        m5_vf_entries.store(m5_vf_cache.entries(), std::memory_order_relaxed);
+                        m5_vf_used_bytes.store(m5_vf_cache.used_bytes(), std::memory_order_relaxed);
+                        m5_vf_budget_live.store(m5_vf_cache.budget_bytes(), std::memory_order_relaxed);
+                    }
+
+                    st.snap_points = compute_m5_snap_points(req_imgs, st.at, pr.size(), 4096u);
+                    st.phase = M5Slot::Prefill;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[g2e] mistral5 slot %u admission error: %s\n", s, e.what());
+                    m5_finish_slot(s, e.what());
+                    continue;
                 }
-                m5->select_slot(s);
-                if (best_snap != SIZE_MAX) {
-                    auto& sn = m5_snaps[best_snap];
-                    sn.used = ++m5_snap_tick;
-                    reserve_kv(s, uint32_t(pr.size() + 64u));
-                    m5->load_state_host(sn.buf.get(), uint32_t(best_len));
-                    st.at = best_len;
-                    st.r.reused_tokens = uint32_t(best_len);
-                    st.history.assign(pr.begin(), pr.begin() + long(best_len));
-                    ink_snap_hits.fetch_add(1, std::memory_order_relaxed);
-                    ink_snap_restored_tokens.fetch_add(best_len, std::memory_order_relaxed);
-                } else {
-                    m5->reset();
-                    st.history.clear();
-                    if (m5_snap_budget > 0) ink_snap_misses.fetch_add(1, std::memory_order_relaxed);
-                }
-                st.phase = M5Slot::Prefill;
             }
 
             uint32_t n_act = 0, n_pf = 0, n_dec = 0;
@@ -666,15 +1301,32 @@ private:
                     m5->select_slot(s);
                     const auto& pr = st.job->prompt;
                     const size_t step_lim = (n_dec == 0) ? 4096u : 512u;
-                    const size_t n = std::min(pr.size() - st.at, step_lim);
+                    while (st.sp_idx < st.snap_points.size() && st.snap_points[st.sp_idx] <= st.at) ++st.sp_idx;
+                    size_t n = std::min(pr.size() - st.at, step_lim);
+                    if (st.sp_idx < st.snap_points.size())
+                        n = std::min(n, st.snap_points[st.sp_idx] - st.at);
                     const bool last = (st.at + n == pr.size());
                     reserve_kv(s, uint32_t(pr.size() + 64u));
+                    struct ImgSpanGuard {
+                        Mistral5* m;
+                        ~ImgSpanGuard() { if (m) m->clear_image_spans(); }
+                    };
+                    if (!st.pending_img_spans.empty()) m5->set_image_spans(st.pending_img_spans);
+                    ImgSpanGuard span_guard{m5.get()};
                     auto lg = m5->forward(std::span<const int32_t>(pr.data() + st.at, n), last);
                     st.history.insert(st.history.end(), pr.begin() + long(st.at), pr.begin() + long(st.at + n));
                     st.at += n;
+                    st.history_imgs = imgs_in_prefix(st.job_imgs, st.at);
                     live_prefill_tokens.fetch_add(n, std::memory_order_relaxed);
+                    if (!last && st.sp_idx < st.snap_points.size() && st.at == st.snap_points[st.sp_idx]) {
+                        m5_snapshot(s, pr, st.at, st.history_imgs, nullptr, M5SnapKind::ImageBoundary);
+                        ++st.sp_idx;
+                    }
                     if (last) {
-                        m5_snapshot(s, pr, pr.size(), &lg);
+                        m5->clear_image_spans();
+                        st.image_feats.reset();
+                        m5_snapshot(s, pr, pr.size(), st.job_imgs, &lg, M5SnapKind::PromptEnd);
+                        st.pending_img_spans.clear();
                         const int32_t first = sample_logits(lg, st.job->sp, st.rng);
                         st.t1 = clk::now();
                         st.r.prompt_ms = std::chrono::duration<double, std::milli>(st.t1 - st.t0).count();

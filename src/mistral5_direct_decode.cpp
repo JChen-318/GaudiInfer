@@ -1184,7 +1184,8 @@ void Mistral5Direct::run_decode(std::span<const int32_t> tokens,
                                 bool want_logits,
                                 std::vector<float>* logits_out,
                                 int32_t* argmax_out,
-                                M5TopKPart* topk_out) {
+                                M5TopKPart* topk_out,
+                                std::span<const M5DirectImgInject> img_inj) {
     const uint32_t T = uint32_t(tokens.size());
     if (!decode_ready_ || (T != 1 && T != 4))
         throw std::logic_error("m5_direct_dec: unsupported T or not initialized");
@@ -1214,10 +1215,17 @@ void Mistral5Direct::run_decode(std::span<const int32_t> tokens,
     };
     rt_->pdma_h2d_scatter_sync(h2d);
 
-    // Assemble the 42-plan chain: Embed -> 40 Blocks -> Head
+    // Assemble the 42-plan chain: Embed -> 40 Blocks -> Head.
+    // With img_inj: Embed -> BF16 image injection -> 40 Blocks + Head (two chained runs).
     std::vector<DirectPlan*> chain;
     chain.reserve(mv_.blocks.size() + 2);
-    chain.push_back(&get_dec_embed(T));
+    if (img_inj.empty()) {
+        chain.push_back(&get_dec_embed(T));
+    } else {
+        DirectPlan* pe = &get_dec_embed(T);
+        rt_->run_chain(std::span<DirectPlan* const>(&pe, 1));
+        run_img_inject(img_inj, ds_.streams[0]);
+    }
 
     int cur_side = 0;
     for (uint32_t b = 0; b < mv_.blocks.size(); ++b) {
@@ -1243,7 +1251,7 @@ void Mistral5Direct::run_decode(std::span<const int32_t> tokens,
     // Execute ALL 42 plans back-to-back in ONE hardware-chained run_chain!
     static const bool dec_prof = (std::getenv("G2E_M5_DEC_PROF") && std::string(std::getenv("G2E_M5_DEC_PROF")) == "1");
     static bool dec_probed_t[5] = {};
-    if (dec_prof && !dec_probed_t[T]) {
+    if (dec_prof && img_inj.empty() && !dec_probed_t[T]) {
         dec_probed_t[T] = true;
         auto time1 = [&](DirectPlan* pl) {
             DirectPlan* a[1] = {pl};

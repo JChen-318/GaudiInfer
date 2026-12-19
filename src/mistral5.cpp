@@ -811,8 +811,14 @@ uint32_t Mistral5::kv_bucket(uint32_t avail) const {
     return b;
 }
 
+void Mistral5::invalidate_sram() {
+    synapse_dirty_ = true;
+    if (direct_) direct_->invalidate_sram();
+}
+
 void Mistral5::enqueue(Recipe& r, const std::vector<Binding>& all) {
     synapse_dirty_ = true;
+    if (direct_) direct_->invalidate_sram();
     r.enqueue(stream_, all);
 }
 
@@ -1801,6 +1807,55 @@ void Mistral5::run_chunk(std::span<const int32_t> tokens, bool want_logits,
     const uint32_t Sb = kv_bucket(avail);
     if (std::max(avail, Sb) > cap_) set_capacity(std::max(avail, Sb));
 
+    // Build image injection groups for this chunk's positions [pos_, pos_ + T) when spans are registered.
+    // Text-only path: img_spans_ is empty -> zero work and zero allocation.
+    std::vector<M5DirectImgInject> img_inj;
+    std::vector<std::pair<uint64_t, const DeviceBuffer*>> img_feats_buf;
+    if (!img_spans_.empty() && !save_snaps) {
+        const uint64_t row_bytes = uint64_t(cfg_.hidden) * 2ull;
+        for (const auto& sp : img_spans_) {
+            if (!sp.feats || sp.cols_tok == 0 || sp.tok_len == 0 || sp.n_feats == 0) continue;
+            if (pos_ >= sp.tok_start + sp.tok_len || pos_ + T <= sp.tok_start) continue;
+            const uint32_t stride = sp.cols_tok + 1u;
+            const uint64_t base = sp.feats->address();
+            const bool aligned = (sp.byte_offset % row_bytes) == 0;
+            const uint64_t feats_addr = aligned ? base : (base + sp.byte_offset);
+            const uint32_t base_row = aligned ? uint32_t(sp.byte_offset / row_bytes) : 0u;
+            size_t gi = img_inj.size();
+            if (aligned) {
+                for (size_t i = 0; i < img_inj.size(); ++i) {
+                    if (img_inj[i].feats_addr == feats_addr) { gi = i; break; }
+                }
+            }
+            if (gi == img_inj.size()) {
+                img_inj.push_back(M5DirectImgInject{});
+                img_inj.back().feats_addr = feats_addr;
+                img_feats_buf.emplace_back(feats_addr, sp.feats);
+                gi = img_inj.size() - 1;
+            }
+            auto& grp = img_inj[gi];
+            const uint32_t a0 = std::max(pos_, sp.tok_start);
+            const uint32_t a1 = std::min(pos_ + T, sp.tok_start + sp.tok_len);
+            for (uint32_t abs = a0; abs < a1; ++abs) {
+                const uint32_t rel = abs - sp.tok_start;
+                const uint32_t r = rel / stride;
+                const uint32_t c = rel % stride;
+                if (c >= sp.cols_tok) continue;
+                const uint32_t t = abs - pos_;
+                if (tokens[t] != cfg_.image_token_id)
+                    throw std::runtime_error("Mistral5: image span token mismatch at position " + std::to_string(abs));
+                const uint32_t feat_row = r * sp.cols_tok + c;
+                if (feat_row >= sp.n_feats)
+                    throw std::runtime_error("Mistral5: image span feature row out of range at position " + std::to_string(abs));
+                grp.src_rows.push_back(int32_t(base_row + feat_row));
+                grp.dst_rows.push_back(int32_t(t));
+            }
+        }
+        img_inj.erase(std::remove_if(img_inj.begin(), img_inj.end(),
+                                     [](const M5DirectImgInject& g) { return g.src_rows.empty(); }),
+                      img_inj.end());
+    }
+
     // Fast path 1: 100% Zero-Synapse Direct-SCAL Prefill (T in {16,32,64,128,256,512,1024,2048,4096}, 0..1M context!)
     const bool is_direct_pf = !save_snaps && !all_logits && !topk_out && !dump_ && avail <= 1048576u &&
                               direct_ && direct_->prefill_ready() &&
@@ -1854,7 +1909,8 @@ void Mistral5::run_chunk(std::span<const int32_t> tokens, bool want_logits,
             stream_.synchronize();
             synapse_dirty_ = false;
         }
-        direct_->run_prefill(tokens, st, want_logits, logits, argmax_out);
+        if (direct_) direct_->restore_sram_constants();
+        direct_->run_prefill(tokens, st, want_logits, logits, argmax_out, img_inj);
 
         const uint32_t old_pos = pos_;
         state_side_ = next_st;
@@ -1922,6 +1978,7 @@ void Mistral5::run_chunk(std::span<const int32_t> tokens, bool want_logits,
             stream_.synchronize();
             synapse_dirty_ = false;
         }
+        if (direct_) direct_->restore_sram_constants();
         int32_t tok_pad[4] = {};
         for (uint32_t i = 0; i < T_run; ++i) tok_pad[i] = tokens[std::min(i, T - 1u)];
         const std::span<const int32_t> tok_sp(tok_pad, T_run);
@@ -1930,7 +1987,7 @@ void Mistral5::run_chunk(std::span<const int32_t> tokens, bool want_logits,
         M5TopKPart tk_tmp[4]{};
         int32_t* am_dst = argmax_out ? ((T_run > 1 && (!all_logits || pad_spec4)) ? am_tmp : argmax_out) : nullptr;
         M5TopKPart* tk_dst = topk_out ? (pad_spec4 ? tk_tmp : topk_out) : nullptr;
-        direct_->run_decode(tok_sp, st, want_logits, logits, am_dst, tk_dst);
+        direct_->run_decode(tok_sp, st, want_logits, logits, am_dst, tk_dst, img_inj);
         if (pad_spec4) {
             if (argmax_out) {
                 for (uint32_t i = 0; i < T; ++i) argmax_out[i] = am_tmp[i];
@@ -1982,6 +2039,34 @@ void Mistral5::run_chunk(std::span<const int32_t> tokens, bool want_logits,
         w_.bind("embed.weight", "embed.weight"),
         {"streams_out", &streams_[0], 0},
     });
+
+    // 1b. Wide-residual BF16 image feature injection right after Embed (all 3 streams).
+    if (!img_inj.empty()) {
+        if (direct_ && direct_->ready()) {
+            stream_.synchronize();
+            synapse_dirty_ = false;
+            direct_->restore_sram_constants();
+            direct_->run_img_inject(img_inj, streams_[0].address());
+        } else {
+            const uint64_t H = cfg_.hidden;
+            const uint64_t sw = cfg_.streams_width();
+            for (const auto& g : img_inj) {
+                const DeviceBuffer* fb = nullptr;
+                for (const auto& e : img_feats_buf) {
+                    if (e.first == g.feats_addr) { fb = e.second; break; }
+                }
+                if (!fb) continue;
+                const uint64_t key_off = g.feats_addr - fb->address();
+                for (size_t k = 0; k < g.src_rows.size(); ++k) {
+                    const uint64_t src_off = key_off + uint64_t(g.src_rows[k]) * H * 2ull;
+                    const uint64_t dst_off = uint64_t(g.dst_rows[k]) * sw * 2ull;
+                    stream_.copy(*fb, src_off, streams_[0], dst_off,             H * 2ull);
+                    stream_.copy(*fb, src_off, streams_[0], dst_off + H * 2ull,   H * 2ull);
+                    stream_.copy(*fb, src_off, streams_[0], dst_off + 2ull * H * 2ull, H * 2ull);
+                }
+            }
+        }
+    }
 
     int cur_s = 0;
     const int next_st = state_side_ ^ 1;
@@ -2141,6 +2226,7 @@ void Mistral5::run_chunk(std::span<const int32_t> tokens, bool want_logits,
         if (split_moe) {
             // 1. Shortcut router + latent down_proj were already fused into gdp_block_recipe / mqa_pre_recipe!
             stream_.synchronize();
+            if (direct_) direct_->restore_sram_constants();
 
             // 2. Direct Rolling-SRAM Exact BF16 MXFP4 MoE (48 MiB SRAM ping-pong + 432 TFLOPS Dual-MME!)
             direct_->run_prefill_moe(
@@ -2267,6 +2353,7 @@ void Mistral5::run_mtp_step(std::span<const int32_t> tokens, const DeviceBuffer&
             stream_.synchronize();
             synapse_dirty_ = false;
         }
+        if (direct_) direct_->restore_sram_constants();
         direct_->run_mtp_step(tokens[0], mtp_pos, cap_,
                               mtp_k_cache_.address(), mtp_v_cache_.address(), mtp_ik_cache_.address(),
                               h_in.address() + h_off, h_out.address(), logits_dev_.address(), argmax_out,
@@ -2347,6 +2434,7 @@ void Mistral5::run_mtp_step(std::span<const int32_t> tokens, const DeviceBuffer&
         bind_lin(mpre_bs, "MTP.L0.moe.down", "MTP.L0.moe.down");
         enqueue(mtp_moe_pre_recipe(T), mpre_bs);
         stream_.synchronize();
+        if (direct_) direct_->restore_sram_constants();
         const uint64_t arena = w_.arena().address();
         direct_->run_prefill_moe(
             T, pf_lat_buf_.address(), pf_idx_buf_.address(), pf_rw_buf_.address(),
@@ -2440,6 +2528,7 @@ void Mistral5::sync_mtp_after_prefill(std::span<const int32_t> chunk_tokens, uin
                 stream_.synchronize();
                 synapse_dirty_ = false;
             }
+            if (direct_) direct_->restore_sram_constants();
             direct_->run_mtp_kv_sync(mt_tok, mt_row, h_final_dev_.address(), cap_,
                                      mtp_k_cache_.address(), mtp_v_cache_.address(), mtp_ik_cache_.address(),
                                      fp8_ik_ ? mtp_ik_scale_.address() : 0ull);
@@ -2648,6 +2737,7 @@ std::vector<int32_t> Mistral5::mtp_verify_greedy(int32_t cur_tok, uint32_t depth
         stream_.synchronize();
         synapse_dirty_ = false;
     }
+    if (direct_) direct_->restore_sram_constants();
     last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return emitted;
 }
@@ -2741,6 +2831,7 @@ void Mistral5::run_decode_batch_impl(std::span<const uint32_t> slots,
         stream_.synchronize();
         synapse_dirty_ = false;
     }
+    if (direct_) direct_->restore_sram_constants();
 
     // 2. Sync active_slot_ into seqs_[active_slot_] so all slots live uniformly in seqs_[]
     struct ScopedSeqSync {
@@ -2876,6 +2967,7 @@ std::vector<std::vector<int32_t>> Mistral5::mtp_draft_batch(std::span<const uint
         stream_.synchronize();
         synapse_dirty_ = false;
     }
+    if (direct_) direct_->restore_sram_constants();
 
     struct ScopedSeqSync {
         Mistral5& m;
