@@ -479,8 +479,9 @@ This builds the isolated per-model engine libraries, per-model custom TPC kernel
 Convert the checkpoints into `.g2w` weight packs once:
 
 ```bash
-# NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano MXFP4 MoE, 1M context, built-in MTP-3)
-python3 tools/convert_mistral5.py       /models/NemoChonk-Nano-95B-A7B-Preview  packs/nemochonk-nano-95b.g2w
+# NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano MXFP4 MoE, 1M context, built-in MTP-3) + Vision
+python3 tools/convert_mistral5.py        /models/NemoChonk-Nano-95B-A7B-Preview  packs/nemochonk-nano-95b.g2w
+python3 tools/convert_mistral5_vision.py /models/NemoChonk-Nano-95B-A7B-Preview  packs/nemochonk-nano-95b-vision.g2w
 
 # Qwen4-35B-A3B-FP8 (40L MoE, 1M context) + DFlash2 + Vision
 python3 tools/convert_qwen4_moe.py      /models/Qwen4-35B-A3B-FP8          packs/qwen4-35b-a3b-fp8.g2w
@@ -507,10 +508,11 @@ Keeping the packs on a RAM disk (for example `/dev/shm`) brings server start-up 
 ## Run
 
 ```bash
-# NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano MXFP4, 0-Synapse Direct-SCAL, 1M context, built-in MTP-3)
+# NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano MXFP4, 0-Synapse Direct-SCAL, 1M context, built-in MTP-3 + optional Vision)
 sudo ./build/g2e_mistral5_server \
     --model-dir    /models/NemoChonk-Nano-95B-A7B-Preview \
     --target-pack  packs/nemochonk-nano-95b.g2w \
+    --vision-pack  packs/nemochonk-nano-95b-vision.g2w \
     --served-model-name mistral5-nano-95b \
     --port 8000 --max-model-len 1048576 --slots 8 \
     --spec-mode auto --mtp-k 3 --reasoning-parser mistral

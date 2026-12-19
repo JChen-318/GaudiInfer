@@ -26,9 +26,19 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace g2e {
+
+struct M5ImageSpan {
+    const DeviceBuffer* feats = nullptr;  // BF16 [n_feats, H=3072] (or packed buffer)
+    uint64_t byte_offset = 0;             // byte offset of image row 0 inside *feats
+    uint32_t tok_start = 0;               // prompt token start index of this image
+    uint32_t tok_len = 0;                 // total expanded tokens (IMG + IMG_BREAK + IMG_END)
+    uint32_t n_feats = 0;                 // number of IMG(10) feature rows (= rows_tok * cols_tok)
+    uint32_t cols_tok = 0;                // IMG tokens per row before IMG_BREAK/IMG_END
+};
 
 enum class M5MixerKind : uint8_t { GDP, SparseMQA };
 enum class M5FfnKind   : uint8_t { None, Dense, MoE };
@@ -125,6 +135,11 @@ public:
     uint64_t kv_total() const;
     uint32_t slot_position(uint32_t slot) const;
     uint32_t slot_capacity(uint32_t slot) const;
+
+    // BF16 image feature injection spans (IMPROMPT Pixtral expanded tokens) and SRAM constant safety
+    void set_image_spans(std::vector<M5ImageSpan> spans) { img_spans_ = std::move(spans); }
+    void clear_image_spans() { img_spans_.clear(); }
+    void invalidate_sram();
 
     // Forward tokens (splits into supported chunk sizes); returns F32 [vocab] logits of last token when want_logits.
     std::vector<float> forward(std::span<const int32_t> tokens, bool want_logits = true);
@@ -288,6 +303,7 @@ private:
     bool has_last_h_ = false;
     bool synapse_dirty_ = false;
     uint32_t mtp_pos_ = 0;
+    std::vector<M5ImageSpan> img_spans_;
 
     // Contiguous multi-slot GDP & MTP hidden pools (compatible with B=1 contiguous AND B=2..8 strided!)
     DeviceBuffer gdp_ssm_pool_;       // F32  [max_slots_, 2, n_gdp_, 24, 64, 128]

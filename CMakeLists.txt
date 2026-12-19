@@ -108,6 +108,10 @@ add_library(g2e_qwen21 STATIC
 g2e_configure_module(g2e_qwen21)
 target_link_libraries(g2e_qwen21 PUBLIC g2e_base g2e_media_text)
 
+add_library(g2e_nemochonk_vision STATIC src/nemochonk_vision.cpp)
+g2e_configure_module(g2e_nemochonk_vision)
+target_link_libraries(g2e_nemochonk_vision PUBLIC g2e_base)
+
 add_library(g2e_mistral5 STATIC
     src/mistral5.cpp
     src/mistral5_direct.cpp
@@ -115,7 +119,7 @@ add_library(g2e_mistral5 STATIC
     src/mistral5_direct_batch.cpp
     src/mistral5_direct_prefill.cpp)
 g2e_configure_module(g2e_mistral5)
-target_link_libraries(g2e_mistral5 PUBLIC g2e_base)
+target_link_libraries(g2e_mistral5 PUBLIC g2e_base g2e_nemochonk_vision)
 
 # Backwards-compatible umbrella target for unit tests and tools.
 add_library(g2e_core INTERFACE)
@@ -237,3 +241,9 @@ target_link_libraries(inkling_vision_test PRIVATE g2e_core)
 
 add_executable(ink_kernel_test apps/ink_kernel_test.cpp)
 target_link_libraries(ink_kernel_test PRIVATE g2e_core)
+
+# ---- NemoChonk Nano Pixtral vision parity test ----
+add_executable(nemochonk_vision_test apps/nemochonk_vision_test.cpp)
+target_link_libraries(nemochonk_vision_test PRIVATE g2e_nemochonk_vision)
+target_include_directories(nemochonk_vision_test PRIVATE third_party)
+target_compile_options(nemochonk_vision_test PRIVATE -Wall -Wextra)

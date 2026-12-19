@@ -1570,7 +1570,8 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
                                  const M5DirectStateView& st,
                                  bool want_logits,
                                  std::vector<float>* logits_out,
-                                 int32_t* argmax_out) {
+                                 int32_t* argmax_out,
+                                 std::span<const M5DirectImgInject> img_inj) {
     if (!prefill_ready_) throw std::logic_error("m5_direct_pf: not initialized");
     const uint32_t T = uint32_t(tokens.size());
     if (!valid_pf_T(T)) throw std::invalid_argument("m5_direct_pf: unsupported T=" + std::to_string(T));
@@ -1611,6 +1612,7 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
         DirectPlan* pe = &get_pf_embed(T);
         rt_->run_chain(std::span<DirectPlan* const>(&pe, 1));
     }
+    if (!img_inj.empty()) run_img_inject(img_inj, pfh_.streams[0]);
 
     for (uint32_t b = 0; b < uint32_t(mv_.blocks.size()); ++b) {
         const auto& bv = mv_.blocks[b];

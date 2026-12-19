@@ -5,6 +5,7 @@
 #include "g2e/runtime.hpp"
 #include "g2e/weights.hpp"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -16,9 +17,13 @@ namespace g2e {
 // One image after the processor: patches in the processor's order (2x2 merge blocks row-major, each block's
 // patches row-major), each patch [3, temporal 2, P, P] flattened.
 struct VisionImage {
-    uint32_t grid_h = 0, grid_w = 0;   // in patches (multiples of the merge size)
-    std::vector<float> patches;        // [grid_h * grid_w, 3 * 2 * P * P]
-    uint32_t tokens() const { return grid_h * grid_w / 4; }
+    uint32_t grid_h = 0, grid_w = 0;        // in patches (multiples of the merge size)
+    std::vector<float> patches;             // [grid_h * grid_w, 3 * 2 * P * P] (or Pixtral normalized CHW floats)
+    uint32_t resized_h = 0, resized_w = 0;  // optional resized pixel dims (Pixtral)
+    uint32_t rows_tok = 0, cols_tok = 0;    // optional merged token grid (Pixtral)
+    std::array<uint8_t, 32> content_hash{}; // optional SHA-256 content hash (Vision Prefix Cache)
+    bool has_content_hash = false;
+    uint32_t tokens() const { return (rows_tok && cols_tok) ? (rows_tok * cols_tok) : (grid_h * grid_w / 4); }
 };
 
 // Image processor (Qwen2VLImageProcessor): smart resize to multiples of patch*merge within [min_pixels,

@@ -103,6 +103,12 @@ struct M5DirectStateView {
     uint64_t logits_dst = 0;   // HBM destination [T, 262144] F32
 };
 
+struct M5DirectImgInject {
+    uint64_t feats_addr = 0;
+    std::vector<int32_t> src_rows;
+    std::vector<int32_t> dst_rows;
+};
+
 struct M5BatchSlotSpec {
     int32_t slot_id = -1;      // physical slot index in [0..max_slots-1]
     int32_t in_side = 0;       // current GDP ping-pong side (0 or 1)
@@ -195,7 +201,8 @@ public:
                     bool want_logits,
                     std::vector<float>* logits_out,
                     int32_t* argmax_out,
-                    M5TopKPart* topk_out = nullptr);
+                    M5TopKPart* topk_out = nullptr,
+                    std::span<const M5DirectImgInject> img_inj = {});
 
     // Multi-slot batched Decode / MTP-3 Verify (B=1..8 slots, K_slot in {1,4}, T_pad in {4,8,16,32}, all activations in ~20.6 MiB SRAM!).
     void run_decode_batch(std::span<const int32_t> tokens,
@@ -236,7 +243,8 @@ public:
                      const M5DirectStateView& st,
                      bool want_logits,
                      std::vector<float>* logits_out,
-                     int32_t* argmax_out);
+                     int32_t* argmax_out,
+                     std::span<const M5DirectImgInject> img_inj = {});
 
     // 100% Zero-Synapse Direct-SCAL Prefill MTP KV cache sync (T in {16..4096}, rows[T-1]=-1).
     void run_mtp_kv_sync(std::span<const int32_t> tokens,
@@ -244,6 +252,12 @@ public:
                          uint64_t h_in_addr,
                          uint32_t cap,
                          uint64_t kc, uint64_t vc, uint64_t ikc, uint64_t iks = 0);
+
+    // BF16 image feature injection across all 3 wide-residual streams (lazy plan, zero text-only overhead).
+    void run_img_inject(std::span<const M5DirectImgInject> groups, uint64_t streams_addr);
+    // Synapse graphs can overwrite on-chip SRAM including s_nop_neg1_; re-upload when needed.
+    void invalidate_sram();
+    void restore_sram_constants();
 
     double last_ms() const { return last_ms_; }
 
@@ -309,6 +323,9 @@ private:
     float clamp_scale_ = 16.0f;
     float rms_eps_ = 1e-5f;
     double last_ms_ = 0.0;
+    bool sram_const_dirty_ = false;
+    DeviceBuffer img_idx_buf_;  // lazily allocated I32 [8192] (src_rows [4096], dst_rows [4096])
+    std::unique_ptr<DirectPlan> img_inject_plan_;
 
     std::unique_ptr<DirectRuntime> rt_;
     std::unique_ptr<DirectDynMmeSet> dyn_;

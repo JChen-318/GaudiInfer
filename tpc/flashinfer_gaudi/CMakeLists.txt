@@ -214,6 +214,7 @@ foreach(KERNEL
         m5_idx_score_off_f8_gaudi2
         m5_idx_score_off_gaudi2
         m5_idx_topk2048_gaudi2
+        m5_img_inject_wide_gaudi2
         m5_iq_quant_f8_gaudi2
         m5_kv_commit_gaudi2
         m5_layernorm_gaudi2
@@ -901,6 +902,7 @@ g2e_add_tpc_module(g2e_tpc_mistral5 G2E_TPC_MOD_MISTRAL5
         m5_pf_clamped_relu2_gaudi2
         m5_pf_combine_norm_gaudi2
         m5_embed_wide_gaudi2
+        m5_img_inject_wide_gaudi2
         m5_fp8_rescale_bf16_gaudi2
         m5_fp8_wide_write_gaudi2
         m5_mqa_softmax_gaudi2

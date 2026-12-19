@@ -419,6 +419,8 @@ uint64_t job_image_salt(const Job& job) {
         uint64_t hh = 0x9e3779b97f4a7c15ull ^ (uint64_t(im.grid_h) << 32 | im.grid_w);
         const auto* wds = reinterpret_cast<const uint32_t*>(im.patches.data());
         for (size_t i = 0; i < im.patches.size(); ++i) hh = (hh ^ wds[i]) * 0x100000001b3ull;
+        if (im.has_content_hash)
+            for (uint8_t b : im.content_hash) hh = (hh ^ uint64_t(b)) * 0x100000001b3ull;
         salt = (salt ^ hh) * 0xff51afd7ed558ccdull;
     }
     return salt;
@@ -602,6 +604,7 @@ TextResult run_request(ServerBackend& S, const std::vector<int32_t>& prompt, con
                        const std::vector<std::string>& stops, bool skip_special, bool include_stop,
                        const std::function<bool(const std::string&, uint32_t)>& on_text,
                        const std::vector<VisionImage>& images = {},
+                       const std::vector<JobImageSpan>& image_spans = {},
                        const std::function<bool()>& on_keepalive = {}) {
     TextResult out;
     Detokenizer detok(*S.tok, skip_special);
@@ -631,6 +634,7 @@ TextResult run_request(ServerBackend& S, const std::vector<int32_t>& prompt, con
     job->prompt = prompt;
     job->sp = sp;
     job->images = images;
+    job->image_spans = image_spans;
     S.submit(job);
     bool cancelled = false;
     while (true) {
@@ -844,6 +848,7 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
         ojson m = {{"id", opt.served_name}, {"object", "model"}, {"created", S.started}, {"owned_by", "g2e"},
                    {"root", opt.model_dir}, {"parent", nullptr}, {"max_model_len", opt.max_model_len},
                    {"context_length", opt.max_model_len},
+                   {"capabilities", {{"vision", S.has_vision()}}},
                    {"permission", ojson::array({perm})}};
         res.set_content(ojson({{"object", "list"}, {"data", ojson::array({m})}}).dump(), "application/json");
     });
@@ -858,6 +863,7 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
             const bool reasoning = chat && (S.opt.reasoning_parser == "qwen3" || S.opt.reasoning_parser == "mistral" || inkling || is_mistral);
             std::vector<int32_t> prompt;
             std::vector<VisionImage> images;
+            std::vector<JobImageSpan> image_spans;
             ojson tools = nullptr;
             bool thinking = true;
             if (chat) {
@@ -866,20 +872,9 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
                 if (vars.contains("enable_thinking") && vars["enable_thinking"].is_boolean()) thinking = vars["enable_thinking"];
                 const std::string tool_choice = req.contains("tool_choice") && req["tool_choice"].is_string() ? req["tool_choice"].get<std::string>() : "auto";
                 if (vars.contains("tools") && tool_choice != "none") tools = vars["tools"];
-                prompt = S.tok->encode(S.render_chat(vars));
-                if (!urls.empty()) {
-                    for (const auto& u : urls) images.push_back(load_image_url(S, u));
-                    std::vector<int32_t> expanded;
-                    size_t k = 0;
-                    for (int32_t t : prompt) {
-                        if (t == S.image_token() && k < images.size())
-                            expanded.insert(expanded.end(), images[k++].tokens(), t);
-                        else
-                            expanded.push_back(t);
-                    }
-                    if (k != images.size()) throw HttpError(400, "the chat template did not place every image");
-                    prompt = std::move(expanded);
-                }
+                images.reserve(urls.size());
+                for (const auto& u : urls) images.push_back(load_image_url(S, u));
+                prompt = S.render_chat_tokens(vars, images, image_spans);
             } else {
                 if (!req.contains("prompt")) throw HttpError(400, "prompt is required");
                 const auto& p = req["prompt"];
@@ -904,7 +899,7 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
 
             if (!stream) {
                 auto r = run_request(S, prompt, sp, stops, skip_special, include_stop,
-                                     [](const std::string&, uint32_t) { return true; }, images);
+                                     [](const std::string&, uint32_t) { return true; }, images, image_spans);
                 ojson choice = {{"index", 0}};
                 std::string finish = r.finish == "abort" ? "stop" : r.finish;
                 if (chat) {
@@ -952,7 +947,7 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
             }
             res.set_header("Cache-Control", "no-cache");
             res.set_chunked_content_provider("text/event-stream", [&S, prompt, sp, stops, skip_special, include_stop, include_usage, continuous_usage, id,
-                                                                    created, model_name, chat, inkling, is_mistral, reasoning, thinking, tools, images](size_t, httplib::DataSink& sink) {
+                                                                    created, model_name, chat, inkling, is_mistral, reasoning, thinking, tools, images, image_spans](size_t, httplib::DataSink& sink) {
                 const std::string obj = chat ? "chat.completion.chunk" : "text_completion";
                 const uint32_t prompt_tokens = uint32_t(prompt.size());
                 uint32_t done_tokens = 0;
@@ -995,7 +990,7 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
                         alive = write(sse(chunk({{"index", 0}, {"text", text}, {"logprobs", nullptr}, {"finish_reason", nullptr}, {"stop_reason", nullptr}})));
                     }
                     return alive;
-                }, images, [&]() {
+                }, images, image_spans, [&]() {
                     if (!alive) return false;
                     alive = write(": keep-alive\n\n");
                     return alive;
@@ -1037,17 +1032,11 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
             if (req.contains("messages")) {
                 std::vector<std::string> urls;
                 const auto vars = chat_vars(S, req, &urls);
-                toks = S.tok->encode(S.render_chat(vars));
-                if (!urls.empty()) {
-                    size_t extra = 0;
-                    for (const auto& u : urls) {
-                        const auto im = load_image_url(S, u);
-                        if (im.tokens() > 1) extra += im.tokens() - 1;
-                    }
-                    ojson out = {{"count", toks.size() + extra}, {"max_model_len", opt.max_model_len}};
-                    res.set_content(out.dump(), "application/json");
-                    return;
-                }
+                std::vector<VisionImage> imgs;
+                imgs.reserve(urls.size());
+                for (const auto& u : urls) imgs.push_back(load_image_url(S, u));
+                std::vector<JobImageSpan> spans;
+                toks = S.render_chat_tokens(vars, imgs, spans);
             } else if (req.contains("prompt") && req["prompt"].is_string()) {
                 toks = S.tok->encode(req["prompt"].get<std::string>());
             } else {

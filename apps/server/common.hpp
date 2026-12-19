@@ -149,10 +149,15 @@ inline std::unique_ptr<uint8_t[], FreeDeleter> alloc_snap_host(uint64_t bytes) {
     return std::unique_ptr<uint8_t[], FreeDeleter>(static_cast<uint8_t*>(p));
 }
 
+struct JobImageSpan {
+    uint32_t tok_start = 0, tok_len = 0;
+};
+
 struct Job {
     std::vector<int32_t> prompt;
     SamplingParams sp;
     std::vector<VisionImage> images;
+    std::vector<JobImageSpan> image_spans;  // parallel to images, populated when expanding images
     std::mutex mu;
     std::condition_variable cv;
     std::vector<int32_t> tokens;  // delivered, not taken by the request thread yet
@@ -184,6 +189,37 @@ public:
     virtual bool has_vision() const = 0;
     virtual VisionImage preprocess_rgb(const uint8_t* rgb, int w, int h) const = 0;
     virtual int32_t image_token() const = 0;
+    // Expand one placeholder image token into its model-specific token sequence.
+    // Default (Qwen3.5/Qwen4/Inkling2): [image_token()] * img.tokens().
+    // Mistral 5 (Pixtral) overrides to emit ([IMG]*cols + [IMG_BREAK])*rows with final [IMG_BREAK]->[IMG_END].
+    virtual std::vector<int32_t> expand_image_tokens(const VisionImage& img) const {
+        return std::vector<int32_t>(img.tokens(), image_token());
+    }
+    // Render the chat template, tokenize it, and expand each image placeholder token in order.
+    // `images` is mutable so Mistral 5 can reorder images to match prompt token order.
+    virtual std::vector<int32_t> render_chat_tokens(const ojson& vars,
+                                                    std::vector<VisionImage>& images,
+                                                    std::vector<JobImageSpan>& out_spans) const {
+        out_spans.clear();
+        std::vector<int32_t> prompt = tok->encode(render_chat(vars));
+        if (images.empty()) return prompt;
+        std::vector<int32_t> expanded;
+        expanded.reserve(prompt.size());
+        size_t k = 0;
+        const int32_t img_tok = image_token();
+        for (int32_t t : prompt) {
+            if (t == img_tok && k < images.size()) {
+                const auto seq = expand_image_tokens(images[k]);
+                out_spans.push_back({uint32_t(expanded.size()), uint32_t(seq.size())});
+                expanded.insert(expanded.end(), seq.begin(), seq.end());
+                ++k;
+            } else {
+                expanded.push_back(t);
+            }
+        }
+        if (k != images.size()) throw HttpError(400, "the chat template did not place every image");
+        return expanded;
+    }
 
     // Shared queue / stats / budget helpers
     size_t queued() {

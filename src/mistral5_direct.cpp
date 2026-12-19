@@ -406,9 +406,11 @@ void Mistral5Direct::run_prefill_moe(uint32_t T,
     }
     ph.run();
 
-    // 2. Launch Gather ASYNC while downloading cnt[512] + CPU LPT scheduling + DirectDynMmeSet packing!
-    DirectPlan* pg_ptr = &pg;
-    const uint32_t pg_fl = rt_->submit_chain(std::span<DirectPlan* const>(&pg_ptr, 1));
+    // 2. Complete Gather cleanly BEFORE reusing shared host_sob / pdma_host for PDMA D2H,
+    //    lazy get_deq_chunk::prepare(), flush_patches(dirty_deq), and dyn_->upload_with_extra().
+    //    (Overlapping pg on host_sob allows wait_fence() to consume pg's credit early while
+    //    PDMA TX is still streaming from pdma_host, corrupting get_deq_chunk ECBs.)
+    pg.run();
     rt_->pdma_d2h_sync(s_cnt_, host_cnt_.data(), kExperts * sizeof(int32_t));
 
     std::array<uint32_t, kExperts> exp_base{};
@@ -423,11 +425,9 @@ void Mistral5Direct::run_prefill_moe(uint32_t T,
         }
     }
     if (r_tot > kFlatRows) {
-        rt_->wait_chain(pg_fl);
         throw std::runtime_error("m5_direct: flat rows overflow (" + std::to_string(r_tot) + ")");
     }
     if (n_act == 0) {
-        rt_->wait_chain(pg_fl);
         pc.run();
         last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return;
@@ -565,13 +565,12 @@ void Mistral5Direct::run_prefill_moe(uint32_t T,
     // Weighted gather-combine + routed_expert_norm
     chain.push_back(&pc);
 
-    // Upload dynamic MME ECBs + e_list in ONE PDMA batch overlapped with Gather!
+    // Upload dynamic MME ECBs + e_list in ONE PDMA batch (Gather already completed above).
     const uint32_t e_bytes = uint32_t(n_steps * kBatch * sizeof(int32_t));
     const std::tuple<const void*, uint64_t, uint32_t> extra[] = {
         {host_e_list_.data(), s_e_list_, e_bytes},
     };
     dyn_->upload_with_extra(extra);
-    rt_->wait_chain(pg_fl);
 
     // Execute entire [w1 ping-pong -> clamped_relu2 -> w2 ping-pong -> combine_norm] in ONE hardware chain!
     static const int pf_prof = std::getenv("G2E_M5_PF_PROF") ? std::atoi(std::getenv("G2E_M5_PF_PROF")) : 0;
@@ -612,6 +611,80 @@ void Mistral5Direct::run_prefill_moe(uint32_t T,
         rt_->run_chain(chain);
     }
     last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void Mistral5Direct::invalidate_sram() {
+    sram_const_dirty_ = true;
+}
+
+void Mistral5Direct::restore_sram_constants() {
+    if (sram_const_dirty_ && ready_ && rt_) {
+        const int32_t neg1 = -1;
+        rt_->pdma_h2d_sync(&neg1, s_nop_neg1_, sizeof(neg1));
+        sram_const_dirty_ = false;
+    }
+}
+
+void Mistral5Direct::run_img_inject(std::span<const M5DirectImgInject> groups, uint64_t streams_addr) {
+    const M5DirectImgInject* first = nullptr;
+    for (const auto& g : groups) {
+        if (!g.src_rows.empty() && g.src_rows.size() == g.dst_rows.size()) {
+            first = &g;
+            break;
+        }
+    }
+    if (!first) return;
+    if (!ready_ || !rt_) throw std::logic_error("m5_direct: img inject not ready");
+
+    if (!img_inject_plan_) {
+        const char* td = std::getenv("G2E_TPC_OBJ_DIR");
+        const std::string tpc_dir = (td && *td) ? std::string(td) : std::string(G2E_TPC_OBJ_DIR);
+        if (!isa_.count("m5_img_inject_wide_gaudi2"))
+            isa_["m5_img_inject_wide_gaudi2"] =
+                rt_->load_tpc_elf(tpc_dir + "/m5_img_inject_wide_gaudi2.o");
+
+        img_idx_buf_ = DeviceBuffer(dev_, 8192ull * sizeof(int32_t));
+        const uint64_t idx_base = img_idx_buf_.address();
+
+        auto P = std::make_unique<DirectPlan>(*rt_);
+        const auto bf = DType::BF16, i32 = DType::I32;
+        const DirectTpcTensor ts[] = {
+            dtt(first->feats_addr, bf, {3072, 1048576}),
+            dtt(idx_base, i32, {4096}),
+            dtt(idx_base + 4096ull * sizeof(int32_t), i32, {4096}),
+            dtt(streams_addr, bf, {9216, 4096}),
+        };
+        const int tags[] = {0, 1, 2, 3};
+        const uint32_t srf0[1] = {0};
+        const int srf_tags[] = {0};
+        P->add_tpc_grid(isa_.at("m5_img_inject_wide_gaudi2"), ts,
+                        std::span<const uint32_t>(srf0, 1), {24, 1, 1, 1, 1}, 0, 24,
+                        -1, 0, -1, 0x2, tags, 0u, srf_tags);
+        P->prepare();
+        img_inject_plan_ = std::move(P);
+    }
+
+    const uint64_t idx_base = img_idx_buf_.address();
+    const uint64_t dst_idx_base = idx_base + 4096ull * sizeof(int32_t);
+    for (const auto& g : groups) {
+        if (g.src_rows.empty() || g.src_rows.size() != g.dst_rows.size()) continue;
+        for (size_t off = 0; off < g.src_rows.size(); off += 4096u) {
+            const size_t n = std::min<size_t>(4096u, g.src_rows.size() - off);
+            const DirectRuntime::PdmaH2D h2d[] = {
+                {g.src_rows.data() + off, idx_base,     uint32_t(n * sizeof(int32_t))},
+                {g.dst_rows.data() + off, dst_idx_base, uint32_t(n * sizeof(int32_t))},
+            };
+            rt_->pdma_h2d_scatter_sync(h2d);
+            img_inject_plan_->patch_addr(0, g.feats_addr);
+            img_inject_plan_->patch_addr(1, idx_base);
+            img_inject_plan_->patch_addr(2, dst_idx_base);
+            img_inject_plan_->patch_addr(3, streams_addr);
+            img_inject_plan_->patch_srf(0, uint32_t(n));
+            DirectPlan* p = img_inject_plan_.get();
+            rt_->flush_patches(std::span<DirectPlan* const>(&p, 1));
+            rt_->run_chain(std::span<DirectPlan* const>(&p, 1));
+        }
+    }
 }
 
 }  // namespace g2e
