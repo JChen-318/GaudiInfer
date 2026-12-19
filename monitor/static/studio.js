@@ -109,8 +109,10 @@ const I18N = {
     waiting_data: '等待采样数据…', total_t: '总耗时', encode_t: '编码', frames_u: '帧',
     eng_hints: {
       llm: ['~33 GiB + 动态 KV', '~180–210 tok/s · 看图 + 思考'],
+      qwen4moe: ['~39 GiB 权重/引擎 + 动态 KV (~50 GiB · 8 槽位 / 满 1M 仅 22.7 GiB)', 'Prefill 30.1K+ (1M 均值 ~24K) · Decode 200–367 tok/s · 1M 上下文 · 看图'],
       qwen4exp: ['~73 GiB + 动态 KV', 'NVFP4 512E MoE · 看图 + 思考 · 256K'],
       inkling: ['~28 GiB + 动态 KV', '~130–200 tok/s · 看图 + 思考 · 1M'],
+      mistral5: ['~55 GiB 权重 + 动态 KV (~35 GiB · 满 1M 仅 10 GiB)', 'MXFP4 原生 TPC · 3 档思考力度 (low/high/max) · 1M 上下文 · 看图'],
       qwen21: ['22.6 GiB', '1024² 约 2.3s · 编辑约 4.2s'],
       h3_image: ['56.9 GiB', '2K 约 4.6s · 4K 16MP 约 22s'],
       h3: ['~62 GiB', '480p/768p 5–15s 同步双声道'],
@@ -258,8 +260,10 @@ const I18N = {
     waiting_data: 'Waiting for samples…', total_t: 'Total', encode_t: 'Encode', frames_u: 'f',
     eng_hints: {
       llm: ['~33 GiB + Dynamic KV', '~180–210 tok/s · Vision + Thinking'],
+      qwen4moe: ['~39 GiB weights/engine + Dynamic KV (~50 GiB · 8 slots / 1M only 22.7 GiB)', 'Prefill 30.1K+ (1M avg ~24K) · Decode 200–367 tok/s · 1M · Vision'],
       qwen4exp: ['~73 GiB + Dynamic KV', 'NVFP4 512E MoE · Vision + Thinking · 256K'],
       inkling: ['~28 GiB + Dynamic KV', '~130–200 tok/s · Vision + Thinking · 1M'],
+      mistral5: ['~55 GiB weights + Dynamic KV (~35 GiB · 1M only 10 GiB)', 'MXFP4 native TPC · 3-level thinking (low/high/max) · 1M · Vision'],
       qwen21: ['22.6 GiB', '1024² ~2.3s · Edit ~4.2s'],
       h3_image: ['56.9 GiB', '2K ~4.6s · 4K 16MP ~22s'],
       h3: ['~62 GiB', '480p/768p 5–15s Stereo Audio'],
@@ -1246,7 +1250,7 @@ function renderMonitor(snap) {
   $('chModel').textContent = E.model || t('not_loaded');
   $('chEngine').textContent = mode === 'idle' ? `Gaudi2 ${t('idle')}` : `${E.url?.replace(/^https?:\/\//, '')} · Direct MME + SRAM`;
   $('hwSub').textContent = `Intel Gaudi2 ${hw.name || 'HL-225'}`;
-  const chatMode = mode === 'llm' || mode === 'inkling' || mode === 'qwen4exp';
+  const chatMode = mode === 'llm' || mode === 'qwen4moe' || mode === 'inkling' || mode === 'qwen4exp' || mode === 'mistral5';
   $('chCtx').textContent = chatMode ? (E.max_model_len ? Math.round(E.max_model_len / 1024) + 'K' : '256K')
     : (st.completed != null ? (en ? `${st.completed} done` : `已完成 ${st.completed}`) : t('idle'));
   $('lastUpd').textContent = hms(snap.timestamp || Date.now() / 1000);
@@ -1354,7 +1358,7 @@ function renderMonitor(snap) {
 
     $('kl3').textContent = en ? 'Speculative Accept' : '投机接受效率'; $('ku3').textContent = en ? 'tok/rnd' : 'tok/轮';
     tween($('vSpec'), (liveDec && lv.tok_per_round > 0) ? lv.tok_per_round : last?.tok_per_round, 2);
-    $('bSpec').textContent = st.drafter || (mode === 'inkling' ? 'DSpark' : mode === 'qwen4exp' ? 'NVFP4' : 'DSpine-b16');
+    $('bSpec').textContent = st.drafter || (mode === 'inkling' ? 'DSpark' : mode === 'qwen4exp' ? 'NVFP4' : mode === 'mistral5' ? 'MTP-3' : 'DSpine-b16');
     $('mSpecAvg').textContent = fmt(avg(recent, r => r.tok_per_round), 2);
     $('mSpecRounds').textContent = last ? fmt(last.rounds) : '–';
     spark($('spSpec'), chron.map(r => r.tok_per_round), cssv('--indigo'));
