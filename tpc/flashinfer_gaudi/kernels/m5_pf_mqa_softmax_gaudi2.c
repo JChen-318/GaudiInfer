@@ -96,8 +96,10 @@ void main(tensor scores, tensor pos0, tensor top_idx, tensor probs, float scale,
     const int5 start = get_index_space_offset();
     const int5 end   = start + get_index_space_size();
     const int S      = get_dim_size(scores, 0);
-    int5 pc = {0, 0, 0, 0, 0};
-    const int p0 = s_i32_ld_g((__global__ int*)gen_addr(pc, pos0));
+    int5 pc  = {0, 0, 0, 0, 0};
+    int5 pca = {15, 0, 0, 0, 0};
+    const int p0    = s_i32_ld_g((__global__ int*)gen_addr(pc, pos0), SW_L0CD);
+    const int avail = s_i32_ld_g((__global__ int*)gen_addr(pca, pos0), SW_L0CD);
 
     const uint64 ulanes  = read_lane_id_4b_b();
     const int64  lanes   = (int64)ulanes;
@@ -123,7 +125,8 @@ void main(tensor scores, tensor pos0, tensor top_idx, tensor probs, float scale,
         const int t = row >> 4;
         int lim = cached_lim;
         if (t != cached_t) {
-            const int caus_lim = p0 + t_off + t + 1;
+            int caus_lim = p0 + t_off + t + 1;
+            if (caus_lim > avail) caus_lim = avail;
             if (is_sparse) {
                 if (cached_t >= 0 && t == cached_t + 1) {
                     // top_idx is strictly ascending unique ints, so caus_lim + 1 advances lim by at most 1!

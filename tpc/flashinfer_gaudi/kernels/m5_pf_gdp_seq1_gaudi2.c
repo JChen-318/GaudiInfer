@@ -651,6 +651,14 @@ void main(tensor ssm_in, tensor qkv, tensor db, tensor a_log, tensor dt_bias, te
             }
         }
 
+        // Zero any padded y_out rows (partial chunk T_valid < T_pad) so downstream onorm never sees uninitialized HBM.
+        const int T_pad = get_dim_size(y_out, 2);
+        if (n_rows < T_pad) {
+            const float64 z = 0.0f;
+            #pragma nounroll
+            for (int m = n_rows; m < T_pad; ++m) v_f32_st_tnsr((int5){0, h, m, 0, 0}, y_out, z);
+        }
+
         // Unpermute sq1_s_vlm -> transpose two 64x64 tiles back in-place -> store ssm_out [128, 64, 24]!
         #pragma nounroll
         for (int u = 0; u < 8; ++u) {

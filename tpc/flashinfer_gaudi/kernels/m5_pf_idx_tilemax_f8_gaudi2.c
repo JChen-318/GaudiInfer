@@ -38,8 +38,10 @@ void main(tensor scores_4h, tensor ikw, tensor iq_sc, tensor ik_sc, tensor pos0,
     const int sg_sh  = (S_sub == 8192) ? 6 : 5;
     int5 pc0 = {0, 0, 0, 0, 0};
     int5 pcs = {1 + s_slot, 0, 0, 0, 0};
+    int5 pca = {15, 0, 0, 0, 0};
     const int p0    = s_i32_ld_g((__global__ int*)gen_addr(pc0, pos0), SW_L0CD);
     const int s_off = s_i32_ld_g((__global__ int*)gen_addr(pcs, pos0), SW_L0CD);
+    const int avail = s_i32_ld_g((__global__ int*)gen_addr(pca, pos0), SW_L0CD);
 
     const int64 lanes    = (int64)read_lane_id_4b_b();
     const float64 neg_inf = (float64)(-1.0e30f);
@@ -61,15 +63,17 @@ void main(tensor scores_4h, tensor ikw, tensor iq_sc, tensor ik_sc, tensor pos0,
         const int ti_out = tile_out_base + ti_sub;
 
         int5 oc = {gj0, ti_out, 0, 0, 0};
-        const int tile_lim = p0 + t0_gl + qt;
-        if (gj0 >= tile_lim) {
+        const int q_rem = avail - p0 - t0_gl;
+        const int q_lim = (q_rem < qt) ? q_rem : qt;
+        const int tile_lim = p0 + t0_gl + q_lim;
+        if (q_lim <= 0 || gj0 >= tile_lim) {
             v_i16_st_tnsr(oc, tile_isc, neg_key);
             continue;
         }
 
         if (ti_sub != cached_ti) {
             #pragma loop_unroll(1)
-            for (int lt = 0; lt < qt; ++lt) {
+            for (int lt = 0; lt < q_lim; ++lt) {
                 const int t_gl = t0_gl + lt;
                 int5 wc = {128, t_gl, 0, 0, 0};
                 int5 qc = {0,   t_gl, 0, 0, 0};
@@ -93,7 +97,7 @@ void main(tensor scores_4h, tensor ikw, tensor iq_sc, tensor ik_sc, tensor pos0,
         const float64 ksc1 = v_f32_ld_tnsr_b(kc1, ik_sc, SW_L0CS);
 
         float64 vmax_lo = neg_inf, vmax_hi = neg_inf;
-        const int full_vis = (gj0 + 128 <= p0 + t0_gl + 1);
+        const int full_vis = (q_lim == qt) && (gj0 + 128 <= p0 + t0_gl + 1);
 
         if (full_vis) {
             float64 vlo0 = neg_inf, vhi0 = neg_inf, vlo1 = neg_inf, vhi1 = neg_inf;
@@ -164,7 +168,7 @@ void main(tensor scores_4h, tensor ikw, tensor iq_sc, tensor ik_sc, tensor pos0,
             const int64 jidx0 = lanes + gj0;
             const int64 jidx1 = lanes + gj1;
             #pragma loop_unroll(1)
-            for (int lt = 0; lt < qt; ++lt) {
+            for (int lt = 0; lt < q_lim; ++lt) {
                 const int lim = p0 + t0_gl + lt + 1;
                 if (gj0 >= lim) continue;
                 const int t_sub = t0_sub + lt;

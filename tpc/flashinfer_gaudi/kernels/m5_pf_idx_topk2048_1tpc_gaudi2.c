@@ -76,7 +76,9 @@ void main(tensor isc, tensor pos0, tensor top_idx, int t_strip_off, int qt)
     const int5 end   = start + get_index_space_size();
     const int S_tot  = get_dim_size(isc, 0);
     int5 pc = {0, 0, 0, 0, 0};
-    const int p0 = s_i32_ld_g((__global__ int*)gen_addr(pc, pos0), SW_L0CD);
+    int5 pca = {15, 0, 0, 0, 0};
+    const int p0    = s_i32_ld_g((__global__ int*)gen_addr(pc, pos0), SW_L0CD);
+    const int avail = s_i32_ld_g((__global__ int*)gen_addr(pca, pos0), SW_L0CD);
 
     const uint64 ulanes = read_lane_id_4b_b();
     const int64  lanes  = (int64)ulanes;
@@ -97,6 +99,7 @@ void main(tensor isc, tensor pos0, tensor top_idx, int t_strip_off, int qt)
     #pragma loop_unroll(1)
     for (int ti = start[0]; ti < end[0]; ++ti) {
         int lim = p0 + t_strip_off + (ti + 1) * qt;
+        if (lim > avail) lim = avail;
         if (lim > S_tot) lim = S_tot;
 
         if (lim <= M5_PFTK_K) {

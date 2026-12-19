@@ -166,6 +166,7 @@ public:
     bool decode_ready() const { return decode_ready_; }
     bool batch_decode_ready() const { return batch_decode_ready_; }
     bool prefill_ready() const { return prefill_ready_; }
+    bool prefill_supports_partial() const { return prefill_ready_ && !pf_force_gdp_wy_; }
     bool mtp_direct_ready() const { return decode_ready_ && mv_.mtp.enabled; }
     bool mtp_batch_ready() const { return batch_decode_ready_ && mv_.mtp.enabled && mtp_batch_ready_; }
     bool fp8_ik_ready() const { return fp8_ik_ready_; }
@@ -237,8 +238,9 @@ public:
                      uint64_t conv_snap_addr, uint64_t conv_dst_addr,
                      uint64_t h_final_all_addr, uint64_t last_h_final_addr);
 
-    // 100% Zero-Synapse Direct-SCAL Prefill (T in {16..4096}, dense & O(1) Sparse-MQA 0..1M!).
+    // 100% Zero-Synapse Direct-SCAL Prefill (T_valid in 1..4096, padded internally to bucket {16..4096}, 0..1M!).
     static uint32_t prefill_kv_required_cap(uint32_t avail);
+    static uint32_t prefill_pad_bucket(uint32_t T_valid);
     void run_prefill(std::span<const int32_t> tokens,
                      const M5DirectStateView& st,
                      bool want_logits,
@@ -317,7 +319,7 @@ private:
     DirectPlan& get_pf_mqa_post_o(uint32_t T);
     DirectPlan& get_pf_head(uint32_t T, bool want_logits, bool want_argmax, bool export_hf);
     DirectPlan& get_pf_mtp_kvsync(uint32_t T, bool use_f8_ik);
-    void run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uint64_t vc, uint64_t ikc, uint64_t iks);
+    void run_pf_mqa_attn(uint32_t T, uint32_t T_valid, uint32_t pos0, uint64_t kc, uint64_t vc, uint64_t ikc, uint64_t iks);
 
     const Device& dev_;
     bool ready_ = false;
@@ -325,6 +327,7 @@ private:
     bool batch_decode_ready_ = false;
     bool mtp_batch_ready_ = false;
     bool prefill_ready_ = false;
+    bool pf_force_gdp_wy_ = false;
     bool fp8_ik_ready_ = false;
     bool topk_ready_ = false;
     uint32_t n_gdp_blocks_ = 32;

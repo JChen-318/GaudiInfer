@@ -450,7 +450,8 @@ DirectPlan& Mistral5Direct::get_dec_gdp_block(uint32_t T, uint32_t b, int in_sid
                 dtd(conv_in, bf, {CC, 3}), dtd(bv.gdp_conv, bf, {CC, 4}), dtd(ds_.qkv_c, bf, {CC, T}), cout_t,
             };
             const int tags[] = {-1, -1, -1, 0, -1, -1, 1};
-            pb.tpc(isa_.at("m5_gdp_conv_silu_f8s_gaudi2"), ts, {}, {CC / 128, 1, 1, 1, 1}, 0, 24, s_up_qkvg, s_cv, 0x2, tags);
+            const int32_t nv0 = 0;
+            pb.tpc(isa_.at("m5_gdp_conv_silu_f8s_gaudi2"), ts, dsrf_d(nv0), {CC / 128, 1, 1, 1, 1}, 0, 24, s_up_qkvg, s_cv, 0x2, tags);
         }
         const int s_rc = pb.alloc_sob();
         {
@@ -575,7 +576,8 @@ DirectPlan& Mistral5Direct::get_dec_gdp_block(uint32_t T, uint32_t b, int in_sid
             dtd(conv_in, bf, {CC, 3}), dtd(bv.gdp_conv, bf, {CC, 4}), dtd(ds_.qkv_c, bf, {CC, T}), cout_t,
         };
         const int tags[] = {-1, -1, -1, 0, -1, -1, 1};
-        pb.tpc(isa_.at("m5_gdp_conv_silu_f8s_gaudi2"), ts, {}, {CC / 128, 1, 1, 1, 1}, 0, 24, s1, s3, 0x2, tags);
+        const int32_t nv0 = 0;
+        pb.tpc(isa_.at("m5_gdp_conv_silu_f8s_gaudi2"), ts, dsrf_d(nv0), {CC / 128, 1, 1, 1, 1}, 0, 24, s1, s3, 0x2, tags);
     }
     const int s4 = pb.alloc_sob();
     {
@@ -1330,7 +1332,8 @@ void Mistral5Direct::run_decode(std::span<const int32_t> tokens,
                     dtd(ds_.qkvg, bf, {QKVG, T}), dtd(ds_.x_sc, f32, {1, T}), dtd(bgm->gdp_wqkvg.s_int, f32, {QKVG}),
                     dtd((*st.gdp_conv_in)[gi], bf, {CC, 3}), dtd(bgm->gdp_conv, bf, {CC, 4}), dtd(ds_.qkv_c, bf, {CC, T}), cout_t,
                 };
-                pb.tpc(isa_.at("m5_gdp_conv_silu_f8s_gaudi2"), ts, {}, {CC / 128, 1, 1, 1, 1}, 0, 24, -1, -1);
+                const int32_t nv0 = 0;
+                pb.tpc(isa_.at("m5_gdp_conv_silu_f8s_gaudi2"), ts, dsrf_d(nv0), {CC / 128, 1, 1, 1, 1}, 0, 24, -1, -1);
             });
             bench_stage("gdp_recur_f32", [&](PlanBuilder& pb) {
                 const DirectTpcTensor sout_t = st.save_snaps ? dtd((*st.gdp_ssm_out)[gi], f32, {128, 64, 24, T}) : dtd((*st.gdp_ssm_out)[gi], f32, {128, 64, 24});
