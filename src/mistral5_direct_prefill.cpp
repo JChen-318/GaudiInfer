@@ -67,12 +67,11 @@ uint32_t pf_dense_bucket_code(uint32_t S) {
 }
 
 uint32_t pf_tile_isc_stride(uint32_t S_tot) {
-    if (S_tot <= 4096u)  return 4096u;
-    if (S_tot <= 8192u)  return 8192u;
-    if (S_tot <= 16384u) return 16384u;
-    if (S_tot <= 32768u) return 32768u;
-    if (S_tot <= 65536u) return 65536u;
-    return ((S_tot + 65535u) / 65536u) * 65536u;
+    // Monotonic I16 tile_isc (2 bytes/key) fits 128 MiB at fixed 262,272 stride up to 256K (+128 non-pow2 bank stagger,
+    // eliminating ALL mid-prefill plan rebuilds across 2K..256K!), 524,288 up to 512K (128 tiles), 1M at 64 tiles.
+    if (S_tot <= 262144u) return 262272u;
+    if (S_tot <= 524288u) return 524288u;
+    return 1048576u;
 }
 
 struct PfPlanBuilder {
@@ -967,17 +966,17 @@ DirectPlan& Mistral5Direct::get_pf_mqa_pre(uint32_t T, bool is_moe, bool need_iq
 
 void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uint64_t vc, uint64_t ikc, uint64_t iks) {
     const bool use_f8_ik = fp8_ik_ready_ && (iks != 0ull);
-    const auto bf = DType::BF16, f32 = DType::F32, i32 = DType::I32;
+    const auto bf = DType::BF16, f32 = DType::F32, i16 = DType::I16, i32 = DType::I32;
     const uint32_t NH = 16, D = 256, ID = 128, INH = 4;
     const uint32_t QT = (T == 16u) ? 16u : pf_mqa_qt_;
     const uint32_t R_mqa = NH * QT;
     const std::string sR = std::to_string(R_mqa);
-    // Dynamic sparse strip width: fits in existing 128 MiB pfh_.tile_isc & 1 MiB pfs_.mqa_top_idx!
-    // Cuts ik_cache HBM reads by 4x at S<=262K (128 tiles = full T=4096 in 1 strip!) and 2x at S<=524K (64 tiles!).
+    // Dynamic sparse strip width: fits in existing 128 MiB pfh_.tile_isc (I16 keys, 2 B/key!) & 1 MiB pfs_.mqa_top_idx!
+    // Keeps 128 tiles (full T=4096 in 1 strip!) up to 512K and 64 tiles up to 1M!
     uint32_t max_tiles_strip = 32u;
     if (pos0 >= 2048u) {
         const uint32_t S_max_est = pf_tile_isc_stride(prefill_kv_required_cap(pos0 + T));
-        const uint32_t cap_tiles = uint32_t((128ull << 20) / (uint64_t(S_max_est) * 4ull));
+        const uint32_t cap_tiles = uint32_t((128ull << 20) / (uint64_t(S_max_est) * 2ull));
         if (cap_tiles >= 128u)     max_tiles_strip = 128u;
         else if (cap_tiles >= 64u) max_tiles_strip = 64u;
     }
@@ -986,10 +985,10 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
     const float w_scale  = float(1.0 / (std::sqrt(double(ID)) * std::sqrt(double(INH))));
     const uint64_t D0 = pfh_.mqa_q;
 
-    // Keep Prefill MQA/Indexer caches strictly bounded (< 8 MiB total) across arbitrary unaligned prompts 0..1M
+    // Keep Prefill MQA/Indexer caches strictly bounded across arbitrary unaligned prompts 0..1M
     if (pf_mqa_dense_plans_.size()  > 12u) pf_mqa_dense_plans_.clear();
     if (pf_mqa_sparse_plans_.size() > 12u) pf_mqa_sparse_plans_.clear();
-    if (pf_idx_chunk_plans_.size()  > 4u)  pf_idx_chunk_plans_.clear();
+    if (pf_idx_chunk_plans_.size()  > 8u)  pf_idx_chunk_plans_.clear();
     if (pf_idx_sel_plans_.size()    > 8u)  pf_idx_sel_plans_.clear();
 
     std::vector<DirectPlan*> chain;
@@ -1105,9 +1104,10 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
             const std::string mme_nm = std::string(use_f8_ik ? "p_idx_sc_f8_" : "p_idx_sc_") +
                                        std::to_string(4u * T_sub) + "_" + std::to_string(s_sub);
             const auto& tmpl = pf_mme_.at(mme_nm);
-            const uint32_t flat_grid = (s_sub >> 6) * n_tiles_sub;
+            const uint32_t flat_grid = (s_sub >> 7) * n_tiles_sub;
             const uint32_t act_tpc = std::min<uint32_t>(24u, flat_grid);
             while (vec.size() < n_slots) {
+                const int32_t slot_idx = int32_t(vec.size());
                 auto P = std::make_unique<DirectPlan>(*rt_);
                 P->set_tpc_merge(false);
                 P->set_tpc_lean(true);
@@ -1123,18 +1123,19 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
 
                     pb.mme(tmpl, D0, D0, pfs_.idx_sc4[b], s_tpc_prev[b], s_mme, {int(10 + qs), 0, -1, -1});
 
-                    struct { float ws; int32_t s_off, t_off, tile_base, qt; } prm{
-                        w_scale, 0, 0, int32_t(qs * n_tiles_sub), int32_t(QT)
+                    // s_off is read from pos0[1 + slot_idx] (uploaded via run_chain_io), so ZERO TPC SRF patches per chunk!
+                    struct { float ws; int32_t s_slot, t_off, tile_base, qt; } prm{
+                        w_scale, slot_idx, 0, int32_t(qs * n_tiles_sub), int32_t(QT)
                     };
-                    const int stags[] = {-1, 0, int(10 + qs), -1, -1};
+                    const int stags[] = {-1, -1, int(10 + qs), -1, -1};
                     if (use_f8_ik) {
                         const DirectTpcTensor tt[] = {
                             dtp(pfs_.idx_sc4[b], f32, {s_sub, INH, T_sub}),
                             dtp(pfh_.mqa_ikw,    bf,  {ID + INH, kMaxPfT}),
                             dtp(pfh_.mqa_iq_sc,  f32, {INH, kMaxPfT}),
                             dtp(D0,              f32, {kPfCapVirt}),
-                            dtp(pfh_.pos0,       i32, {1}),
-                            dtp(pfh_.tile_isc,   f32, {S_stride, n_st}),
+                            dtp(pfh_.pos0,       i32, {16}),
+                            dtp(pfh_.tile_isc,   i16, {S_stride, n_st}),
                         };
                         const int ttags[] = {-1, -1, -1, 1, -1, -1};
                         pb.tpc(isa_.at("m5_pf_idx_tilemax_f8_gaudi2"), tt, dsrf_p(prm),
@@ -1143,8 +1144,8 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
                         const DirectTpcTensor tt[] = {
                             dtp(pfs_.idx_sc4[b], f32, {s_sub, INH, T_sub}),
                             dtp(pfh_.mqa_ikw,    bf,  {ID + INH, kMaxPfT}),
-                            dtp(pfh_.pos0,       i32, {1}),
-                            dtp(pfh_.tile_isc,   f32, {S_stride, n_st}),
+                            dtp(pfh_.pos0,       i32, {16}),
+                            dtp(pfh_.tile_isc,   i16, {S_stride, n_st}),
                         };
                         pb.tpc(isa_.at("m5_pf_idx_tilemax_gaudi2"), tt, dsrf_p(prm),
                                {flat_grid, 1, 1, 1, 1}, 0, act_tpc, s_mme, s_tpc, 0x2, {}, stags);
@@ -1161,7 +1162,6 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
             const uint64_t elem_sz = use_f8_ik ? 1ull : 2ull;
             pl.patch_addr(0, ikc + uint64_t(so) * ID * elem_sz);
             if (use_f8_ik) pl.patch_addr(1, iks);
-            pl.patch_srf(0, so);
             const uint64_t iq_base = use_f8_ik ? pfh_.mqa_iq_f8 : pfh_.mqa_iq;
             for (uint32_t qs = 0; qs < n_qsteps; ++qs) {
                 const uint32_t t_q = t_strip + qs * T_sub;
@@ -1176,37 +1176,40 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
         const size_t n_chunks = chunks.size();
         const size_t n8 = (n_chunks > 0 && chunks.back().s_sub == 4096u) ? (n_chunks - 1u) : n_chunks;
         if (n8 > 0) {
-            const uint32_t slot_cap = (n_qsteps >= 16u) ? 2u : 4u;
+            const uint32_t slot_cap = (n_qsteps >= 16u) ? 4u : 8u;
             const uint32_t n_slots = uint32_t(std::min<size_t>(n8, slot_cap));
             auto& pool8 = get_idx_pool(8192u, n_slots);
+            int32_t s_offs[8]{};
             for (size_t base = 0; base < n8; base += n_slots) {
                 const size_t take = std::min<size_t>(n_slots, n8 - base);
                 chain.clear();
                 auto tf0 = std::chrono::steady_clock::now();
                 for (size_t j = 0; j < take; ++j) {
+                    s_offs[j] = int32_t(chunks[base + j].s_off);
                     patch_idx_plan(*pool8[j], chunks[base + j].s_off);
                     chain.push_back(pool8[j].get());
                 }
                 if (pf_prof) {
-                    rt_->flush_patches(chain);
+                    rt_->flush_patches_and_upload(chain, pfh_.pos0 + 4ull, s_offs, take * sizeof(int32_t));
                     ms_idx_fl += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
                     rt_->run_chain(chain);
                 } else {
-                    rt_->run_chain_io(chain, nullptr, 0, 0, 0, nullptr, 0);
+                    rt_->run_chain_io(chain, s_offs, pfh_.pos0 + 4ull, take * sizeof(int32_t), 0, nullptr, 0);
                 }
             }
         }
         if (n8 < n_chunks) {
             auto& pool4 = get_idx_pool(4096u, 1u);
             auto tf0 = std::chrono::steady_clock::now();
+            const int32_t s_off4 = int32_t(chunks[n8].s_off);
             patch_idx_plan(*pool4[0], chunks[n8].s_off);
             DirectPlan* p4 = pool4[0].get();
             if (pf_prof) {
-                rt_->flush_patches(std::span<DirectPlan* const>(&p4, 1));
+                rt_->flush_patches_and_upload(std::span<DirectPlan* const>(&p4, 1), pfh_.pos0 + 4ull, &s_off4, sizeof(s_off4));
                 ms_idx_fl += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
                 rt_->run_chain(std::span<DirectPlan* const>(&p4, 1));
             } else {
-                rt_->run_chain_io(std::span<DirectPlan* const>(&p4, 1), nullptr, 0, 0, 0, nullptr, 0);
+                rt_->run_chain_io(std::span<DirectPlan* const>(&p4, 1), &s_off4, pfh_.pos0 + 4ull, sizeof(s_off4), 0, nullptr, 0);
             }
         }
         auto pf_tp1 = std::chrono::steady_clock::now();
@@ -1223,7 +1226,7 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
                 PfPlanBuilder pb(*P);
                 struct { int32_t t_strip_off, qt; } prm{0, int32_t(QT)};
                 const DirectTpcTensor ts[] = {
-                    dtp(pfh_.tile_isc,    f32, {S_stride, n_st}),
+                    dtp(pfh_.tile_isc,    i16, {S_stride, n_st}),
                     dtp(pfh_.pos0,        i32, {1}),
                     dtp(pfs_.mqa_top_idx, i32, {2048, n_st}),
                 };
