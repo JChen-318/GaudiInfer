@@ -1299,49 +1299,6 @@ void DirectDynMmeSet::upload() {
     upload_with_extra({});
 }
 
-void DirectDynMmeSet::upload_with_extra(std::span<const std::tuple<const void*, uint64_t, uint32_t>> extra) {
-    auto& d = *impl_;
-    auto& s = d.rt.impl();
-    size_t extra_bytes = 0;
-    for (const auto& [src, dst, nb] : extra) extra_bytes += (size_t(nb) + 7) & ~size_t(7);
-    if (!d.code_used && !extra_bytes) return;
-    const size_t code_aligned = (d.code_used + 7) & ~size_t(7);
-    if (code_aligned + extra_bytes > s.pdma_cap) {
-        // Rare fallback if extra overflows pdma_cap (should not happen since max_code_bytes >= 2 MiB)
-        if (d.code_used) {
-            s.begin();
-            s.emit_pdma_1(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, s.pdma_dev, d.code_dev, uint32_t(d.code_used), s.host_sob);
-            s.submit();
-            s.wait_fence(1, 500000);
-        }
-        std::vector<DirectRuntime::PdmaH2D> xf;
-        xf.reserve(extra.size());
-        for (const auto& [src, dst, nb] : extra) xf.push_back({src, dst, nb});
-        d.rt.pdma_h2d_scatter_sync(xf);
-        return;
-    }
-    std::vector<sched_arc_pdma_commands_params_t> ps;
-    ps.reserve(1 + extra.size());
-    if (d.code_used) ps.push_back({uint32_t(d.code_used), s.pdma_dev, d.code_dev});
-    size_t off = code_aligned;
-    for (const auto& [src, dst, nb] : extra) {
-        if (!nb) continue;
-        std::memcpy(static_cast<char*>(s.pdma_host) + off, src, nb);
-        ps.push_back({nb, s.pdma_dev + off, dst});
-        off += (size_t(nb) + 7) & ~size_t(7);
-    }
-    if (ps.empty()) return;
-    s.begin();
-    uint32_t sigs = 0;
-    for (size_t i = 0; i < ps.size(); i += 2) {
-        const uint32_t cnt = uint32_t(std::min<size_t>(2, ps.size() - i));
-        s.emit_pdma_batch(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, &ps[i], cnt, s.host_sob);
-        ++sigs;
-    }
-    s.submit();
-    s.wait_fence(sigs, 500000);
-}
-
 uint32_t DirectDynMmeSet::stage_credits(uint32_t stage_idx) const {
     return impl_->stages.at(stage_idx).sig_credits;
 }
@@ -2372,7 +2329,7 @@ double DirectRuntime::run_chain_io(std::span<DirectPlan* const> plans,
     }
     if (active.empty()) return 0.0;
 
-    const bool fold_patches = (dirty_ecb_cnt > 0) && s.opt.pdma_patches && (dirty_ecb_cnt <= 32u);
+    const bool fold_patches = (dirty_ecb_cnt > 0) && s.opt.pdma_patches && (dirty_ecb_cnt <= 96u);
     if (dirty_ecb_cnt > 0 && !fold_patches) flush_patches(active);
 
     const size_t h2d_total = ((h2d_bytes + 7u) & ~size_t(7u)) + (fold_patches ? patch_bytes : 0u);
@@ -2567,7 +2524,7 @@ double DirectRuntime::run_waves_io(std::span<const DirectWave> steps,
         if (w.b && (w.a->impl().lane == 0 || w.b->impl().lane == 0 || w.a->impl().lane == w.b->impl().lane))
             throw std::invalid_argument("direct_mme: the two plans of a wave step need different lanes");
     }
-    const bool fold_patches = (dirty_ecb_cnt > 0) && s.opt.pdma_patches && (dirty_ecb_cnt <= 32u);
+    const bool fold_patches = (dirty_ecb_cnt > 0) && s.opt.pdma_patches && (dirty_ecb_cnt <= 96u);
     if (dirty_ecb_cnt > 0 && !fold_patches) flush_patches(all);
 
     size_t h2d_total = fold_patches ? patch_bytes : 0u;
@@ -2849,6 +2806,93 @@ void DirectRuntime::flush_patches_and_upload(std::span<DirectPlan* const> plans,
     }
     s.submit();
     s.wait_fence(ncmds, 500000);
+}
+
+void DirectDynMmeSet::upload_with_extra(std::span<const std::tuple<const void*, uint64_t, uint32_t>> extra,
+                                        uint32_t prev_inflight,
+                                        std::span<DirectPlan* const> flush_plans) {
+    auto& d = *impl_;
+    auto& s = d.rt.impl();
+    size_t extra_bytes = 0;
+    for (const auto& [src, dst, nb] : extra) extra_bytes += (size_t(nb) + 7) & ~size_t(7);
+    size_t patch_bytes = 0;
+    size_t dirty_ecbs = 0;
+    for (DirectPlan* pl : flush_plans) {
+        if (!pl || !pl->impl().any_dirty) continue;
+        dirty_ecbs += pl->impl().dirty_ecbs.size();
+        for (const PreparedEcb* ecb : pl->impl().dirty_ecbs) patch_bytes += (ecb->shadow.size() + 7) & ~size_t(7);
+    }
+    if (!d.code_used && !extra_bytes && !patch_bytes) {
+        if (prev_inflight > 0) s.wait_fence(prev_inflight);
+        return;
+    }
+    const size_t code_aligned = (d.code_used + 7) & ~size_t(7);
+    if (code_aligned + extra_bytes + patch_bytes > s.pdma_cap) {
+        if (prev_inflight > 0) {
+            s.wait_fence(prev_inflight);
+            prev_inflight = 0;
+        }
+        if (d.code_used) {
+            s.begin();
+            s.emit_pdma_1(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, s.pdma_dev, d.code_dev, uint32_t(d.code_used), s.host_sob);
+            s.submit();
+            s.wait_fence(1, 500000);
+        }
+        if (!extra.empty()) {
+            std::vector<DirectRuntime::PdmaH2D> xf;
+            xf.reserve(extra.size());
+            for (const auto& [src, dst, nb] : extra) xf.push_back({src, dst, nb});
+            d.rt.pdma_h2d_scatter_sync(xf);
+        }
+        if (patch_bytes > 0) d.rt.flush_patches(flush_plans);
+        return;
+    }
+    std::vector<sched_arc_pdma_commands_params_t> ps;
+    ps.reserve(1 + extra.size() + dirty_ecbs);
+    if (d.code_used) ps.push_back({uint32_t(d.code_used), s.pdma_dev, d.code_dev});
+    size_t off = code_aligned;
+    for (const auto& [src, dst, nb] : extra) {
+        if (!nb) continue;
+        std::memcpy(static_cast<char*>(s.pdma_host) + off, src, nb);
+        ps.push_back({nb, s.pdma_dev + off, dst});
+        off += (size_t(nb) + 7) & ~size_t(7);
+    }
+    for (DirectPlan* pl : flush_plans) {
+        if (!pl || !pl->impl().any_dirty) continue;
+        auto& p = pl->impl();
+        std::sort(p.dirty_ecbs.begin(), p.dirty_ecbs.end(),
+                  [](const PreparedEcb* a, const PreparedEcb* b) { return a->code_dev_addr < b->code_dev_addr; });
+        size_t i = 0;
+        while (i < p.dirty_ecbs.size()) {
+            const uint64_t dst0 = p.dirty_ecbs[i]->code_dev_addr;
+            const size_t src_off0 = off;
+            uint64_t run_bytes = 0;
+            while (i < p.dirty_ecbs.size() && p.dirty_ecbs[i]->code_dev_addr == dst0 + run_bytes) {
+                PreparedEcb* ecb = p.dirty_ecbs[i++];
+                std::memcpy(static_cast<char*>(s.pdma_host) + off, ecb->shadow.data(), ecb->shadow.size());
+                off += ecb->shadow.size();
+                run_bytes += ecb->shadow.size();
+                ecb->dirty = false;
+            }
+            off = (off + 7) & ~size_t(7);
+            ps.push_back({uint32_t(run_bytes), s.pdma_dev + src_off0, dst0});
+        }
+        p.dirty_ecbs.clear();
+        p.any_dirty = false;
+    }
+    if (ps.empty()) {
+        if (prev_inflight > 0) s.wait_fence(prev_inflight);
+        return;
+    }
+    s.begin();
+    uint32_t sigs = 0;
+    for (size_t i = 0; i < ps.size(); i += 2) {
+        const uint32_t cnt = uint32_t(std::min<size_t>(2, ps.size() - i));
+        s.emit_pdma_batch(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, &ps[i], cnt, s.host_sob);
+        ++sigs;
+    }
+    s.submit();
+    s.wait_fence(sigs + prev_inflight, 500000);
 }
 
 }  // namespace g2e

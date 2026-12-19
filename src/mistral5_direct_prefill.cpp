@@ -1076,8 +1076,7 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
                 }
                 chain.push_back(&dp);
             }
-            rt_->flush_patches(chain);
-            rt_->run_chain(chain);
+            rt_->run_chain_io(chain, nullptr, 0, 0, 0, nullptr, 0);
             continue;
         }
 
@@ -1188,9 +1187,13 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
                     patch_idx_plan(*pool8[j], chunks[base + j].s_off);
                     chain.push_back(pool8[j].get());
                 }
-                rt_->flush_patches(chain);
-                if (pf_prof) ms_idx_fl += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
-                rt_->run_chain(chain);
+                if (pf_prof) {
+                    rt_->flush_patches(chain);
+                    ms_idx_fl += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
+                    rt_->run_chain(chain);
+                } else {
+                    rt_->run_chain_io(chain, nullptr, 0, 0, 0, nullptr, 0);
+                }
             }
         }
         if (n8 < n_chunks) {
@@ -1198,9 +1201,13 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
             auto tf0 = std::chrono::steady_clock::now();
             patch_idx_plan(*pool4[0], chunks[n8].s_off);
             DirectPlan* p4 = pool4[0].get();
-            rt_->flush_patches(std::span<DirectPlan* const>(&p4, 1));
-            if (pf_prof) ms_idx_fl += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
-            rt_->run_chain(std::span<DirectPlan* const>(&p4, 1));
+            if (pf_prof) {
+                rt_->flush_patches(std::span<DirectPlan* const>(&p4, 1));
+                ms_idx_fl += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
+                rt_->run_chain(std::span<DirectPlan* const>(&p4, 1));
+            } else {
+                rt_->run_chain_io(std::span<DirectPlan* const>(&p4, 1), nullptr, 0, 0, 0, nullptr, 0);
+            }
         }
         auto pf_tp1 = std::chrono::steady_clock::now();
 
@@ -1240,8 +1247,7 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
         for (uint32_t b0 = 0; b0 < n_st; b0 += 8u) {
             const uint32_t sub_slot = (b0 >> 3) & 3u;
             if (b0 > 0u && sub_slot == 0u && !chain.empty()) {
-                rt_->flush_patches(chain);
-                rt_->run_chain(chain);
+                rt_->run_chain_io(chain, nullptr, 0, 0, 0, nullptr, 0);
                 chain.clear();
             }
             const uint32_t nb = std::min<uint32_t>(8u, n_st - b0);
@@ -1342,8 +1348,7 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
             }
             chain.push_back(&sp);
         }
-        rt_->flush_patches(chain);
-        rt_->run_chain(chain);
+        rt_->run_chain_io(chain, nullptr, 0, 0, 0, nullptr, 0);
         if (pf_prof && t_strip == 0u) {
             auto pf_tp3 = std::chrono::steady_clock::now();
             const double m_idx = std::chrono::duration<double, std::milli>(pf_tp1 - pf_tp0).count();
@@ -1602,6 +1607,10 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
     chain.reserve(40);
 
     const bool pf_prof = (std::getenv("G2E_M5_PF_STAGE_PROF") != nullptr);
+    const bool pf_moe_prof = (std::getenv("G2E_M5_PF_PROF") && std::atoi(std::getenv("G2E_M5_PF_PROF")) > 0);
+    static const bool moe_overlap_cfg = !(std::getenv("G2E_M5_PF_MOE_OVERLAP") &&
+                                          std::string(std::getenv("G2E_M5_PF_MOE_OVERLAP")) == "0");
+    const bool moe_overlap = moe_overlap_cfg && rt_->chain_enabled() && !pf_prof && !pf_moe_prof;
     double ms_gdp_pre = 0.0, ms_gdp_wy = 0.0, ms_wy_fl = 0.0, ms_gdp_post = 0.0;
     double ms_mqa_pre = 0.0, ms_mqa_att = 0.0, ms_mqa_po = 0.0, ms_moe = 0.0, ms_moe_po = 0.0;
     auto pclk = []() { return std::chrono::steady_clock::now(); };
@@ -1620,6 +1629,8 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
         const uint64_t s_in  = pfh_.streams[cur_s];
         const uint64_t s_out = pfh_.streams[nxt_s];
         const uint64_t s_mid = (bv.ffn_kind == 0) ? s_out : pfh_.streams[2];
+        const bool ovl_moe = moe_overlap && (bv.ffn_kind == 2);
+        uint32_t moe_prev_inflight = 0u;
 
         if (bv.is_gdp) {
             const auto tg0 = pclk();
@@ -1649,7 +1660,16 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
             p_pre.patch_addr(13, bv.gdp_conv);
             p_pre.patch_addr(14, conv_out);
             chain.push_back(&p_pre);
-            if (pf_prof) {
+            if (ovl_moe) {
+                // Run [p_pre, hist/rplan, gather] + inline D2H of s_cnt_ in ONE host wait!
+                // MoE SRAM metadata [36.0..36.26 MiB) is completely disjoint from WY SRAM (<25.1 MiB).
+                DirectPlan& ph = get_hist_plan(T, pfh_.top_idx);
+                DirectPlan& pg = get_gather_plan(T, pfh_.lat, pfh_.top_idx);
+                chain.push_back(&ph);
+                chain.push_back(&pg);
+                rt_->run_chain_io(chain, nullptr, 0, 0, s_cnt_, host_cnt_.data(), kExperts * sizeof(int32_t));
+                chain.clear();
+            } else if (pf_prof) {
                 rt_->flush_patches(chain);
                 rt_->run_chain(chain);
                 chain.clear();
@@ -1664,8 +1684,7 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
                 const bool is_last  = (ti + 1u == n_wy_tiles);
                 const uint32_t wy_slot = (is_first || is_last) ? 0u : ((ti - 1u) % kWyMidSlots);
                 if (!is_first && !is_last && ti > 1u && wy_slot == 0u) {
-                    rt_->flush_patches(chain);
-                    rt_->run_chain(chain);
+                    rt_->run_chain_io(chain, nullptr, 0, 0, 0, nullptr, 0);
                     chain.clear();
                 }
                 DirectPlan& pw = get_pf_gdp_wy_tile(nc_blk, is_first, is_last, wy_slot);
@@ -1711,9 +1730,18 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
                 p_post.patch_addr(16, s_out);
             }
             chain.push_back(&p_post);
-            rt_->flush_patches(chain);
-            rt_->run_chain(chain);
-            if (pf_prof) ms_gdp_post += dms(tg2, pclk());
+            if (ovl_moe) {
+                // Flush WY+post patches synchronously, then launch WY+post asynchronously so CPU LPT +
+                // dynamic MME ECB gen runs completely in parallel with WY+post on the card!
+                rt_->flush_patches(chain);
+                moe_prev_inflight = rt_->submit_chain(chain);
+            } else if (pf_prof) {
+                rt_->flush_patches(chain);
+                rt_->run_chain(chain);
+                ms_gdp_post += dms(tg2, pclk());
+            } else {
+                rt_->run_chain_io(chain, nullptr, 0, 0, 0, nullptr, 0);
+            }
         } else {
             const auto tm0 = pclk();
             const uint32_t mi = uint32_t(bv.mixer_idx);
@@ -1748,9 +1776,15 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
                 p_pre.patch_addr(18, bv.idx_qnb);
                 p_pre.patch_addr(19, bv.idx_wq);
             }
-            DirectPlan* pp = &p_pre;
-            rt_->flush_patches(std::span<DirectPlan* const>(&pp, 1));
-            rt_->run_chain(std::span<DirectPlan* const>(&pp, 1));
+            if (ovl_moe) {
+                DirectPlan& ph = get_hist_plan(T, pfh_.top_idx);
+                DirectPlan& pg = get_gather_plan(T, pfh_.lat, pfh_.top_idx);
+                DirectPlan* pre_ch[] = {&p_pre, &ph, &pg};
+                rt_->run_chain_io(pre_ch, nullptr, 0, 0, s_cnt_, host_cnt_.data(), kExperts * sizeof(int32_t));
+            } else {
+                DirectPlan* pp = &p_pre;
+                rt_->run_chain_io(std::span<DirectPlan* const>(&pp, 1), nullptr, 0, 0, 0, nullptr, 0);
+            }
             const auto tm1 = pclk();
 
             run_pf_mqa_attn(T, st.pos, kc, vc, ikc, iks);
@@ -1764,8 +1798,12 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
             p_po.patch_addr(4, bv.attn_rt);
             p_po.patch_addr(5, s_mid);
             DirectPlan* ppo = &p_po;
-            rt_->flush_patches(std::span<DirectPlan* const>(&ppo, 1));
-            rt_->run_chain(std::span<DirectPlan* const>(&ppo, 1));
+            if (ovl_moe) {
+                rt_->flush_patches(std::span<DirectPlan* const>(&ppo, 1));
+                moe_prev_inflight = rt_->submit_chain(std::span<DirectPlan* const>(&ppo, 1));
+            } else {
+                rt_->run_chain_io(std::span<DirectPlan* const>(&ppo, 1), nullptr, 0, 0, 0, nullptr, 0);
+            }
             if (pf_prof) {
                 const auto tm3 = pclk();
                 ms_mqa_pre += dms(tm0, tm1);
@@ -1776,28 +1814,31 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
 
         if (bv.ffn_kind == 2) {
             const auto tf0 = pclk();
-            run_prefill_moe(T, pfh_.lat, pfh_.top_idx, pfh_.top_rw,
-                            bv.w1_wq, bv.w1_bs, bv.w2_wq, bv.w2_bs, bv.moe_norm, pfh_.comb);
-            const auto tf1 = pclk();
-            DirectPlan& p_mp = get_pf_moe_post(T);
-            p_mp.patch_addr(0, bv.ffn_rl);
-            p_mp.patch_addr(1, bv.ffn_nw);
-            p_mp.patch_addr(2, bv.moe_up.q);
-            p_mp.patch_addr(3, bv.sh_w1.q);
-            p_mp.patch_addr(4, bv.sh_w1.s_int);
-            p_mp.patch_addr(5, bv.sh_w2.q);
-            p_mp.patch_addr(6, bv.moe_up.s_int);
-            p_mp.patch_addr(7, bv.sh_w2.s_int);
-            p_mp.patch_addr(8, bv.ffn_wl);
-            p_mp.patch_addr(9, bv.ffn_rt);
-            p_mp.patch_addr(10, s_out);
-            DirectPlan* pmp = &p_mp;
-            rt_->flush_patches(std::span<DirectPlan* const>(&pmp, 1));
-            rt_->run_chain(std::span<DirectPlan* const>(&pmp, 1));
-            if (pf_prof) {
-                const auto tf2 = pclk();
-                ms_moe    += dms(tf0, tf1);
-                ms_moe_po += dms(tf1, tf2);
+            if (ovl_moe) {
+                finish_prefill_moe_overlapped(T, bv, s_out, moe_prev_inflight);
+            } else {
+                run_prefill_moe(T, pfh_.lat, pfh_.top_idx, pfh_.top_rw,
+                                bv.w1_wq, bv.w1_bs, bv.w2_wq, bv.w2_bs, bv.moe_norm, pfh_.comb);
+                const auto tf1 = pclk();
+                DirectPlan& p_mp = get_pf_moe_post(T);
+                p_mp.patch_addr(0, bv.ffn_rl);
+                p_mp.patch_addr(1, bv.ffn_nw);
+                p_mp.patch_addr(2, bv.moe_up.q);
+                p_mp.patch_addr(3, bv.sh_w1.q);
+                p_mp.patch_addr(4, bv.sh_w1.s_int);
+                p_mp.patch_addr(5, bv.sh_w2.q);
+                p_mp.patch_addr(6, bv.moe_up.s_int);
+                p_mp.patch_addr(7, bv.sh_w2.s_int);
+                p_mp.patch_addr(8, bv.ffn_wl);
+                p_mp.patch_addr(9, bv.ffn_rt);
+                p_mp.patch_addr(10, s_out);
+                DirectPlan* pmp = &p_mp;
+                rt_->run_chain_io(std::span<DirectPlan* const>(&pmp, 1), nullptr, 0, 0, 0, nullptr, 0);
+                if (pf_prof) {
+                    const auto tf2 = pclk();
+                    ms_moe    += dms(tf0, tf1);
+                    ms_moe_po += dms(tf1, tf2);
+                }
             }
         }
         cur_s = nxt_s;
@@ -1822,8 +1863,12 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
         }
         if (want_logits || want_am) p_hd.patch_addr(3, lg_dst);
         DirectPlan* phd = &p_hd;
-        rt_->flush_patches(std::span<DirectPlan* const>(&phd, 1));
-        rt_->run_chain(std::span<DirectPlan* const>(&phd, 1));
+        if (want_am) {
+            rt_->run_chain_io(std::span<DirectPlan* const>(&phd, 1), nullptr, 0, 0,
+                              ds_.argmax, argmax_out, sizeof(int32_t));
+        } else {
+            rt_->run_chain_io(std::span<DirectPlan* const>(&phd, 1), nullptr, 0, 0, 0, nullptr, 0);
+        }
 
         if (want_logits) {
             constexpr size_t V = 262144ull;
@@ -1839,8 +1884,6 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
                 rt_->download_sync(lg_dst, tmp.data(), V * sizeof(float));
                 argmax_out[0] = int32_t(std::max_element(tmp.begin(), tmp.end()) - tmp.begin());
             }
-        } else if (want_am) {
-            rt_->pdma_d2h_sync(ds_.argmax, argmax_out, sizeof(int32_t));
         }
     }
 

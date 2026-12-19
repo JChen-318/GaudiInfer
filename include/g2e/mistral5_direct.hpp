@@ -272,6 +272,14 @@ private:
     DirectPlan& get_act_plan();
     DirectPlan& get_combine_plan(uint32_t T, uint64_t rw_addr, uint64_t norm_w_addr, uint64_t comb_out_addr);
     DirectPlan& get_deq_chunk(bool is_w1, uint32_t ci);
+    bool has_deq_chunk(bool is_w1, uint32_t ci) const { return chunk_plans_.count({is_w1, ci}) != 0; }
+    // Overlapped MoE helper: given host_cnt_ already populated via run_chain_io D2H during p_pre+ph+pg,
+    // runs CPU LPT + dynamic MME ECB gen overlapped with `prev_inflight` (GDP WY/post or MQA post_o),
+    // uploads dyn + e_list + dirty_deq + pc + p_mp in ONE PDMA batch, and runs [w1..act..w2..pc..p_mp] in ONE chain!
+    void finish_prefill_moe_overlapped(uint32_t T,
+                                       const M5DirectBlockView& bv,
+                                       uint64_t s_out,
+                                       uint32_t prev_inflight);
 
     // Direct-SCAL decode plan builders (in src/mistral5_direct_decode.cpp — slot/cap-independent via patch_addr!)
     DirectPlan& get_dec_embed(uint32_t T);
