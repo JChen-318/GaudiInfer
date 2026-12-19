@@ -1268,16 +1268,18 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
                 P->set_mme_merge(false);
                 PfPlanBuilder pb(*P);
 
-                std::array<int, 8> s_gath{}, s_qk{}, s_sm{};
+                std::array<int, 8> s_gath{}, s_qk{}, s_sm{}, s_pv{};
                 for (uint32_t j = 0; j < nb; ++j) {
                     s_gath[j] = (((sp_mask >> j) & 1u) != 0u) ? pb.alloc_sob() : -1;
                     s_qk[j]   = pb.alloc_sob();
                     s_sm[j]   = pb.alloc_sob();
+                    s_pv[j]   = (j + 2u < nb) ? pb.alloc_sob() : -1;
                 }
                 static constexpr uint32_t kSMap[4] = {256u, 512u, 1024u, 2048u};
                 auto emit_gather = [&](uint32_t j) {
                     if (((sp_mask >> j) & 1u) == 0u) return;
                     const uint32_t slot = j & 1u;
+                    const int wait_sob = (j >= 2u) ? s_pv[j - 2u] : -1;
                     const DirectTpcTensor tg[] = {
                         dtp(pfs_.mqa_top_idx,     i32, {2048, 1}),
                         dtp(D0,                   bf,  {D, kPfCapVirt}),
@@ -1286,49 +1288,73 @@ void Mistral5Direct::run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uin
                         dtp(pfs_.mqa_v_sel[slot], bf,  {D, 2048, 1}),
                     };
                     const int tags[] = {int(30 + j), 0, 1, -1, -1};
-                    pb.tpc(isa_.at("m5_mqa_gather_kv_gaudi2"), tg, {}, {256, 1, 1, 1, 1}, 0, 24u, -1, s_gath[j], 0x2, tags);
+                    pb.tpc(isa_.at("m5_mqa_gather_kv_gaudi2"), tg, {}, {256, 1, 1, 1, 1}, 0, 24u, wait_sob, s_gath[j], 0x2, tags);
                 };
-
-                emit_gather(0u);
-                for (uint32_t j = 0; j < nb; ++j) {
+                auto emit_qk = [&](uint32_t j) {
                     const uint32_t slot = j & 1u;
                     const bool is_sp = ((sp_mask >> j) & 1u) != 0u;
-
                     if (!is_sp) {
                         const uint32_t S_tile = kSMap[(dn_mask >> (2u * j)) & 3u];
-                        const std::string sS = std::to_string(S_tile);
-                        pb.mme(pf_mme_.at("p_mqa_qk_" + sR + "_" + sS), D0, D0, pfs_.mqa_scores[slot], -1, s_qk[j],
-                               {int(10 + j), 0, -1, -1});
-                        struct { float sc; int32_t t_off; int32_t sp; } prm{sm_scale, 0, 0};
-                        const DirectTpcTensor ts[] = {
-                            dtp(pfs_.mqa_scores[slot], bf,  {S_tile, R_mqa}),
-                            dtp(pfh_.pos0,             i32, {1}),
-                            dtp(pfs_.mqa_top_idx,      i32, {2048}),
-                            dtp(pfs_.mqa_scores[slot], bf,  {S_tile, R_mqa}),
-                        };
-                        const int stags[] = {-1, int(j), -1};
-                        pb.tpc(isa_.at("m5_pf_mqa_softmax_gaudi2"), ts, dsrf_p(prm), {R_mqa, 1, 1, 1, 1}, 0, 24u,
-                               s_qk[j], s_sm[j], 0x2, {}, stags);
-                        pb.mme(pf_mme_.at("p_mqa_pv_" + sR + "_" + sS), pfs_.mqa_scores[slot], D0, D0, s_sm[j], -1,
-                               {-1, 1, int(20 + j), -1});
+                        const int wait_sob = (j >= 2u) ? s_pv[j - 2u] : -1;
+                        pb.mme(pf_mme_.at("p_mqa_qk_" + sR + "_" + std::to_string(S_tile)), D0, D0,
+                               pfs_.mqa_scores[slot], wait_sob, s_qk[j], {int(10 + j), 0, -1, -1});
                     } else {
                         pb.mme(pf_mme_.at("p_mqa_qk_" + sR + "_2048"), D0, pfs_.mqa_k_sel[slot],
                                pfs_.mqa_scores[slot], s_gath[j], s_qk[j], {int(10 + j), -1, -1, -1});
-                        struct { float sc; int32_t t_off; int32_t sp; } prm{sm_scale, 0, 1};
-                        const DirectTpcTensor ts[] = {
-                            dtp(pfs_.mqa_scores[slot], bf,  {2048, R_mqa}),
-                            dtp(pfh_.pos0,             i32, {1}),
-                            dtp(pfs_.mqa_top_idx,      i32, {2048}),
-                            dtp(pfs_.mqa_scores[slot], bf,  {2048, R_mqa}),
-                        };
-                        const int ttags[] = {-1, -1, int(30 + j), -1};
-                        const int stags[] = {-1, int(j), -1};
-                        pb.tpc(isa_.at("m5_pf_mqa_softmax_gaudi2"), ts, dsrf_p(prm), {R_mqa, 1, 1, 1, 1}, 0, 24u,
-                               s_qk[j], s_sm[j], 0x2, ttags, stags);
-                        pb.mme(pf_mme_.at("p_mqa_pv_" + sR + "_2048"), pfs_.mqa_scores[slot], pfs_.mqa_v_sel[slot],
-                               D0, s_sm[j], -1, {-1, -1, int(20 + j), -1});
                     }
-                    if (j + 1u < nb) emit_gather(j + 1u);
+                };
+                auto emit_sm = [&](uint32_t j) {
+                    const uint32_t slot = j & 1u;
+                    const bool is_sp = ((sp_mask >> j) & 1u) != 0u;
+                    const uint32_t S_tile = is_sp ? 2048u : kSMap[(dn_mask >> (2u * j)) & 3u];
+                    struct { float sc; int32_t t_off; int32_t sp; } prm{sm_scale, 0, is_sp ? 1 : 0};
+                    const DirectTpcTensor ts[] = {
+                        dtp(pfs_.mqa_scores[slot], bf,  {S_tile, R_mqa}),
+                        dtp(pfh_.pos0,             i32, {1}),
+                        dtp(pfs_.mqa_top_idx,      i32, {2048}),
+                        dtp(pfs_.mqa_scores[slot], bf,  {S_tile, R_mqa}),
+                    };
+                    const int ttags_sp[] = {-1, -1, int(30 + j), -1};
+                    const int stags[] = {-1, int(j), -1};
+                    if (is_sp) {
+                        pb.tpc(isa_.at("m5_pf_mqa_softmax_gaudi2"), ts, dsrf_p(prm), {R_mqa, 1, 1, 1, 1}, 0, 24u,
+                               s_qk[j], s_sm[j], 0x2, ttags_sp, stags);
+                    } else {
+                        pb.tpc(isa_.at("m5_pf_mqa_softmax_gaudi2"), ts, dsrf_p(prm), {R_mqa, 1, 1, 1, 1}, 0, 24u,
+                               s_qk[j], s_sm[j], 0x2, {}, stags);
+                    }
+                };
+                auto emit_pv = [&](uint32_t j) {
+                    const uint32_t slot = j & 1u;
+                    const bool is_sp = ((sp_mask >> j) & 1u) != 0u;
+                    if (!is_sp) {
+                        const uint32_t S_tile = kSMap[(dn_mask >> (2u * j)) & 3u];
+                        pb.mme(pf_mme_.at("p_mqa_pv_" + sR + "_" + std::to_string(S_tile)),
+                               pfs_.mqa_scores[slot], D0, D0, s_sm[j], s_pv[j], {-1, 1, int(20 + j), -1});
+                    } else {
+                        pb.mme(pf_mme_.at("p_mqa_pv_" + sR + "_2048"), pfs_.mqa_scores[slot], pfs_.mqa_v_sel[slot],
+                               D0, s_sm[j], s_pv[j], {-1, -1, int(20 + j), -1});
+                    }
+                };
+
+                // Pair-pipelined double-buffered schedule: hides QK+PV and SOB round-trips completely behind TPC
+                // gather+softmax while keeping both MME and TPC wait SOBs in strict FIFO signal order!
+                for (uint32_t j = 0; j < nb; j += 2u) {
+                    if (j + 1u < nb) {
+                        emit_gather(j);
+                        emit_qk(j);
+                        emit_gather(j + 1u);
+                        emit_qk(j + 1u);
+                        emit_sm(j);
+                        emit_pv(j);
+                        emit_sm(j + 1u);
+                        emit_pv(j + 1u);
+                    } else {
+                        emit_gather(j);
+                        emit_qk(j);
+                        emit_sm(j);
+                        emit_pv(j);
+                    }
                 }
                 P->prepare();
                 it = pf_mqa_sparse_plans_.emplace(akey, std::move(P)).first;
