@@ -130,13 +130,13 @@ ENGINE_SPECS = {
         "id": "mistral5",
         "name": "Mistral 5 Nano (95B-A7B)",
         "short": "Mistral5-95B",
-        "subtitle": "MXFP4 512E MoE + GDP (Householder-3) + DSA 稀疏 MQA · 1M 上下文",
+        "subtitle": "MXFP4 512E MoE + GDP (Householder-3) + DSA 稀疏 MQA · 1M 上下文 · Vision",
         "kind": "chat",
         "port": int(os.environ.get("G2E_M5_PORT", "8006")),
         "binary": "g2e_mistral5_server",
         "fallback_binary": "g2e_server",
         "hbm_est": "~55 GiB 权重 + 动态 KV (~35 GiB · 满 1M 仅 10 GiB)",
-        "speed_hint": "MXFP4 原生 TPC · 3 档思考力度 (low/high/max) · 1M 上下文",
+        "speed_hint": "MXFP4 原生 TPC · 3 档思考力度 (low/high/max) · 1M 上下文 · 看图",
     },
     "qwen21": {
         "id": "qwen21",
@@ -381,6 +381,9 @@ def build_engine_command(engine_id: str):
             "--kv-cache-gib", "0",
             "--reasoning-parser", "mistral",
         ]
+        vpath = pack("G2E_M5_VISION_PACK", "nemochonk-nano-95b-vision.g2w", "nemochonk/nano_vision.g2w")
+        if os.path.exists(vpath):
+            cmd.extend(["--vision-pack", vpath])
     elif engine_id == "qwen21":
         cmd = [
             bin_path,
@@ -1374,7 +1377,7 @@ class TelemetryStore:
                     banner["direct_engine"] = short
                 elif "dynamic KV caches:" in msg:
                     banner["kv_summary"] = short
-                elif "target weights " in msg:
+                elif "target weights " in msg or "mistral5 weights " in msg:
                     banner["target_weights"] = short
                 elif "drafter weights " in msg:
                     banner["drafter_weights"] = short
@@ -1531,8 +1534,14 @@ def active_chat_engine() -> str:
 def stream_chat_events(messages: list, max_tokens: int, temperature: float, enable_thinking: bool = True):
     eid = active_chat_engine()
     llm_url = f"http://127.0.0.1:{ENGINE_SPECS[eid]['port']}"
+    model_names = {
+        "inkling": "inkling-2-mini",
+        "qwen4moe": "qwen4-35b-a3b",
+        "qwen4exp": "qwen3.8-flash-next",
+        "mistral5": "mistral5-nano-95b",
+    }
     payload = {
-        "model": "inkling-2-mini" if eid == "inkling" else ("qwen4-35b-a3b" if eid == "qwen4moe" else ("qwen3.8-flash-next" if eid == "qwen4exp" else "qwen3.8-27b")),
+        "model": model_names.get(eid, "qwen3.8-27b"),
         "messages": messages,
         "max_tokens": max(1, min(int(max_tokens), 8192)),
         "temperature": max(0.0, min(float(temperature), 2.0)),
@@ -1543,6 +1552,8 @@ def stream_chat_events(messages: list, max_tokens: int, temperature: float, enab
         # the Inkling template's switch is reasoning_effort (none, low, ..., max); its default thinks
         if not enable_thinking:
             payload["reasoning_effort"] = "none"
+    elif eid == "mistral5":
+        payload["reasoning_effort"] = "high" if enable_thinking else "low"
     else:
         payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
         if payload["temperature"] > 0.0:
