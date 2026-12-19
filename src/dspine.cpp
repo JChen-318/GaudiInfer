@@ -472,10 +472,11 @@ void DSpine::append_context(const DeviceBuffer& feats, uint64_t slot_stride, uin
                             uint32_t marked, uint32_t src_row) {
     if (!n) return;
     const uint64_t H = hidden_, D = head_dim_, KV = kv_heads_, R2 = D / 2;
-    // a verification's rows (n <= kBlock, features rows 0..kBlock-1 exist): one kBlock-row launch; rows past n are
-    // written into slots that hold positions outside every window (ring = window + kBlock) or nothing yet, and stay
-    // unmarked until a later append writes them properly
-    const bool whole = n <= kBlock && (pos % ring_) + kBlock <= ring_;
+    // a verification's rows (n <= kBlock, features rows src_row..src_row+kBlock-1 exist): one kBlock-row launch; rows
+    // past n are written into slots that hold positions outside every window (ring = window + kBlock) or nothing yet,
+    // and stay unmarked until a later append writes them properly
+    const bool whole = n <= kBlock && (pos % ring_) + kBlock <= ring_ && pos + kBlock <= max_ctx_ + kBlock &&
+                       (uint64_t(src_row) + kBlock) * H * 2 <= slot_stride;
     for (uint32_t done = 0, i = 0; done < n; ++i) {
         const uint32_t slot = (pos + done) % ring_;
         const uint32_t m = std::min<uint32_t>({512u, n - done, ring_ - slot});
