@@ -310,6 +310,7 @@ private:
     DirectPlan& get_pf_embed(uint32_t T);
     DirectPlan& get_pf_gdp_pre(uint32_t T, bool is_moe);
     DirectPlan& get_pf_gdp_wy_tile(uint32_t nc_blk, bool is_first, bool is_last, uint32_t slot_idx);
+    DirectPlan& get_pf_gdp_seq1(uint32_t T);
     DirectPlan& get_pf_gdp_post(uint32_t T, int ffn_kind);
     DirectPlan& get_pf_moe_post(uint32_t T);
     DirectPlan& get_pf_mqa_pre(uint32_t T, bool is_moe, bool need_iq, bool use_f8_ik);
@@ -459,6 +460,7 @@ private:
     std::map<uint32_t, std::unique_ptr<DirectPlan>> pf_embed_plans_;
     std::map<std::pair<uint32_t, bool>, std::unique_ptr<DirectPlan>> pf_gdp_pre_plans_;
     std::map<std::tuple<uint32_t, bool, bool, uint32_t>, std::unique_ptr<DirectPlan>> pf_gdp_wy_plans_;
+    std::map<uint32_t, std::unique_ptr<DirectPlan>> pf_gdp_seq1_plans_;
     std::map<std::pair<uint32_t, int>, std::unique_ptr<DirectPlan>> pf_gdp_post_plans_;
     std::map<uint32_t, std::unique_ptr<DirectPlan>> pf_moe_post_plans_;
     std::map<std::tuple<uint32_t, bool, bool, bool>, std::unique_ptr<DirectPlan>> pf_mqa_pre_plans_;

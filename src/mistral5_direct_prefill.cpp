@@ -118,6 +118,7 @@ void Mistral5Direct::init_prefill() {
     static const char* kPfKernels[] = {
         "m5_gdp_chunk16_prep_gaudi2",
         "m5_gdp_chunk16_wy_gaudi2",
+        "m5_pf_gdp_seq1_gaudi2",
         "m5_pf_gdp_state_gaudi2",
         "m5_pf_idx_tilemax_gaudi2",
         "m5_pf_idx_topk2048_1tpc_gaudi2",
@@ -661,6 +662,41 @@ DirectPlan& Mistral5Direct::get_pf_gdp_wy_tile(uint32_t nc_blk, bool is_first, b
     P->prepare();
     auto& ref = *P;
     pf_gdp_wy_plans_.emplace(key, std::move(P));
+    return ref;
+}
+
+// Exact F32 wave-pipelined 1-head-per-TPC GDP recurrence (zero MMEs, zero SRAM, single TPC launch, T_valid SRF!).
+// Patch tags: 0=ssm_in, 1=a_log, 2=dt_bias, 3=ssm_out; SRF tag 0 = n_rows (T_valid).
+DirectPlan& Mistral5Direct::get_pf_gdp_seq1(uint32_t T) {
+    auto it = pf_gdp_seq1_plans_.find(T);
+    if (it != pf_gdp_seq1_plans_.end()) return *it->second;
+
+    const auto bf = DType::BF16, f32 = DType::F32;
+    const uint32_t NH = 24, DK = 128, DV = 64, CC = 16896, DB = 96;
+    const uint64_t D0 = pfh_.streams[0];
+
+    auto P = std::make_unique<DirectPlan>(*rt_);
+    P->set_tpc_merge(false);
+    P->set_tpc_lean(true);
+    PfPlanBuilder pb(*P);
+
+    const int32_t n_rows = int32_t(T);
+    const DirectTpcTensor ts[] = {
+        dtp(D0,         f32, {DK, DV, NH}),
+        dtp(pfh_.qkv_c, bf,  {CC, T}),
+        dtp(pfh_.db,    bf,  {DB, T}),
+        dtp(D0,         f32, {NH}),
+        dtp(D0,         f32, {NH}),
+        dtp(D0,         f32, {DK, DV, NH}),
+        dtp(pfh_.gdp_y, f32, {DV, NH, T}),
+    };
+    const int ttags[] = {0, -1, -1, 1, 2, 3, -1};
+    const int stags[] = {0};
+    pb.tpc(isa_.at("m5_pf_gdp_seq1_gaudi2"), ts, dsrf_p(n_rows), {NH, 1, 1, 1, 1}, 0, NH, -1, -1, 0x2, ttags, stags);
+
+    P->prepare();
+    auto& ref = *P;
+    pf_gdp_seq1_plans_.emplace(T, std::move(P));
     return ref;
 }
 
@@ -1706,26 +1742,40 @@ void Mistral5Direct::run_prefill(std::span<const int32_t> tokens,
             }
             const auto tg1 = pclk();
 
-            constexpr uint32_t kWyMidSlots = 30u;
-            const uint32_t T_blk = nc_blk * 16u;
-            for (uint32_t ti = 0; ti < n_wy_tiles; ++ti) {
-                const bool is_first = (ti == 0u);
-                const bool is_last  = (ti + 1u == n_wy_tiles);
-                const uint32_t wy_slot = (is_first || is_last) ? 0u : ((ti - 1u) % kWyMidSlots);
-                if (!is_first && !is_last && ti > 1u && wy_slot == 0u) {
-                    rt_->run_chain_io(chain, nullptr, 0, 0, 0, nullptr, 0);
-                    chain.clear();
+            static const bool force_gdp_wy = [] {
+                const char* e = std::getenv("G2E_M5_GDP_WY");
+                return e && std::string(e) == "1";
+            }();
+            if (!force_gdp_wy) {
+                DirectPlan& ps = get_pf_gdp_seq1(T);
+                ps.patch_addr(0, ssm_in);
+                ps.patch_addr(1, bv.gdp_alog);
+                ps.patch_addr(2, bv.gdp_dtb);
+                ps.patch_addr(3, ssm_out);
+                ps.patch_srf(0, T);
+                chain.push_back(&ps);
+            } else {
+                constexpr uint32_t kWyMidSlots = 30u;
+                const uint32_t T_blk = nc_blk * 16u;
+                for (uint32_t ti = 0; ti < n_wy_tiles; ++ti) {
+                    const bool is_first = (ti == 0u);
+                    const bool is_last  = (ti + 1u == n_wy_tiles);
+                    const uint32_t wy_slot = (is_first || is_last) ? 0u : ((ti - 1u) % kWyMidSlots);
+                    if (!is_first && !is_last && ti > 1u && wy_slot == 0u) {
+                        rt_->run_chain_io(chain, nullptr, 0, 0, 0, nullptr, 0);
+                        chain.clear();
+                    }
+                    DirectPlan& pw = get_pf_gdp_wy_tile(nc_blk, is_first, is_last, wy_slot);
+                    const uint64_t t_tile = uint64_t(ti) * T_blk;
+                    pw.patch_addr(0, bv.gdp_alog);
+                    pw.patch_addr(1, bv.gdp_dtb);
+                    if (is_first) pw.patch_addr(2, ssm_in);
+                    if (is_last)  pw.patch_addr(3, ssm_out);
+                    pw.patch_addr(4, pfh_.qkv_c + t_tile * 16896ull * 2ull);
+                    pw.patch_addr(5, pfh_.db    + t_tile * 96ull    * 2ull);
+                    pw.patch_addr(6, pfh_.gdp_y + t_tile * 64ull * 24ull * 4ull);
+                    chain.push_back(&pw);
                 }
-                DirectPlan& pw = get_pf_gdp_wy_tile(nc_blk, is_first, is_last, wy_slot);
-                const uint64_t t_tile = uint64_t(ti) * T_blk;
-                pw.patch_addr(0, bv.gdp_alog);
-                pw.patch_addr(1, bv.gdp_dtb);
-                if (is_first) pw.patch_addr(2, ssm_in);
-                if (is_last)  pw.patch_addr(3, ssm_out);
-                pw.patch_addr(4, pfh_.qkv_c + t_tile * 16896ull * 2ull);
-                pw.patch_addr(5, pfh_.db    + t_tile * 96ull    * 2ull);
-                pw.patch_addr(6, pfh_.gdp_y + t_tile * 64ull * 24ull * 4ull);
-                chain.push_back(&pw);
             }
             if (pf_prof) {
                 const auto tfw0 = pclk();
