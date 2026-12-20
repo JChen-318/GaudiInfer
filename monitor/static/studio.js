@@ -18,8 +18,9 @@ const I18N = {
     elapsed: '耗时', view_logs: '查看日志', start: '启动', stop: '停止', loading: '加载中…',
     clear: '清空', refresh: '刷新', send: '发送', close_esc: '关闭 (Esc)', download: '下载', del: '删',
     need_llm_t: '对话模型当前未加载',
-    need_llm_s: '单卡 Gaudi2 每次常驻一个模型，点击右侧按钮一键切换（/dev/shm 加载极速就绪）',
-    launch_llm: '一键启动 Qwen3.8-27B', launch_q4e: '一键启动 Qwen3.8-Flash-Next', launch_ink: '一键启动 Inkling-2-Mini',
+    need_llm_s: '单卡 Gaudi2 每次常驻一个模型，每个模型使用独立端口（:8001–:8007），点击右侧一键切换',
+    launch_llm: 'Qwen3.8-27B (:8001)', launch_q4m: 'Qwen4-35B-A3B (:8005)', launch_q4e: 'Qwen3.8-Flash-Next (:8004)',
+    launch_ink: 'Inkling-2-Mini (:8003)', launch_m5: 'Mistral 5 Nano (:8006)', launch_m15: 'Muse-1.5-30B (:8007)',
     need_q21_t: 'Qwen-Image-2.1-Turbo 当前未加载',
     need_q21_s: '1024² 文生图 2.3s、1–4 图编辑 4.2s（占用 22.6 GiB HBM）',
     launch_q21: '一键启动 Qwen 2.1 生图',
@@ -30,7 +31,7 @@ const I18N = {
     need_h3_s: '支持文生音视频（T2VA）、首帧生视频（I2VA）与首尾帧过渡（FL2VA），同步生成双声道音频',
     launch_h3: '一键启动 H3 视频',
 
-    chat_cfg_t: '对话设置', chat_cfg_s: 'Qwen3.8-27B / Flash-Next / Inkling · 视觉多模态', chat_new: '新对话',
+    chat_cfg_t: '对话设置', chat_cfg_s: '6 大 LLM 独立端口 · 支持视觉多模态与思考', chat_new: '新对话',
     chat_think: '开启深度思考 (Thinking)', chat_temp: '温度 Temp', chat_max: '最大输出',
     chat_sys: '系统提示词 (可选)', chat_sys_ph: '例如：你是一个专业视觉与代码助手，回答简洁直接。',
     quick_presets: '快捷提示', chat_add_img: '📎 图片', chat_add_img_tip: '上传图片给 27B 分析',
@@ -108,11 +109,12 @@ const I18N = {
     peak: '峰值', limit: '上限', unavail: '不可用', not_loaded: '未加载模型', not_running: '未运行',
     waiting_data: '等待采样数据…', total_t: '总耗时', encode_t: '编码', frames_u: '帧',
     eng_hints: {
-      llm: ['~33 GiB + 动态 KV', '~180–210 tok/s · 看图 + 思考'],
-      qwen4moe: ['~39 GiB 权重/引擎 + 动态 KV (~50 GiB · 8 槽位 / 满 1M 仅 22.7 GiB)', 'Prefill 30.1K+ (1M 均值 ~24K) · Decode 200–367 tok/s · 1M 上下文 · 看图'],
-      qwen4exp: ['~73 GiB + 动态 KV', 'NVFP4 512E MoE · 看图 + 思考 · 256K'],
-      inkling: ['~28 GiB + 动态 KV', '~130–200 tok/s · 看图 + 思考 · 1M'],
-      mistral5: ['~55 GiB 权重 + 动态 KV (~35 GiB · 满 1M 仅 10 GiB)', 'MXFP4 原生 TPC · 3 档思考力度 (low/high/max) · 1M 上下文 · 看图'],
+      llm: ['~33 GiB + 动态 KV', '~180–270 tok/s · 看图 + 思考 · 256K'],
+      qwen4moe: ['~39 GiB + 动态 KV', '200–367 tok/s · Hybrid-4/8 · 1M · 看图'],
+      qwen4exp: ['~76.6 GiB + 动态 KV', '145–260 tok/s · NVFP4 + DF2 · 256K · 看图'],
+      inkling: ['~50 GiB + 动态 KV', '90–170 tok/s · Looped MoE · 1M · 看图'],
+      mistral5: ['~55 GiB + 动态 KV', '125–204 tok/s · MXFP4 + MTP-3 · 1M · 看图'],
+      muse15: ['~34 GiB + 5G VC KV', '150–650 tok/s · DFlash2-b16 + VC · 256K'],
       qwen21: ['22.6 GiB', '1024² 约 2.3s · 编辑约 4.2s'],
       h3_image: ['56.9 GiB', '2K 约 4.6s · 4K 16MP 约 22s'],
       h3: ['~62 GiB', '480p/768p 5–15s 同步双声道'],
@@ -170,8 +172,9 @@ const I18N = {
     elapsed: 'Elapsed', view_logs: 'Logs', start: 'Start', stop: 'Stop', loading: 'Loading…',
     clear: 'Clear', refresh: 'Refresh', send: 'Send', close_esc: 'Close (Esc)', download: 'Download', del: 'Del',
     need_llm_t: 'No chat model is loaded',
-    need_llm_s: 'Single Gaudi2 hosts one engine at a time. Click right to switch (fast load from /dev/shm).',
-    launch_llm: 'Launch Qwen3.8-27B', launch_q4e: 'Launch Qwen3.8-Flash-Next', launch_ink: 'Launch Inkling-2-Mini',
+    need_llm_s: 'Single Gaudi2 hosts one engine at a time; each uses its own port (:8001–:8007). Click right to switch.',
+    launch_llm: 'Qwen3.8-27B (:8001)', launch_q4m: 'Qwen4-35B-A3B (:8005)', launch_q4e: 'Qwen3.8-Flash-Next (:8004)',
+    launch_ink: 'Inkling-2-Mini (:8003)', launch_m5: 'Mistral 5 Nano (:8006)', launch_m15: 'Muse-1.5-30B (:8007)',
     need_q21_t: 'Qwen-Image-2.1-Turbo is not loaded',
     need_q21_s: '1024² T2I in ~2.3s, 1–4 ref editing in ~4.2s (22.6 GiB HBM).',
     launch_q21: 'Launch Qwen 2.1 Image',
@@ -182,7 +185,7 @@ const I18N = {
     need_h3_s: 'Text-to-Video+Audio (T2VA), First-Frame (I2VA) & First/Last-Frame (FL2VA) with stereo audio.',
     launch_h3: 'Launch H3 Video',
 
-    chat_cfg_t: 'Chat Settings', chat_cfg_s: 'Qwen3.8-27B / Flash-Next / Inkling · Multimodal Vision', chat_new: 'New Chat',
+    chat_cfg_t: 'Chat Settings', chat_cfg_s: '6 LLMs on dedicated ports · Vision & Thinking', chat_new: 'New Chat',
     chat_think: 'Enable Thinking', chat_temp: 'Temperature', chat_max: 'Max Tokens',
     chat_sys: 'System Prompt (Optional)', chat_sys_ph: 'e.g., You are a concise vision & coding assistant.',
     quick_presets: 'Quick Presets', chat_add_img: '📎 Image', chat_add_img_tip: 'Attach image(s) for 27B Vision',
@@ -259,11 +262,12 @@ const I18N = {
     peak: 'Max', limit: 'Limit', unavail: 'Unavailable', not_loaded: 'No model loaded', not_running: 'Stopped',
     waiting_data: 'Waiting for samples…', total_t: 'Total', encode_t: 'Encode', frames_u: 'f',
     eng_hints: {
-      llm: ['~33 GiB + Dynamic KV', '~180–210 tok/s · Vision + Thinking'],
-      qwen4moe: ['~39 GiB weights/engine + Dynamic KV (~50 GiB · 8 slots / 1M only 22.7 GiB)', 'Prefill 30.1K+ (1M avg ~24K) · Decode 200–367 tok/s · 1M · Vision'],
-      qwen4exp: ['~73 GiB + Dynamic KV', 'NVFP4 512E MoE · Vision + Thinking · 256K'],
-      inkling: ['~28 GiB + Dynamic KV', '~130–200 tok/s · Vision + Thinking · 1M'],
-      mistral5: ['~55 GiB weights + Dynamic KV (~35 GiB · 1M only 10 GiB)', 'MXFP4 native TPC · 3-level thinking (low/high/max) · 1M · Vision'],
+      llm: ['~33 GiB + Dynamic KV', '~180–270 tok/s · Vision + Thinking · 256K'],
+      qwen4moe: ['~39 GiB + Dynamic KV', '200–367 tok/s · Hybrid-4/8 · 1M · Vision'],
+      qwen4exp: ['~76.6 GiB + Dynamic KV', '145–260 tok/s · NVFP4 + DF2 · 256K · Vision'],
+      inkling: ['~50 GiB + Dynamic KV', '90–170 tok/s · Looped MoE · 1M · Vision'],
+      mistral5: ['~55 GiB + Dynamic KV', '125–204 tok/s · MXFP4 + MTP-3 · 1M · Vision'],
+      muse15: ['~34 GiB + 5G VC KV', '150–650 tok/s · DFlash2-b16 + VC · 256K'],
       qwen21: ['22.6 GiB', '1024² ~2.3s · Edit ~4.2s'],
       h3_image: ['56.9 GiB', '2K ~4.6s · 4K 16MP ~22s'],
       h3: ['~62 GiB', '480p/768p 5–15s Stereo Audio'],
@@ -688,7 +692,7 @@ function renderEngineStrip(snap) {
     }
     return `<div class="eng-card ${cls}">
       <div class="eng-info" style="cursor:pointer" onclick="switchView('${it.kind === 'chat' ? 'llm' : it.id}')">
-        <div class="eng-name"><i class="sdot ${dot}"></i>${esc(it.name)}</div>
+        <div class="eng-name"><i class="sdot ${dot}"></i>${esc(it.name)}${it.port ? `<span class="port-tag">:${it.port}</span>` : ''}</div>
         <div class="eng-meta">${esc(hbmStr)} · ${esc(spdStr)}</div>
       </div>
       ${btnHtml}
@@ -1250,7 +1254,7 @@ function renderMonitor(snap) {
   $('chModel').textContent = E.model || t('not_loaded');
   $('chEngine').textContent = mode === 'idle' ? `Gaudi2 ${t('idle')}` : `${E.url?.replace(/^https?:\/\//, '')} · Direct MME + SRAM`;
   $('hwSub').textContent = `Intel Gaudi2 ${hw.name || 'HL-225'}`;
-  const chatMode = mode === 'llm' || mode === 'qwen4moe' || mode === 'inkling' || mode === 'qwen4exp' || mode === 'mistral5';
+  const chatMode = ['llm', 'qwen4moe', 'qwen4exp', 'inkling', 'mistral5', 'muse15'].includes(mode);
   $('chCtx').textContent = chatMode ? (E.max_model_len ? Math.round(E.max_model_len / 1024) + 'K' : '256K')
     : (st.completed != null ? (en ? `${st.completed} done` : `已完成 ${st.completed}`) : t('idle'));
   $('lastUpd').textContent = hms(snap.timestamp || Date.now() / 1000);
@@ -1358,7 +1362,11 @@ function renderMonitor(snap) {
 
     $('kl3').textContent = en ? 'Speculative Accept' : '投机接受效率'; $('ku3').textContent = en ? 'tok/rnd' : 'tok/轮';
     tween($('vSpec'), (liveDec && lv.tok_per_round > 0) ? lv.tok_per_round : last?.tok_per_round, 2);
-    $('bSpec').textContent = st.drafter || (mode === 'inkling' ? 'DSpark' : mode === 'qwen4exp' ? 'NVFP4' : mode === 'mistral5' ? 'MTP-3' : 'DSpine-b16');
+    const specFb = {
+      inkling: 'DSpark', qwen4exp: 'DFlash2-B8', qwen4moe: 'Hybrid-4/8',
+      mistral5: 'MTP-3', muse15: 'DFlash2-b16 + VC', llm: 'DSpine-b16',
+    };
+    $('bSpec').textContent = st.drafter || specFb[mode] || 'DSpine-b16';
     $('mSpecAvg').textContent = fmt(avg(recent, r => r.tok_per_round), 2);
     $('mSpecRounds').textContent = last ? fmt(last.rounds) : '–';
     spark($('spSpec'), chron.map(r => r.tok_per_round), cssv('--indigo'));

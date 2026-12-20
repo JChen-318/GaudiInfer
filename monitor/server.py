@@ -2,11 +2,15 @@
 """GaudiInfer Studio & Monitor WebUI server (pure Python 3 stdlib, zero pip deps).
 
 Unified workbench + real-time hardware telemetry + one-click engine switcher for:
-  - llm       : Qwen3.8-27B FP8 + DSpine-b16 + Vision (:8001)
+  - llm       : Qwen3.8-27B FP8 + DSpeed/DSpine-b16 + Vision (:8001)
   - inkling   : Inkling-2-Mini looped MoE + DSpark + Vision (:8003, docs/inkling2.md)
+  - qwen4exp  : Qwen3.8-Flash-Next NVFP4 MoE + DFlash2 + Vision (:8004)
+  - qwen4moe  : Qwen4-35B-A3B FP8 MoE + Hybrid-4/8 MTP+DFlash2 + Vision (:8005)
+  - mistral5  : NemoChonk-Nano-95B-A7B MXFP4 MoE + MTP-3 + Vision (:8006)
+  - muse15    : Muse-Glimmer-1.5-30B FP8 + DFlash2-b16 + VeriCompact (:8007)
+  - h3        : MiniMax-H3 Video + Stereo Audio T2VA / FL2VA (:8097)
   - qwen21    : Qwen-Image-2.1-Turbo T2I & 1-4 Ref Edit (:8098)
   - h3_image  : MiniMax-H3-Image 2K/4K 16MP T2I & 1-16 Ref Edit (:8099)
-  - h3        : MiniMax-H3 Video + Stereo Audio T2VA / FL2VA (:8097)
 """
 import base64
 import collections
@@ -138,6 +142,17 @@ ENGINE_SPECS = {
         "hbm_est": "~55 GiB 权重 + 动态 KV (~35 GiB · 满 1M 仅 10 GiB)",
         "speed_hint": "MXFP4 原生 TPC · 3 档思考力度 (low/high/max) · 1M 上下文 · 看图",
     },
+    "muse15": {
+        "id": "muse15",
+        "name": "Muse-Glimmer-1.5-30B",
+        "short": "Muse-1.5",
+        "subtitle": "FP8 + DFlash2-b16 + VeriCompact (3L NoPE) · 256K 上下文",
+        "kind": "chat",
+        "port": int(os.environ.get("G2E_M15_PORT", "8007")),
+        "binary": "g2e_muse15_server",
+        "hbm_est": "~34 GiB 权重 + 5 GiB VC 全长 KV + 动态 KV",
+        "speed_hint": "Direct-SCAL · 长上下文 ~150–650 tok/s (VC 默认开启)",
+    },
     "qwen21": {
         "id": "qwen21",
         "name": "Qwen-Image-2.1-Turbo",
@@ -173,7 +188,7 @@ ENGINE_SPECS = {
     },
 }
 
-ENGINE_ORDER = ["llm", "qwen4moe", "qwen4exp", "inkling", "mistral5", "qwen21", "h3_image", "h3"]
+ENGINE_ORDER = ["llm", "qwen4moe", "qwen4exp", "inkling", "mistral5", "muse15", "qwen21", "h3_image", "h3"]
 CHAT_ENGINES = [e for e in ENGINE_ORDER if ENGINE_SPECS[e]["kind"] == "chat"]
 
 REQ_RE = re.compile(
@@ -384,6 +399,24 @@ def build_engine_command(engine_id: str):
         vpath = pack("G2E_M5_VISION_PACK", "nemochonk-nano-95b-vision.g2w", "nemochonk/nano_vision.g2w")
         if os.path.exists(vpath):
             cmd.extend(["--vision-pack", vpath])
+    elif engine_id == "muse15":
+        env["G2E_M15_TPC_LEAN"] = os.environ.get("G2E_M15_TPC_LEAN", "1")
+        if "G2E_M15_VC" in os.environ:
+            env["G2E_M15_VC"] = os.environ["G2E_M15_VC"]
+        shm = pathlib.Path("/dev/shm/g2e")
+        pack = lambda env_name, *names: os.environ.get(env_name) or pick_existing(
+            *[d / n for n in names for d in (shm, PACKS_DIR)])
+        cmd = [
+            bin_path,
+            "--model-dir", os.environ.get("G2E_M15_MODEL_DIR", str(MODELS_DIR / "Muse-Glimmer-1.5-30B")),
+            "--target-pack", pack("G2E_M15_TARGET_PACK", "muse15-30b-fp8.g2w"),
+            "--draft-pack", pack("G2E_M15_DRAFT_PACK", "muse15-30b-dflash2-fp8.g2w"),
+            "--served-model-name", "Muse-Glimmer-1.5-30B",
+            "--host", "0.0.0.0",
+            "--port", port,
+            "--max-model-len", os.environ.get("G2E_M15_MAX_MODEL_LEN", "262144"),
+            "--spec-mode", os.environ.get("G2E_M15_SPEC_MODE", "dflash2"),
+        ]
     elif engine_id == "qwen21":
         cmd = [
             bin_path,
@@ -1535,13 +1568,15 @@ def stream_chat_events(messages: list, max_tokens: int, temperature: float, enab
     eid = active_chat_engine()
     llm_url = f"http://127.0.0.1:{ENGINE_SPECS[eid]['port']}"
     model_names = {
+        "llm": "Qwen3.8-27B",
         "inkling": "inkling-2-mini",
         "qwen4moe": "qwen4-35b-a3b",
         "qwen4exp": "qwen3.8-flash-next",
         "mistral5": "mistral5-nano-95b",
+        "muse15": "Muse-Glimmer-1.5-30B",
     }
     payload = {
-        "model": model_names.get(eid, "qwen3.8-27b"),
+        "model": model_names.get(eid, "Qwen3.8-27B"),
         "messages": messages,
         "max_tokens": max(1, min(int(max_tokens), 8192)),
         "temperature": max(0.0, min(float(temperature), 2.0)),
@@ -1558,7 +1593,7 @@ def stream_chat_events(messages: list, max_tokens: int, temperature: float, enab
         payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
         if payload["temperature"] > 0.0:
             payload["top_p"] = 0.95
-            payload["top_k"] = 20
+            payload["top_k"] = 64 if eid == "muse15" else 20
     req = urllib.request.Request(
         f"{llm_url}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),

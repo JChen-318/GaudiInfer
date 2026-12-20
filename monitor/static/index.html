@@ -60,15 +60,20 @@
   <!-- ==================== VIEW 1: 27B CHAT + VLM ==================== -->
   <section class="view" id="v-llm">
     <div class="need-engine" id="need-llm">
-      <div><b data-i18n="need_llm_t">对话模型当前未加载</b><div class="card-sub" data-i18n="need_llm_s">单卡 Gaudi2 每次常驻一个模型，点击右侧按钮一键切换（/dev/shm 加载极速就绪）</div></div>
-      <button class="btn primary" onclick="switchEngine('llm')" data-i18n="launch_llm">一键启动 Qwen3.8-27B</button>
-      <button class="btn" onclick="switchEngine('qwen4exp')" data-i18n="launch_q4e">一键启动 Qwen3.8-Flash-Next</button>
-      <button class="btn" onclick="switchEngine('inkling')" data-i18n="launch_ink">一键启动 Inkling-2-Mini</button>
+      <div><b data-i18n="need_llm_t">对话模型当前未加载</b><div class="card-sub" data-i18n="need_llm_s">单卡 Gaudi2 每次常驻一个模型，每个模型使用独立端口（:8001–:8007），点击右侧一键切换</div></div>
+      <div class="need-actions">
+        <button class="btn primary" onclick="switchEngine('llm')" data-i18n="launch_llm">Qwen3.8-27B (:8001)</button>
+        <button class="btn" onclick="switchEngine('qwen4moe')" data-i18n="launch_q4m">Qwen4-35B-A3B (:8005)</button>
+        <button class="btn" onclick="switchEngine('qwen4exp')" data-i18n="launch_q4e">Qwen3.8-Flash-Next (:8004)</button>
+        <button class="btn" onclick="switchEngine('inkling')" data-i18n="launch_ink">Inkling-2-Mini (:8003)</button>
+        <button class="btn" onclick="switchEngine('mistral5')" data-i18n="launch_m5">Mistral 5 Nano (:8006)</button>
+        <button class="btn" onclick="switchEngine('muse15')" data-i18n="launch_m15">Muse-1.5-30B (:8007)</button>
+      </div>
     </div>
     <div class="chat-wrap">
       <div class="card">
         <div class="card-head" style="margin-bottom:12px">
-          <div><div class="card-title" data-i18n="chat_cfg_t">对话设置</div><div class="card-sub" data-i18n="chat_cfg_s">Qwen3.8-27B / Inkling-2-Mini · 视觉多模态</div></div>
+          <div><div class="card-title" data-i18n="chat_cfg_t">对话设置</div><div class="card-sub" data-i18n="chat_cfg_s">6 大 LLM 独立端口 · 支持视觉多模态与思考</div></div>
           <button class="btn sm" id="chatClear" data-i18n="chat_new">新对话</button>
         </div>
         <div class="fld">
