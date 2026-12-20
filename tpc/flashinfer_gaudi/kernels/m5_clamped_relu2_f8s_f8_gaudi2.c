@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Mistral 5 Direct-SCAL Fused FP8-Rescale + 4-Way Interleaved Pade Clamped-ReLU2 + Row-Wide FP8 Quant!
-// Kills m5_fp8_rescale_bf16(sh1/dense_w1) AND uses 3x faster Pade tanh on all 32 FFN/MoE blocks!
+// L0C-cached w_sc_int + precomputed butterfly masks + BF16 vmax & Pass 2 scaling!
 // Tensors (dim 0 fastest):
 //   raw      bf16 [D, T]      (D in {4096, 12288}, multiple of 256)
 //   x_sc     f32  [1, T]
@@ -21,24 +21,33 @@ void main(tensor raw, tensor x_sc, tensor w_sc_int, tensor out_f8, tensor out_sc
     const int NV = D >> 7;
     const float inv_scale = ink_srecip(clamp_scale);
 
+    const uint64 l8  = read_lane_id_4b_b() & 7u;
+    const uint64 c4u = ((l8 ^ 4u) | 0x80u) * 0x01010101u;
+    const uint64 c2u = ((l8 ^ 2u) | 0x80u) * 0x01010101u;
+    const uint64 c1u = ((l8 ^ 1u) | 0x80u) * 0x01010101u;
+    const uchar256 c4 = *((uchar256*)&c4u);
+    const uchar256 c2 = *((uchar256*)&c2u);
+    const uchar256 c1 = *((uchar256*)&c1u);
+
     for (int t = start[0]; t < end[0]; ++t) {
         int5 xc = {0, t, 0, 0, 0};
         const float64 xs = (float64)s_f32_ld_g((__global__ float*)gen_addr(xc, x_sc));
-        float64 vmax = (float64)1.0e-12f;
+        bfloat128 mx = (bfloat128)(bf16)0.0f;
 
+        #pragma loop_unroll(1)
         for (int v = 0; v < NV; v += 2) {
             const int d0 = v << 7;
             const int d1 = (v + 1) << 7;
-            int5 c0 = {d0, t, 0, 0, 0}, c1 = {d1, t, 0, 0, 0};
-            const float64_pair_t r0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c0, raw, SW_L0CS));
-            const float64_pair_t r1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c1, raw, SW_L0CS));
+            int5 c0 = {d0, t, 0, 0, 0}, c1c = {d1, t, 0, 0, 0};
+            const float64_pair_t r0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c0,  raw, SW_L0CS));
+            const float64_pair_t r1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c1c, raw, SW_L0CS));
 
             int5 w0 = {d0, 0, 0, 0, 0}, w1 = {d0 + 64, 0, 0, 0, 0};
             int5 w2 = {d1, 0, 0, 0, 0}, w3 = {d1 + 64, 0, 0, 0, 0};
-            const float64 f0 = (r0.v1 * xs) * v_f32_ld_tnsr_b(w0, w_sc_int, SW_L0CS);
-            const float64 f1 = (r0.v2 * xs) * v_f32_ld_tnsr_b(w1, w_sc_int, SW_L0CS);
-            const float64 f2 = (r1.v1 * xs) * v_f32_ld_tnsr_b(w2, w_sc_int, SW_L0CS);
-            const float64 f3 = (r1.v2 * xs) * v_f32_ld_tnsr_b(w3, w_sc_int, SW_L0CS);
+            const float64 f0 = (r0.v1 * xs) * v_f32_ld_tnsr_b(w0, w_sc_int, 0);
+            const float64 f1 = (r0.v2 * xs) * v_f32_ld_tnsr_b(w1, w_sc_int, 0);
+            const float64 f2 = (r1.v1 * xs) * v_f32_ld_tnsr_b(w2, w_sc_int, 0);
+            const float64 f3 = (r1.v2 * xs) * v_f32_ld_tnsr_b(w3, w_sc_int, 0);
 
             const float64 x0 = v_f32_min_b(v_f32_max_b(f0 * inv_scale, 0.0f), 4.97f);
             const float64 x1 = v_f32_min_b(v_f32_max_b(f1 * inv_scale, 0.0f), 4.97f);
@@ -83,24 +92,29 @@ void main(tensor raw, tensor x_sc, tensor w_sc_int, tensor out_f8, tensor out_sc
             const bfloat128 ob1 = v_convert_f32_to_bf16_all_b(o1);
             m5_cr_vlm[v]     = ob0;
             m5_cr_vlm[v + 1] = ob1;
-            vmax = v_f32_max_b(vmax, v_f32_max_b(v_f32_max_b(o0.v1, o0.v2), v_f32_max_b(o1.v1, o1.v2)));
+            mx = v_bf16_max_b(mx, v_bf16_max_b(ob0, ob1));
         }
 
-        const float64 rmax = m5_r_max64(vmax);
+        const float64_pair_t mxf = v_convert_bf16_to_f32_all_b(mx);
+        float64 rmax = v_f32_max_b(v_f32_max_b(mxf.v1, mxf.v2), 1.0e-12f);
+        rmax = v_f32_max_b(rmax, v_f32_mov_dual_group_all_b(rmax, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0));
+        rmax = v_f32_max_b(rmax, v_f32_mov_dual_group_all_b(rmax, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0));
+        rmax = v_f32_max_b(rmax, v_f32_mov_group_b(rmax, 0xffffffff, 63, 0));
+        rmax = v_f32_max_b(rmax, v_f32_shuffle_b(rmax, c4, 0, rmax));
+        rmax = v_f32_max_b(rmax, v_f32_shuffle_b(rmax, c2, 0, rmax));
+        rmax = v_f32_max_b(rmax, v_f32_shuffle_b(rmax, c1, 0, rmax));
+
         const float64 sc_v = (rmax + 1.0e-8f) * (1.0f / 240.0f);
         const float64 inv_s = m5_recip64(sc_v);
+        const float64_pair_t invp = {inv_s, inv_s};
+        const bfloat128 inv_b = v_convert_f32_to_bf16_all_b(invp);
         int5 sc_c = {0, t, 0, 0, 0};
         v_f32_st_tnsr(sc_c, out_sc, sc_v);
 
+        #pragma loop_unroll(1)
         for (int v = 0; v < NV; v += 2) {
-            const float64_pair_t a0 = v_convert_bf16_to_f32_all_b(m5_cr_vlm[v]);
-            const float64_pair_t a1 = v_convert_bf16_to_f32_all_b(m5_cr_vlm[v + 1]);
-            float64_pair_t q0, q1;
-            q0.v1 = a0.v1 * inv_s; q0.v2 = a0.v2 * inv_s;
-            q1.v1 = a1.v1 * inv_s; q1.v2 = a1.v2 * inv_s;
             int5 oc = {v << 7, t, 0, 0, 0};
-            v_f8_st_tnsr(oc, out_f8, m5_pack_f8_pair256(v_convert_f32_to_bf16_all_b(q0),
-                                                        v_convert_f32_to_bf16_all_b(q1)));
+            v_f8_st_tnsr(oc, out_f8, m5_pack_f8_pair256(m5_cr_vlm[v] * inv_b, m5_cr_vlm[v + 1] * inv_b));
         }
     }
 }

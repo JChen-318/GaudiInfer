@@ -166,6 +166,7 @@ public:
     bool decode_ready() const { return decode_ready_; }
     bool batch_decode_ready() const { return batch_decode_ready_; }
     bool prefill_ready() const { return prefill_ready_; }
+    bool prefill_supports_partial() const { return prefill_ready_ && !pf_force_gdp_wy_; }
     bool mtp_direct_ready() const { return decode_ready_ && mv_.mtp.enabled; }
     bool mtp_batch_ready() const { return batch_decode_ready_ && mv_.mtp.enabled && mtp_batch_ready_; }
     bool fp8_ik_ready() const { return fp8_ik_ready_; }
@@ -237,8 +238,9 @@ public:
                      uint64_t conv_snap_addr, uint64_t conv_dst_addr,
                      uint64_t h_final_all_addr, uint64_t last_h_final_addr);
 
-    // 100% Zero-Synapse Direct-SCAL Prefill (T in {16..4096}, dense & O(1) Sparse-MQA 0..1M!).
+    // 100% Zero-Synapse Direct-SCAL Prefill (T_valid in 1..4096, padded internally to bucket {16..4096}, 0..1M!).
     static uint32_t prefill_kv_required_cap(uint32_t avail);
+    static uint32_t prefill_pad_bucket(uint32_t T_valid);
     void run_prefill(std::span<const int32_t> tokens,
                      const M5DirectStateView& st,
                      bool want_logits,
@@ -272,6 +274,14 @@ private:
     DirectPlan& get_act_plan();
     DirectPlan& get_combine_plan(uint32_t T, uint64_t rw_addr, uint64_t norm_w_addr, uint64_t comb_out_addr);
     DirectPlan& get_deq_chunk(bool is_w1, uint32_t ci);
+    bool has_deq_chunk(bool is_w1, uint32_t ci) const { return chunk_plans_.count({is_w1, ci}) != 0; }
+    // Overlapped MoE helper: given host_cnt_ already populated via run_chain_io D2H during p_pre+ph+pg,
+    // runs CPU LPT + dynamic MME ECB gen overlapped with `prev_inflight` (GDP WY/post or MQA post_o),
+    // uploads dyn + e_list + dirty_deq + pc + p_mp in ONE PDMA batch, and runs [w1..act..w2..pc..p_mp] in ONE chain!
+    void finish_prefill_moe_overlapped(uint32_t T,
+                                       const M5DirectBlockView& bv,
+                                       uint64_t s_out,
+                                       uint32_t prev_inflight);
 
     // Direct-SCAL decode plan builders (in src/mistral5_direct_decode.cpp — slot/cap-independent via patch_addr!)
     DirectPlan& get_dec_embed(uint32_t T);
@@ -302,13 +312,14 @@ private:
     DirectPlan& get_pf_embed(uint32_t T);
     DirectPlan& get_pf_gdp_pre(uint32_t T, bool is_moe);
     DirectPlan& get_pf_gdp_wy_tile(uint32_t nc_blk, bool is_first, bool is_last, uint32_t slot_idx);
+    DirectPlan& get_pf_gdp_seq1(uint32_t T);
     DirectPlan& get_pf_gdp_post(uint32_t T, int ffn_kind);
     DirectPlan& get_pf_moe_post(uint32_t T);
     DirectPlan& get_pf_mqa_pre(uint32_t T, bool is_moe, bool need_iq, bool use_f8_ik);
     DirectPlan& get_pf_mqa_post_o(uint32_t T);
     DirectPlan& get_pf_head(uint32_t T, bool want_logits, bool want_argmax, bool export_hf);
     DirectPlan& get_pf_mtp_kvsync(uint32_t T, bool use_f8_ik);
-    void run_pf_mqa_attn(uint32_t T, uint32_t pos0, uint64_t kc, uint64_t vc, uint64_t ikc, uint64_t iks);
+    void run_pf_mqa_attn(uint32_t T, uint32_t T_valid, uint32_t pos0, uint64_t kc, uint64_t vc, uint64_t ikc, uint64_t iks);
 
     const Device& dev_;
     bool ready_ = false;
@@ -316,6 +327,7 @@ private:
     bool batch_decode_ready_ = false;
     bool mtp_batch_ready_ = false;
     bool prefill_ready_ = false;
+    bool pf_force_gdp_wy_ = false;
     bool fp8_ik_ready_ = false;
     bool topk_ready_ = false;
     uint32_t n_gdp_blocks_ = 32;
@@ -451,6 +463,7 @@ private:
     std::map<uint32_t, std::unique_ptr<DirectPlan>> pf_embed_plans_;
     std::map<std::pair<uint32_t, bool>, std::unique_ptr<DirectPlan>> pf_gdp_pre_plans_;
     std::map<std::tuple<uint32_t, bool, bool, uint32_t>, std::unique_ptr<DirectPlan>> pf_gdp_wy_plans_;
+    std::map<uint32_t, std::unique_ptr<DirectPlan>> pf_gdp_seq1_plans_;
     std::map<std::pair<uint32_t, int>, std::unique_ptr<DirectPlan>> pf_gdp_post_plans_;
     std::map<uint32_t, std::unique_ptr<DirectPlan>> pf_moe_post_plans_;
     std::map<std::tuple<uint32_t, bool, bool, bool>, std::unique_ptr<DirectPlan>> pf_mqa_pre_plans_;

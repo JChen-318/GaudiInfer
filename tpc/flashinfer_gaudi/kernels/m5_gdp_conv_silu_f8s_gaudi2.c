@@ -9,7 +9,8 @@
 //   conv_w   bf16 [16896, 4]
 //   qkv_out  bf16 [16896, T]
 //   conv_out bf16 [16896, 3] or [16896, 3, T]
-// Index space: [16896 / 128 = 132]. Params: none.
+// Scalar param (SRF 0): n_valid (int; <= 0 or >= T processes all T tokens; else stops at n_valid for partial chunks).
+// Index space: [16896 / 128 = 132].
 #include "m5_math_gaudi2.h"
 
 // 4-way zero-stall interleaved LUT-free SiLU: x / (1 + exp(-x))
@@ -56,25 +57,26 @@
 } while (0)
 
 void main(tensor qkvg_raw, tensor x_sc, tensor w_sc_int, tensor conv_in, tensor conv_w,
-          tensor qkv_out, tensor conv_out)
+          tensor qkv_out, tensor conv_out, int n_valid)
 {
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
     const int T = get_dim_size(qkvg_raw, 1);
+    const int N = (n_valid > 0 && n_valid < T) ? n_valid : T;
     const int save_snaps = (get_dim_size(conv_out, 2) == T && T > 1) ? 1 : 0;
 
     for (int blk = start[0]; blk < end[0]; ++blk) {
         const int c = blk << 7;
         int5 wsc0 = {c,      0, 0, 0, 0};
         int5 wsc1 = {c + 64, 0, 0, 0, 0};
-        const float64 ws0 = v_f32_ld_tnsr_b(wsc0, w_sc_int, SW_L0CS);
-        const float64 ws1 = v_f32_ld_tnsr_b(wsc1, w_sc_int, SW_L0CS);
+        const float64 ws0 = v_f32_ld_tnsr_b(wsc0, w_sc_int, 0);
+        const float64 ws1 = v_f32_ld_tnsr_b(wsc1, w_sc_int, 0);
 
         int5 wc0 = {c, 0, 0, 0, 0}, wc1 = {c, 1, 0, 0, 0}, wc2 = {c, 2, 0, 0, 0}, wc3 = {c, 3, 0, 0, 0};
-        const bfloat128 wb0 = v_bf16_ld_tnsr_b(wc0, conv_w, SW_L0CS);
-        const bfloat128 wb1 = v_bf16_ld_tnsr_b(wc1, conv_w, SW_L0CS);
-        const bfloat128 wb2 = v_bf16_ld_tnsr_b(wc2, conv_w, SW_L0CS);
-        const bfloat128 wb3 = v_bf16_ld_tnsr_b(wc3, conv_w, SW_L0CS);
+        const bfloat128 wb0 = v_bf16_ld_tnsr_b(wc0, conv_w, 0);
+        const bfloat128 wb1 = v_bf16_ld_tnsr_b(wc1, conv_w, 0);
+        const bfloat128 wb2 = v_bf16_ld_tnsr_b(wc2, conv_w, 0);
+        const bfloat128 wb3 = v_bf16_ld_tnsr_b(wc3, conv_w, 0);
         const float64_pair_t w0 = v_convert_bf16_to_f32_all_b(wb0);
         const float64_pair_t w1 = v_convert_bf16_to_f32_all_b(wb1);
         const float64_pair_t w2 = v_convert_bf16_to_f32_all_b(wb2);
@@ -88,10 +90,10 @@ void main(tensor qkvg_raw, tensor x_sc, tensor w_sc_int, tensor conv_in, tensor 
         float64_pair_t f1 = v_convert_bf16_to_f32_all_b(b1);
         float64_pair_t f2 = v_convert_bf16_to_f32_all_b(b2);
 
-        if (!save_snaps && T >= 4) {
+        if (!save_snaps && N >= 4) {
             int t = 0;
             #pragma loop_unroll(1)
-            for (; t + 4 <= T; t += 4) {
+            for (; t + 4 <= N; t += 4) {
                 // Issue 4 concurrent HBM raw loads + 4 x_sc loads (4x HBM MLP!)
                 int5 ic0 = {c, t,     0, 0, 0}, ic1 = {c, t + 1, 0, 0, 0};
                 int5 ic2 = {c, t + 2, 0, 0, 0}, ic3 = {c, t + 3, 0, 0, 0};
@@ -149,7 +151,7 @@ void main(tensor qkvg_raw, tensor x_sc, tensor w_sc_int, tensor conv_in, tensor 
                 b0 = b4; b1 = b5; b2 = b6;
                 f0 = f4; f1 = f5; f2 = f6;
             }
-            for (; t < T; ++t) {
+            for (; t < N; ++t) {
                 int5 xc = {0, t, 0, 0, 0};
                 const float64 xs = (float64)s_f32_ld_g((__global__ float*)gen_addr(xc, x_sc));
                 int5 ic = {c, t, 0, 0, 0};
@@ -173,7 +175,7 @@ void main(tensor qkvg_raw, tensor x_sc, tensor w_sc_int, tensor conv_in, tensor 
             v_bf16_st_tnsr(oc, conv_out, b1); oc[1] = 2;
             v_bf16_st_tnsr(oc, conv_out, b2);
         } else {
-            for (int t = 0; t < T; ++t) {
+            for (int t = 0; t < N; ++t) {
                 int5 xc = {0, t, 0, 0, 0};
                 const float64 xs = (float64)s_f32_ld_g((__global__ float*)gen_addr(xc, x_sc));
                 int5 ic = {c, t, 0, 0, 0};

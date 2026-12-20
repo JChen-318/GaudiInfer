@@ -246,6 +246,7 @@ foreach(KERNEL
         m5_pf_combine_norm_gaudi2
         m5_pf_deq_sram_gaudi2
         m5_pf_gather_gaudi2
+        m5_pf_gdp_seq1_gaudi2
         m5_pf_gdp_state_gaudi2
         m5_pf_hist_gaudi2
         m5_pf_idx_tilemax_f8_gaudi2
@@ -927,6 +928,7 @@ g2e_add_tpc_module(g2e_tpc_mistral5 G2E_TPC_MOD_MISTRAL5
         m5_snap_commit_gaudi2
         m5_idx_score_off_gaudi2
         m5_idx_topk2048_gaudi2
+        m5_pf_gdp_seq1_gaudi2
         m5_pf_gdp_state_gaudi2
         m5_pf_idx_tilemax_gaudi2
         m5_pf_idx_topk2048_1tpc_gaudi2
