@@ -344,6 +344,25 @@ void Muse15DFlash2::reset_slot(uint32_t slot) {
     slots_[slot].vc_km_done_blks = 0;
 }
 
+void Muse15DFlash2::rollback_slot(uint32_t slot, uint32_t pos) {
+    if (slot >= slots_.size()) throw std::out_of_range("muse15_df2: bad slot");
+    auto& s = slots_[slot];
+    if (pos == 0u) {
+        s.ctx_pos = 0u;
+        s.vc_km_done_blks = 0u;
+        return;
+    }
+    if (!vc_enabled_ && pos != s.ctx_pos) {
+        throw std::runtime_error("muse15_df2: rollback_slot requires VeriCompact linear KV");
+    }
+    if (pos < s.ctx_pos) {
+        s.ctx_pos = pos;
+        if (vc_blk_sz_ > 0u) {
+            s.vc_km_done_blks = std::min<uint32_t>(s.vc_km_done_blks, pos / vc_blk_sz_);
+        }
+    }
+}
+
 void Muse15DFlash2::set_vc_kv_ptrs(std::span<const uint64_t> global_k_addrs, uint32_t global_cap) {
     vc_global_cap_ = global_cap;
     for (size_t i = 0; i < 3; ++i) {

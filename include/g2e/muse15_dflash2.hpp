@@ -67,7 +67,9 @@ public:
     uint32_t add_slot();
     void select_slot(uint32_t slot);
     void reset_slot(uint32_t slot);
+    void rollback_slot(uint32_t slot, uint32_t pos);
     uint32_t ctx_pos(uint32_t slot = 0) const { return slots_[slot].ctx_pos; }
+    uint32_t vc_cap() const { return vc_cap_; }
 
     // Project target hidden taps [T, 5*H] BF16 at `taps_dev_addr` (positions pos0 .. pos0+T-1)
     // into the active slot's sliding-window-2048 ring KV cache across all 5 draft layers.

@@ -354,8 +354,11 @@ public:
         j["engine"] = "muse15-direct-fp8";
         j["drafter"] = (df2 && df2->ready() && use_spec) ? "dflash2-b16-fp8" : "none";
         j["prefix_cache"] = {{"host_gib", 0.0}, {"host_budget_gib", 0.0}, {"disk_gib", 0.0},
-                             {"spare_pinned_gib", 0.0}, {"chunks", 0}, {"snapshots", 0},
-                             {"hits", 0}, {"misses", 0}, {"restored_tokens", 0}};
+                             {"spare_pinned_gib", 0.0},
+                             {"chunks", 0}, {"snapshots", resident_tokens_.empty() ? 0 : 1},
+                             {"hits", pc_hits_.load(std::memory_order_relaxed)},
+                             {"misses", pc_misses_.load(std::memory_order_relaxed)},
+                             {"restored_tokens", pc_restored_tokens_.load(std::memory_order_relaxed)}};
     }
 
     ojson prefix_budget_response(double) override {
@@ -375,7 +378,30 @@ private:
     std::unique_ptr<Muse15DFlash2> df2;
     std::unique_ptr<DeviceBuffer> taps_buf;
     bool use_spec = false;
+    bool prefix_cache_enabled_ = true;
     uint64_t m15_kv_budget_tokens = 0;
+    // In-HBM lossless LCP prefix reuse state (pure-attention target + linear VC DF2 KV).
+    // - resident_tokens_: exact committed tokens stored in target global KV [0, size)
+    // - resident_df2_pos_: exact DF2 ctx_pos ingested (<= resident_tokens_.size())
+    // - resident_ring_hi_: highest position written into circular local ring (cap=4096, sw=2048),
+    //                      including padded prefill slots and rejected verify-16 draft slots!
+    std::vector<int32_t> resident_tokens_;
+    uint32_t resident_df2_pos_ = 0;
+    uint32_t resident_ring_hi_ = 0;
+    std::atomic<uint64_t> pc_hits_{0}, pc_misses_{0}, pc_restored_tokens_{0};
+
+    static uint32_t round_tb(uint32_t n) {
+        for (uint32_t b : {1u, 4u, 8u, 16u, 32u, 64u, 128u, 256u, 512u, 1024u, 2048u}) {
+            if (n <= b) return b;
+        }
+        return 2048u;
+    }
+
+    void clear_resident_prefix() {
+        resident_tokens_.clear();
+        resident_df2_pos_ = 0;
+        resident_ring_hi_ = 0;
+    }
 
     void load_m15() {
         opt.max_model_len = std::max<uint32_t>(4096u, (opt.max_model_len + 2047u) / 2048u * 2048u);
@@ -460,6 +486,11 @@ private:
         const double warm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
         std::fprintf(stderr, "[g2e] muse15 warmup done in %.1f s (spec=%s)\n", warm_s, use_spec ? "dflash2-b16" : "off");
 
+        const char* pc_env = std::getenv("G2E_M15_PREFIX_CACHE");
+        prefix_cache_enabled_ = (!pc_env || std::atoi(pc_env) != 0);
+        if (prefix_cache_enabled_) {
+            std::fprintf(stderr, "[g2e] muse15 in-HBM LCP prefix reuse enabled (G2E_M15_PREFIX_CACHE=0 disables)\n");
+        }
         const auto info = dev->info();
         device_free_bytes.store(info.free_bytes, std::memory_order_relaxed);
         device_total_bytes.store(info.total_bytes, std::memory_order_relaxed);
@@ -501,30 +532,67 @@ private:
     }
 
     int32_t prefill_with_taps(const std::vector<int32_t>& prompt, bool greedy,
-                              const SamplingParams& sp, std::mt19937_64& rng) {
+                              const SamplingParams& sp, std::mt19937_64& rng,
+                              uint32_t& out_reused) {
         const uint32_t T = uint32_t(prompt.size());
         m15->ensure_capacity(T + sp.max_tokens + 64u);
         kv_used.store(m15->kv_total(), std::memory_order_relaxed);
-        m15->reset();
-        if (df2) df2->reset_slot(0);
+        const uint32_t sw = m15->config().sliding_window;
+        const uint32_t ring_cap = Muse15Direct::kLocalRingCap;
+        const bool vc_on = (use_spec && df2 && df2->vc_enabled());
+        if (vc_on) df2->set_vc_kv_ptrs(m15->active_k_addrs(), m15->active_global_cap());
+
+        // Compute exact lossless LCP against resident HBM KV + local ring + DF2/VC state.
+        uint32_t lcp = 0;
+        if (prefix_cache_enabled_ && !resident_tokens_.empty() && T > 1u) {
+            size_t max_lcp = std::min<size_t>(resident_tokens_.size(), size_t(T - 1u));
+            if (use_spec && df2) max_lcp = std::min<size_t>(max_lcp, size_t(resident_df2_pos_));
+            if (vc_on) max_lcp = std::min<size_t>(max_lcp, size_t(df2->vc_cap()));
+            while (size_t(lcp) < max_lcp && resident_tokens_[size_t(lcp)] == prompt[size_t(lcp)]) ++lcp;
+            const uint32_t need_from = (lcp > sw) ? (lcp - sw) : 0u;
+            const bool ring_ok = (resident_ring_hi_ <= need_from + ring_cap);
+            const bool df2_ok = !use_spec || (df2 && (vc_on || lcp == resident_df2_pos_));
+            if (!(ring_ok && df2_ok)) lcp = 0;
+        }
+        out_reused = lcp;
+        if (lcp > 0u) {
+            pc_hits_.fetch_add(1, std::memory_order_relaxed);
+            pc_restored_tokens_.fetch_add(lcp, std::memory_order_relaxed);
+            m15->set_position(lcp);
+            if (use_spec && df2) df2->rollback_slot(0, lcp);
+            resident_tokens_.resize(lcp);
+            resident_df2_pos_ = lcp;
+        } else {
+            pc_misses_.fetch_add(1, std::memory_order_relaxed);
+            m15->reset();
+            if (df2) df2->reset_slot(0);
+            clear_resident_prefix();
+        }
 
         const uint32_t head_n = T > 1u ? (T - 1u) : 0u;
         const uint32_t chunk = 2048u;
-        const uint32_t sw = m15->config().sliding_window;
-        const bool vc_on = (use_spec && df2 && df2->vc_enabled());
-        if (vc_on) df2->set_vc_kv_ptrs(m15->active_k_addrs(), m15->active_global_cap());
-        const uint32_t keep_from = vc_on ? 0u : ((T > sw) ? (T - sw) : 0u);
-        for (uint32_t off = 0; off < head_n; off += chunk) {
-            const uint32_t n = std::min<uint32_t>(chunk, head_n - off);
+        const uint32_t keep_from = vc_on ? lcp : std::max<uint32_t>(lcp, (T > sw) ? (T - sw) : 0u);
+        uint32_t off = lcp;
+        while (off < head_n) {
+            uint32_t n = std::min<uint32_t>(chunk, head_n - off);
+            // If starting unaligned and there is enough remaining work to benefit from SDPA,
+            // align up to the next 2048-token boundary so subsequent chunks hit sdpa_recomp_fwd_hf8.
+            const uint32_t rem_to_align = (off % chunk) ? (chunk - (off % chunk)) : 0u;
+            if (rem_to_align > 0u && head_n - off >= chunk + rem_to_align) {
+                n = rem_to_align;
+            }
             const uint64_t tdst = (use_spec && taps_buf && off + n > keep_from) ? taps_buf->address() : 0ull;
             m15->direct().run_forward(std::span<const int32_t>(prompt.data() + off, n), off,
                                       m15->active_k_addrs(), m15->active_v_addrs(),
                                       m15->active_global_cap(), false, false, nullptr, tdst);
+            resident_ring_hi_ = std::max(resident_ring_hi_, off + round_tb(n));
             if (use_spec && df2 && tdst) {
                 const uint32_t skip = (off < keep_from) ? (keep_from - off) : 0u;
                 const uint64_t src = tdst + uint64_t(skip) * 5ull * m15->config().hidden * 2ull;
                 df2->ingest_context(src, n - skip, off + skip);
+                resident_df2_pos_ = off + n;
             }
+            off += n;
         }
         const uint32_t last_pos = head_n;
         const uint64_t tdst = (use_spec && taps_buf) ? taps_buf->address() : 0ull;
@@ -553,9 +621,14 @@ private:
             const auto dist = build_target_dist(lg.data(), m15->config().vocab, sp);
             first_tok = draw_dist(dist, rng);
         }
-        if (use_spec && df2 && taps_buf) df2->ingest_context(taps_buf->address(), 1u, last_pos);
+        resident_ring_hi_ = std::max(resident_ring_hi_, last_pos + 1u);
+        if (use_spec && df2 && taps_buf) {
+            df2->ingest_context(taps_buf->address(), 1u, last_pos);
+            resident_df2_pos_ = T;
+        }
+        resident_tokens_.assign(prompt.begin(), prompt.end());
         m15->set_position(T);
-        live_prefill_tokens.fetch_add(T, std::memory_order_relaxed);
+        live_prefill_tokens.fetch_add(T - lcp, std::memory_order_relaxed);
         return first_tok;
     }
 
@@ -574,7 +647,9 @@ private:
         const auto t0 = clk::now();
         std::string err;
         try {
-            int32_t anchor = prefill_with_taps(job->prompt, sp.greedy(), sp, rng);
+            uint32_t reused = 0;
+            int32_t anchor = prefill_with_taps(job->prompt, sp.greedy(), sp, rng, reused);
+            r.reused_tokens = reused;
             const auto t1 = clk::now();
             r.prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             slots_prefilling.store(0, std::memory_order_relaxed);
@@ -672,7 +747,14 @@ private:
                             break;
                         }
                     }
-                    if (cont) df2->ingest_context(taps_buf->address(), step, pos);
+                    // blk[0..step-1] are now committed in target KV at [pos, pos+step);
+                    // verify-16 wrote up to pos+16 into the circular local ring.
+                    for (uint32_t i = 0; i < step; ++i) resident_tokens_.push_back(blk[i]);
+                    resident_ring_hi_ = std::max(resident_ring_hi_, pos + 16u);
+                    if (cont) {
+                        df2->ingest_context(taps_buf->address(), step, pos);
+                        resident_df2_pos_ = pos + step;
+                    }
                     vc_last_acc = int32_t(acc);
                     m15->set_position(pos + step);
                     r.rounds++;
@@ -703,6 +785,8 @@ private:
                         const auto dist = build_target_dist(lg1.data(), V, sp);
                         next_tok = draw_dist(dist, rng);
                     }
+                    resident_tokens_.push_back(anchor);
+                    resident_ring_hi_ = std::max(resident_ring_hi_, pos + 1u);
                     m15->set_position(pos + 1u);
                     anchor = next_tok;
                     r.rounds++;
@@ -713,6 +797,7 @@ private:
             r.decode_ms = std::chrono::duration<double, std::milli>(clk::now() - t1).count();
         } catch (const std::exception& e) {
             err = e.what();
+            clear_resident_prefix();
             std::fprintf(stderr, "[g2e] muse15 request error: %s\n", err.c_str());
         }
         slots_prefilling.store(0, std::memory_order_relaxed);
