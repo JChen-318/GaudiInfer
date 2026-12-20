@@ -977,6 +977,7 @@ private:
                 std::vector<int32_t> v_am;
                 q4m->direct()->verify_block(V, std::span<const int32_t>(d16.tokens.data(), V), pos3d,
                                             std::span<const int32_t>(d16.par.data(), V), false, nullptr, &v_am, false, tv);
+                if (q4m->dflash2_ready() && pos > 2048u) q4m->dflash2()->vc_set_topb_valid(s, true);
                 int32_t cur = 0;
                 acc_path.push_back(0); acc_toks.push_back(d16.tokens[0]);
                 while (true) {
@@ -991,6 +992,7 @@ private:
             } else if (sp.top_k > 0 && sp.top_k <= 64) {
                 q4m->direct()->verify_block(V, std::span<const int32_t>(d16.tokens.data(), V), pos3d,
                                             std::span<const int32_t>(d16.par.data(), V), true, nullptr, nullptr, true, tv);
+                if (q4m->dflash2_ready() && pos > 2048u) q4m->dflash2()->vc_set_topb_valid(s, true);
                 Qwen4MoeDirect::TopK64Part tk[16];
                 q4m->direct()->download_v_topk64_all(V, tk);
                 q4e_eq11_verify_tree_dist(d16, [&](int32_t cur) {
@@ -1004,6 +1006,7 @@ private:
                 if (q4m_lrow.size() != Voc) q4m_lrow.resize(Voc);
                 q4m->direct()->verify_block(V, std::span<const int32_t>(d16.tokens.data(), V), pos3d,
                                             std::span<const int32_t>(d16.par.data(), V), true, nullptr, nullptr, false, tv);
+                if (q4m->dflash2_ready() && pos > 2048u) q4m->dflash2()->vc_set_topb_valid(s, true);
                 auto fetch_row = [&](int32_t cur) -> const float* {
                     q4m->direct()->download_v_logits_row(uint32_t(cur), q4m_lrow.data());
                     return q4m_lrow.data();

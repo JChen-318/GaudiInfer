@@ -3,6 +3,7 @@
 
 #include "g2e/inkling_parser.hpp"
 #include "g2e/mistral_parser.hpp"
+#include "g2e/muse15_parser.hpp"
 #include "g2e/qwen3_parser.hpp"
 #include "httplib/httplib.h"
 
@@ -587,6 +588,15 @@ ojson chat_vars(const ServerBackend& S, const ojson& req, std::vector<std::strin
             else if (x == "max" || x == "xhigh") v["reasoning_effort"] = "max";
             else v["reasoning_effort"] = "high";
         }
+    } else if (S.is_muse15() && req.contains("reasoning_effort") && !req["reasoning_effort"].is_null()) {
+        if (req["reasoning_effort"].is_string()) {
+            std::string x = req["reasoning_effort"].get<std::string>();
+            std::transform(x.begin(), x.end(), x.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            if (x == "off" || x == "none" || x == "minimal" || x == "low") v["reasoning_effort"] = "low";
+            else if (x == "medium") v["reasoning_effort"] = "medium";
+            else if (x == "high") v["reasoning_effort"] = "high";
+            else v["reasoning_effort"] = "xhigh";
+        }
     }
     if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object())
         for (auto& [k, val] : req["chat_template_kwargs"].items()) v[k] = val;
@@ -720,19 +730,23 @@ struct OutputParser {
     std::unique_ptr<Qwen3Parser> qwen;
     std::unique_ptr<InklingParser> ink;
     std::unique_ptr<MistralParser> mistral;
-    OutputParser(bool inkling, bool is_mistral, bool reasoning, bool thinking, const ojson& tools) {
+    std::unique_ptr<Muse15Parser> muse15;
+    OutputParser(bool inkling, bool is_mistral, bool is_muse15, bool reasoning, bool thinking, const ojson& tools) {
         if (inkling) ink = std::make_unique<InklingParser>();
         else if (is_mistral) mistral = std::make_unique<MistralParser>(reasoning);
+        else if (is_muse15) muse15 = std::make_unique<Muse15Parser>(reasoning, tools);
         else qwen = std::make_unique<Qwen3Parser>(reasoning, thinking, tools);
     }
     ParserDelta feed(const std::string& text, bool final) {
         if (ink) return ink->feed(text, final);
         if (mistral) return mistral->feed(text, final);
+        if (muse15) return muse15->feed(text, final);
         return qwen->feed(text, final);
     }
     int tool_calls_seen() const {
         if (ink) return ink->tool_calls_seen();
         if (mistral) return mistral->tool_calls_seen();
+        if (muse15) return muse15->tool_calls_seen();
         return qwen->tool_calls_seen();
     }
 };
@@ -860,7 +874,8 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
             if (req.contains("n") && !req["n"].is_null() && req["n"].get<int>() != 1) throw HttpError(400, "only n=1 is supported");
             const bool inkling = S.is_inkling();
             const bool is_mistral = S.is_mistral5();
-            const bool reasoning = chat && (S.opt.reasoning_parser == "qwen3" || S.opt.reasoning_parser == "mistral" || inkling || is_mistral);
+            const bool is_muse15 = S.is_muse15();
+            const bool reasoning = chat && (S.opt.reasoning_parser == "qwen3" || S.opt.reasoning_parser == "mistral" || inkling || is_mistral || is_muse15);
             std::vector<int32_t> prompt;
             std::vector<VisionImage> images;
             std::vector<JobImageSpan> image_spans;
@@ -886,7 +901,7 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
             if (prompt.empty()) throw HttpError(400, "the prompt is empty");
             const auto sp = decode_sampling(S, req, uint32_t(prompt.size()));
             const auto stops = stop_strings(req);
-            const bool skip_special = (chat && (inkling || is_mistral)) ? false : req.value("skip_special_tokens", true);
+            const bool skip_special = (chat && (inkling || is_mistral || is_muse15)) ? false : req.value("skip_special_tokens", true);
             const bool include_stop = req.value("include_stop_str_in_output", false);
             const bool stream = req.value("stream", false);
             const bool include_usage = stream && req.contains("stream_options") && req["stream_options"].is_object() &&
@@ -903,7 +918,7 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
                 ojson choice = {{"index", 0}};
                 std::string finish = r.finish == "abort" ? "stop" : r.finish;
                 if (chat) {
-                    OutputParser parser(inkling, is_mistral, reasoning, thinking, tools);
+                    OutputParser parser(inkling, is_mistral, is_muse15, reasoning, thinking, tools);
                     const auto d = parser.feed(r.text, true);
                     ojson msg = {{"role", "assistant"}};
                     const bool called = !d.tool_calls.empty();
@@ -947,7 +962,7 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
             }
             res.set_header("Cache-Control", "no-cache");
             res.set_chunked_content_provider("text/event-stream", [&S, prompt, sp, stops, skip_special, include_stop, include_usage, continuous_usage, id,
-                                                                    created, model_name, chat, inkling, is_mistral, reasoning, thinking, tools, images, image_spans](size_t, httplib::DataSink& sink) {
+                                                                    created, model_name, chat, inkling, is_mistral, is_muse15, reasoning, thinking, tools, images, image_spans](size_t, httplib::DataSink& sink) {
                 const std::string obj = chat ? "chat.completion.chunk" : "text_completion";
                 const uint32_t prompt_tokens = uint32_t(prompt.size());
                 uint32_t done_tokens = 0;
@@ -961,7 +976,7 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
                 auto write = [&](const std::string& s) { return sink.write(s.data(), s.size()); };
                 bool alive = true;
                 if (chat) alive = write(sse(chunk({{"index", 0}, {"delta", {{"role", "assistant"}, {"content", ""}}}, {"logprobs", nullptr}, {"finish_reason", nullptr}})));
-                OutputParser parser(inkling, is_mistral, reasoning, thinking, tools);
+                OutputParser parser(inkling, is_mistral, is_muse15, reasoning, thinking, tools);
                 int tool_index = 0;
                 auto delta_json = [&](const ParserDelta& d) {
                     ojson delta = ojson::object();

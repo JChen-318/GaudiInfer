@@ -88,6 +88,9 @@ public:
 
     // Batched T = 8 Direct Verify (linear chain OR arbitrary 8-node speculative tree via par[8]!) + exact path commit!
     bool verify_ready() const { return v8_ready_; }
+    uint64_t vc_topb_addr() const { return s_.qsa_topb; }  // I32 [512] last QSA layer's top-K blocks
+    uint64_t vc_sc32_addr() const { return vc_sc32_buf_.address(); }  // F32 [vc_max_b32_, 3]
+    uint32_t vc_max_b32() const { return vc_max_b32_; }
     bool v8_topk64_ready() const { return v8_topk64_ready_; }
     void verify_block(std::span<const int32_t> tokens, std::span<const std::array<int32_t, 3>> pos3d,
                       bool want_logits, std::vector<float>* logits_flat, std::array<int32_t, 8>* argmax_out,
@@ -287,6 +290,9 @@ private:
     DeviceBuffer v8_qsa_qkv_idx_;  // BF16 [12, 8, 13952]
     DeviceBuffer v8_idx_sc_;       // F32 [8, 4, max_nb]
     DeviceBuffer v8_bsc_;          // F32 [8, max_nb]
+    DeviceBuffer vc_sc32_buf_;     // Optional VeriCompact 3-layer pooled b=32 QSA scores F32 [vc_max_b32_, 3]
+    uint32_t vc_max_b32_ = 0;
+    int32_t vc_pool_mode_ = 0;
     DeviceBuffer v8_logits_dev_;   // F32 [8, vocab]
     DeviceBuffer v8_am_dev_;       // 512 B: [0..95] am_val[3,8], [256..351] am_idx[3,8]
     DeviceBuffer v8_topk_dev_;     // 54 KiB HBM: val[256,3,8], idx[256,3,8], meta[64,3,8]

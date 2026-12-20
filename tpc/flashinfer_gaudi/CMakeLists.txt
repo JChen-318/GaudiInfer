@@ -18,6 +18,7 @@ set(TPC_DIRECT_QWEN4_EXP)
 set(TPC_DIRECT_INKLING)
 set(TPC_DIRECT_H3)
 set(TPC_DIRECT_MISTRAL5)
+set(TPC_DIRECT_MUSE15)
 set(WY_EXTRA "" CACHE STRING "extra tpc-clang flags for experiments")
 separate_arguments(WY_EXTRA)
 foreach(KERNEL
@@ -239,6 +240,42 @@ foreach(KERNEL
         m5_mqa_sparse_mask_gaudi2
         m5_mtp_add_norm_f8_gaudi2
         m5_mtp_in_batch_f8_gaudi2
+        m15_embed_norm_q8_gaudi2
+        m15_post_add_norm_q8_gaudi2
+        m15_qkv_prep_commit_gaudi2
+        m15_attn_sm_tile_gaudi2
+        m15_attn_sm_tile_f8_gaudi2
+        m15_attn_sm_unm_f8_gaudi2
+        m15_attn_sm_wrp_f8_gaudi2
+        m15_attn_sm_caus_f8_gaudi2
+        m15_attn_sm_1pass_f8_gaudi2
+        m15_attn_sm_1pass_wrp_f8_gaudi2
+        m15_attn_acc_gate_q8_gaudi2
+        m15_attn_acc_gate_f8_gaudi2
+        m15_swiglu_q8_gaudi2
+        m15_lm_softcap_topk_gaudi2
+        m15_df2_embed_gaudi2
+        m15_df2_norm_f8s_q8_gaudi2
+        m15_df2_gconv_q8_gaudi2
+        m15_df2_ctx_kv_prep_f8s_gaudi2
+        m15_df2_qkv_prep_f8s_gaudi2
+        m15_df2_sm_gaudi2
+        m15_df2_attn_merge_q8_gaudi2
+        m15_df2_top16_part_gaudi2
+        m15_df2_top16_part_f8s_gaudi2
+        m15_df2_select_gaudi2
+        m15_quant_rows_bf16_f8_gaudi2
+        m15_sdpa_merge_gate_q8_gaudi2
+        m15_pan_2tok_gaudi2
+        m15_swiglu_2tok_gaudi2
+        m15_qkv_fast_f8_gaudi2
+        m15_vc_ctx_kv_raw_gaudi2
+        m15_vc_copy_q_gaudi2
+        m15_vc_blkmean_f8_gaudi2
+        m15_vc_score_qk_gaudi2
+        m15_vc_score_sm_gaudi2
+        m15_vc_topk_sel_gaudi2
+        m15_vc_gather_rerope_gaudi2
         m5_mtp_in_f8_gaudi2
         m5_mtp_res_dual_norm_f8_gaudi2
         m5_mxfp4_deq_bf16_gaudi2
@@ -296,6 +333,12 @@ foreach(KERNEL
         q4e_df2_top16_part_f8s_gaudi2
         q4e_df2_top16_part_gaudi2
         q4e_df2_tree16_gaudi2
+        q4e_df2_vc_ctx_kv_raw_bf16_gaudi2
+        q4e_df2_vc_ctx_kv_raw_f8s_bf16_gaudi2
+        q4e_df2_vc_build_sel_gaudi2
+        q4e_df2_vc_gather_rerope_gaudi2
+        q4e_df2_vc_bsc_pool_gaudi2
+        q4e_df2_vc_sm_topk_sel_gaudi2
         q4e_embed_hc_bf16_gaudi2
         q4e_fp8_rescale_bf16_gaudi2
         q4e_fp8_rescale_f32_gaudi2
@@ -625,6 +668,11 @@ foreach(KERNEL
         list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/m5_math_gaudi2.h"
              "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_math_gaudi2.h")
     endif()
+    if(KERNEL MATCHES "^m15_")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/m15_math_gaudi2.h"
+             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/m5_math_gaudi2.h"
+             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/norm_math_gaudi2.h")
+    endif()
     add_custom_command(
         OUTPUT "${TPC_OBJECT}"
         COMMAND "${TPC_COMPILER}" -Wall -Werror -O2 -march=gaudi2 ${TPC_EXTRA_FLAGS} ${WY_EXTRA}
@@ -663,6 +711,9 @@ foreach(KERNEL
     if(KERNEL MATCHES "^m5_")
         list(APPEND TPC_DIRECT_MISTRAL5 "${TPC_OBJECT}")
     endif()
+    if(KERNEL MATCHES "^m15_")
+        list(APPEND TPC_DIRECT_MUSE15 "${TPC_OBJECT}")
+    endif()
 endforeach()
 
 # Per-model DirectRuntime .o dependency targets so building one model only compiles its own TPC kernels.
@@ -672,6 +723,7 @@ add_custom_target(g2e_tpc_qwen4_exp_objs DEPENDS ${TPC_DIRECT_QWEN4_EXP})
 add_custom_target(g2e_tpc_inkling_objs   DEPENDS ${TPC_DIRECT_INKLING})
 add_custom_target(g2e_tpc_h3_objs        DEPENDS ${TPC_DIRECT_H3})
 add_custom_target(g2e_tpc_mistral5_objs  DEPENDS ${TPC_DIRECT_MISTRAL5})
+add_custom_target(g2e_tpc_muse15_objs    DEPENDS ${TPC_DIRECT_MUSE15})
 
 function(g2e_add_tpc_module TARGET_NAME MOD_MACRO)
     cmake_parse_arguments(MOD "" "" "SOURCES;KERNELS" ${ARGN})
@@ -944,6 +996,42 @@ g2e_add_tpc_module(g2e_tpc_mistral5 G2E_TPC_MOD_MISTRAL5
         m5_gdp_conv_silu_batch_f8s_gaudi2
         m5_gdp_recur_batch_f32_gaudi2
         m5_mtp_in_batch_f8_gaudi2
+        m15_embed_norm_q8_gaudi2
+        m15_post_add_norm_q8_gaudi2
+        m15_qkv_prep_commit_gaudi2
+        m15_attn_sm_tile_gaudi2
+        m15_attn_sm_tile_f8_gaudi2
+        m15_attn_sm_unm_f8_gaudi2
+        m15_attn_sm_wrp_f8_gaudi2
+        m15_attn_sm_caus_f8_gaudi2
+        m15_attn_sm_1pass_f8_gaudi2
+        m15_attn_sm_1pass_wrp_f8_gaudi2
+        m15_attn_acc_gate_q8_gaudi2
+        m15_attn_acc_gate_f8_gaudi2
+        m15_swiglu_q8_gaudi2
+        m15_lm_softcap_topk_gaudi2
+        m15_df2_embed_gaudi2
+        m15_df2_norm_f8s_q8_gaudi2
+        m15_df2_gconv_q8_gaudi2
+        m15_df2_ctx_kv_prep_f8s_gaudi2
+        m15_df2_qkv_prep_f8s_gaudi2
+        m15_df2_sm_gaudi2
+        m15_df2_attn_merge_q8_gaudi2
+        m15_df2_top16_part_gaudi2
+        m15_df2_top16_part_f8s_gaudi2
+        m15_df2_select_gaudi2
+        m15_quant_rows_bf16_f8_gaudi2
+        m15_sdpa_merge_gate_q8_gaudi2
+        m15_pan_2tok_gaudi2
+        m15_swiglu_2tok_gaudi2
+        m15_qkv_fast_f8_gaudi2
+        m15_vc_ctx_kv_raw_gaudi2
+        m15_vc_copy_q_gaudi2
+        m15_vc_blkmean_f8_gaudi2
+        m15_vc_score_qk_gaudi2
+        m15_vc_score_sm_gaudi2
+        m15_vc_topk_sel_gaudi2
+        m15_vc_gather_rerope_gaudi2
 )
 
 add_library(

@@ -185,6 +185,7 @@ public:
     virtual bool is_inkling() const { return false; }
     virtual bool is_qwen4() const { return false; }
     virtual bool is_mistral5() const { return false; }
+    virtual bool is_muse15() const { return false; }
     virtual std::string render_chat(const ojson& vars) const { return tpl->render(vars); }
     virtual bool has_vision() const = 0;
     virtual VisionImage preprocess_rgb(const uint8_t* rgb, int w, int h) const = 0;
@@ -302,5 +303,9 @@ std::unique_ptr<ServerBackend> make_qwen4_moe_backend(Options opt);
 std::unique_ptr<ServerBackend> make_qwen4_exp_backend(Options opt);
 std::unique_ptr<ServerBackend> make_inkling2_backend(Options opt);
 std::unique_ptr<ServerBackend> make_mistral5_backend(Options opt);
+std::unique_ptr<ServerBackend> make_muse15_backend(Options opt);
+#ifdef G2E_HAVE_QWEN4_DIRECT
+std::unique_ptr<ServerBackend> make_qwen4_direct_backend(Options opt);
+#endif
 
 }  // namespace g2e::server

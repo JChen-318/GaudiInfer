@@ -109,6 +109,16 @@ Qwen4ExpDFlash2::Qwen4ExpDFlash2(const DFlash2TargetView& view, DirectRuntime& r
     }
 
     for (const char* k : kKernels) isa_[k] = rt_.load_tpc_elf(tpc_dir + "/" + k + ".o");
+    for (const char* k : {
+             "q4e_df2_vc_ctx_kv_raw_bf16_gaudi2",
+             "q4e_df2_vc_ctx_kv_raw_f8s_bf16_gaudi2",
+             "q4e_df2_vc_build_sel_gaudi2",
+             "q4e_df2_vc_gather_rerope_gaudi2",
+             "q4e_df2_vc_sm_topk_sel_gaudi2",
+         }) {
+        const std::string kp = tpc_dir + "/" + k + ".o";
+        if (std::filesystem::exists(kp)) isa_[k] = rt_.load_tpc_elf(kp);
+    }
     if (std::filesystem::exists(tpc_dir + "/q4e_df2_top16_part_f8s_gaudi2.o")) {
         isa_["q4e_df2_top16_part_f8s_gaudi2"] = rt_.load_tpc_elf(tpc_dir + "/q4e_df2_top16_part_f8s_gaudi2.o");
     }
@@ -421,7 +431,7 @@ Qwen4ExpDFlash2::~Qwen4ExpDFlash2() = default;
 std::string Qwen4ExpDFlash2::summary() const {
     if (!ready_) return "off";
     return "DFlash2-B" + std::to_string(cfg_.block_size) + " (" + std::to_string(cfg_.layers) +
-           "L Direct " + (sram_scratch_ ? "SRAM" : "HBM") + ")";
+           "L Direct " + (sram_scratch_ ? "SRAM" : "HBM") + (vc_enabled_ ? " + VeriCompact" : "") + ")";
 }
 
 uint32_t Qwen4ExpDFlash2::add_slot() {
@@ -431,8 +441,16 @@ uint32_t Qwen4ExpDFlash2::add_slot() {
     st.ctx_v_ring = DeviceBuffer(*view_.dev, ring_bytes);
     view_.stream->zero(st.ctx_k_ring, 0, ring_bytes);
     view_.stream->zero(st.ctx_v_ring, 0, ring_bytes);
+    if (vc_enabled_ && vc_cap_ > 0u) {
+        const uint64_t raw_bytes = uint64_t(cfg_.layers) * cfg_.kv_heads * vc_cap_ * cfg_.head_dim * 2ull;
+        st.ctx_k_raw = DeviceBuffer(*view_.dev, raw_bytes);
+        st.ctx_v_raw = DeviceBuffer(*view_.dev, raw_bytes);
+        view_.stream->zero(st.ctx_k_raw, 0, raw_bytes);
+        view_.stream->zero(st.ctx_v_raw, 0, raw_bytes);
+    }
     view_.stream->synchronize();
     st.ctx_pos = 0;
+    st.vc_topb_valid = false;
     slots_.push_back(std::move(st));
     return uint32_t(slots_.size() - 1);
 }
@@ -449,6 +467,194 @@ void Qwen4ExpDFlash2::reset_slot(uint32_t slot) {
     view_.stream->zero(slots_[slot].ctx_v_ring, 0, ring_bytes);
     view_.stream->synchronize();
     slots_[slot].ctx_pos = 0;
+    slots_[slot].vc_topb_valid = false;
+}
+
+void Qwen4ExpDFlash2::enable_vericompact(uint32_t max_ctx_cap, uint64_t topb_addr,
+                                         uint64_t sc32_addr, uint32_t max_b32) {
+    if (!topb_addr && !sc32_addr) {
+        std::fprintf(stderr, "[q4e_dflash2] VeriCompact disabled: null topb_addr and sc32_addr\n");
+        return;
+    }
+    static const char* kReq[] = {
+        "q4e_df2_vc_ctx_kv_raw_bf16_gaudi2",
+        "q4e_df2_vc_ctx_kv_raw_f8s_bf16_gaudi2",
+        "q4e_df2_vc_build_sel_gaudi2",
+        "q4e_df2_vc_gather_rerope_gaudi2",
+    };
+    for (const char* k : kReq) {
+        if (!isa_.count(k)) {
+            std::fprintf(stderr, "[q4e_dflash2] VeriCompact disabled: missing kernel %s\n", k);
+            return;
+        }
+    }
+    const auto env_u32 = [](const char* k, uint32_t def) {
+        const char* v = std::getenv(k);
+        return (v && *v) ? uint32_t(std::atoi(v)) : def;
+    };
+    const auto env_f32 = [](const char* k, float def) {
+        const char* v = std::getenv(k);
+        return (v && *v) ? float(std::atof(v)) : def;
+    };
+    vc_mode_ = env_u32("G2E_Q4E_DF2_VC_MODE", 2u);  // 0=pure QSA-2048, 1=hybrid QSA-topb, 2=3-layer softmax+exact Top-K
+    vc_sink_ = (env_u32("G2E_Q4E_DF2_VC_SINK", 64u) / 32u) * 32u;
+    vc_dist_ = (env_u32("G2E_Q4E_DF2_VC_DIST", 1024u) / 32u) * 32u;
+    if (vc_dist_ == 0u || vc_dist_ > 62u * 32u) vc_dist_ = 1024u;
+    if (vc_sink_ + vc_dist_ >= 2048u) { vc_sink_ = 64u; vc_dist_ = 1024u; }
+    vc_local_ = 2048u - vc_sink_ - vc_dist_;
+    vc_sm_scale_ = env_f32("G2E_Q4E_DF2_VC_SM_SCALE", 1.0f);
+    if (vc_mode_ == 2u && (!sc32_addr || max_b32 == 0u || !isa_.count("q4e_df2_vc_sm_topk_sel_gaudi2"))) {
+        std::fprintf(stderr, "[q4e_dflash2] VC mode=2 unavailable, falling back to mode=1\n");
+        vc_mode_ = 1u;
+    }
+    const uint32_t cap_env = env_u32("G2E_Q4E_DF2_VC_CAP", 262144u);
+    vc_cap_ = std::min<uint32_t>(std::max<uint32_t>(max_ctx_cap, 4096u), std::max<uint32_t>(4096u, cap_env));
+    vc_topb_addr_ = topb_addr;
+    vc_sc32_addr_ = sc32_addr;
+    vc_max_b32_   = max_b32;
+
+    const uint64_t raw_bytes = uint64_t(cfg_.layers) * cfg_.kv_heads * vc_cap_ * cfg_.head_dim * 2ull;
+    for (auto& st : slots_) {
+        st.ctx_k_raw = DeviceBuffer(*view_.dev, raw_bytes);
+        st.ctx_v_raw = DeviceBuffer(*view_.dev, raw_bytes);
+        view_.stream->zero(st.ctx_k_raw, 0, raw_bytes);
+        view_.stream->zero(st.ctx_v_raw, 0, raw_bytes);
+        st.vc_topb_valid = false;
+    }
+    vc_cs_compact_ = DeviceBuffer(*view_.dev, al256(2048ull * 4ull * 64ull * 4ull));
+    std::vector<float> cs_h(2048ull * 256ull, 0.0f);
+    fill_rope_128(0u, 2048u, cs_h.data());
+    rt_.pdma_h2d_sync(cs_h.data(), vc_cs_compact_.address(), cs_h.size() * 4ull);
+    vc_sel_pos_ = DeviceBuffer(*view_.dev, al256(2048ull * 4ull));
+    vc_scr_     = DeviceBuffer(*view_.dev, 256ull);
+    view_.stream->zero(vc_scr_, 0, 256ull);
+    view_.stream->synchronize();
+
+    ingest_plans_.clear();
+    ingest_2048_plans_.clear();
+    vc_plan_.reset();
+    vc_plan3_.reset();
+    vc_enabled_ = true;
+    std::fprintf(stderr,
+                 "[q4e_dflash2] VeriCompact enabled (mode=%u, sm_scale=%.2f, cap=%u, KV=%u, sink=%u dist=%u local=%u, theta=%.0f, kv=%.2f GiB)\n",
+                 vc_mode_, vc_sm_scale_, vc_cap_, cfg_.kv_heads, vc_sink_, vc_dist_, vc_local_, cfg_.rope_theta,
+                 double(raw_bytes * 2ull * slots_.size()) / double(1ull << 30));
+}
+
+uint32_t Qwen4ExpDFlash2::vc_prepare_ring() {
+    auto& st = slots_[active_slot_];
+    const uint32_t cpos = std::min<uint32_t>(st.ctx_pos, vc_cap_);
+    const uint32_t n_valid = std::min<uint32_t>(cpos, 2048u);
+    const uint32_t use_topb = (cpos > 2048u && st.vc_topb_valid) ? 1u : 0u;
+    if (vc_mode_ == 2u) {
+        if (!vc_plan3_) {
+            auto P = std::make_unique<DirectPlan>(rt_);
+            const auto bf = DType::BF16, f32 = DType::F32, i32 = DType::I32;
+            const uint32_t KV = cfg_.kv_heads;
+            uint32_t sb_bits = 0;
+            std::memcpy(&sb_bits, &vc_sm_scale_, 4);
+            {
+                const DirectTpcTensor t[] = {
+                    dtt(vc_sc32_addr_, f32, {vc_max_b32_, 3}),
+                    dtt(vc_sel_pos_.address(), i32, {2048}),
+                    dtt(vc_scr_.address(), i32, {64}),
+                };
+                const uint32_t srfs[] = {cpos, vc_sink_, vc_dist_, vc_local_, vc_sink_ >> 5, 0u, sb_bits, 0u};
+                const int stags[] = {10, 11, 12, 13, 14, 15, 16, 17};
+                const int ttags[] = {4, -1, -1};
+                P->add_tpc_grid(isa_.at("q4e_df2_vc_sm_topk_sel_gaudi2"), t, srfs, {1, 1, 1, 1, 1}, 0, 1,
+                                -1, 0, 0, 0xf, ttags, 0u, stags);
+            }
+            {
+                const DirectTpcTensor t[] = {
+                    dtt(st.ctx_k_raw.address(), bf, {cfg_.head_dim, vc_cap_, KV, cfg_.layers}),
+                    dtt(st.ctx_v_raw.address(), bf, {cfg_.head_dim, vc_cap_, KV, cfg_.layers}),
+                    dtt(vc_sel_pos_.address(), i32, {2048}),
+                    dtt(vc_cs_compact_.address(), f32, {64, 4, 2048}),
+                    dtt(st.ctx_k_ring.address(), bf, {cfg_.head_dim, cfg_.sliding_window, KV, cfg_.layers}),
+                    dtt(st.ctx_v_ring.address(), bf, {cfg_.head_dim, cfg_.sliding_window, KV, cfg_.layers}),
+                };
+                const uint32_t srfs[] = {n_valid};
+                const int stags[] = {18};
+                const int ttags[] = {0, 1, -1, -1, 2, 3};
+                P->add_tpc_grid(isa_.at("q4e_df2_vc_gather_rerope_gaudi2"), t, srfs,
+                                {64u, cfg_.layers * KV, 1, 1, 1}, 0, 24, 0, 1, -1, 0xf, ttags, 0u, stags);
+            }
+            P->prepare();
+            vc_plan3_ = std::move(P);
+        }
+        const uint32_t start_blk = vc_sink_ >> 5;
+        const uint32_t local_lim = (cpos > vc_local_) ? (cpos - vc_local_) : 0u;
+        const uint32_t end_blk = std::min<uint32_t>(local_lim >> 5, vc_max_b32_);
+        uint32_t sb_bits = 0;
+        std::memcpy(&sb_bits, &vc_sm_scale_, 4);
+        vc_plan3_->patch_addr(0, st.ctx_k_raw.address());
+        vc_plan3_->patch_addr(1, st.ctx_v_raw.address());
+        vc_plan3_->patch_addr(2, st.ctx_k_ring.address());
+        vc_plan3_->patch_addr(3, st.ctx_v_ring.address());
+        vc_plan3_->patch_addr(4, vc_sc32_addr_);
+        vc_plan3_->patch_srf(10, cpos);
+        vc_plan3_->patch_srf(11, vc_sink_);
+        vc_plan3_->patch_srf(12, vc_dist_);
+        vc_plan3_->patch_srf(13, vc_local_);
+        vc_plan3_->patch_srf(14, start_blk);
+        vc_plan3_->patch_srf(15, end_blk);
+        vc_plan3_->patch_srf(16, sb_bits);
+        vc_plan3_->patch_srf(17, use_topb);
+        vc_plan3_->patch_srf(18, n_valid);
+        DirectPlan* chain[] = {vc_plan3_.get()};
+        rt_.flush_patches(chain);
+        rt_.run_chain(chain);
+        return (cpos <= 2048u) ? cpos : 2048u;
+    }
+    if (!vc_plan_) {
+        auto P = std::make_unique<DirectPlan>(rt_);
+        const auto bf = DType::BF16, f32 = DType::F32, i32 = DType::I32;
+        const uint32_t KV = cfg_.kv_heads;
+        {
+            const DirectTpcTensor t[] = {
+                dtt(vc_topb_addr_, i32, {512}),
+                dtt(vc_sel_pos_.address(), i32, {2048}),
+            };
+            const uint32_t srfs[] = {cpos, vc_mode_, vc_sink_, vc_dist_, vc_local_, 0u};
+            const int stags[] = {10, 11, 12, 13, 14, 15};
+            const int ttags[] = {4, -1};
+            P->add_tpc_grid(isa_.at("q4e_df2_vc_build_sel_gaudi2"), t, srfs, {1, 1, 1, 1, 1}, 0, 1, -1, 0, 0, 0xf, ttags, 0u, stags);
+        }
+        {
+            const DirectTpcTensor t[] = {
+                dtt(st.ctx_k_raw.address(), bf, {cfg_.head_dim, vc_cap_, KV, cfg_.layers}),
+                dtt(st.ctx_v_raw.address(), bf, {cfg_.head_dim, vc_cap_, KV, cfg_.layers}),
+                dtt(vc_sel_pos_.address(), i32, {2048}),
+                dtt(vc_cs_compact_.address(), f32, {64, 4, 2048}),
+                dtt(st.ctx_k_ring.address(), bf, {cfg_.head_dim, cfg_.sliding_window, KV, cfg_.layers}),
+                dtt(st.ctx_v_ring.address(), bf, {cfg_.head_dim, cfg_.sliding_window, KV, cfg_.layers}),
+            };
+            const uint32_t srfs[] = {n_valid};
+            const int stags[] = {16};
+            const int ttags[] = {0, 1, -1, -1, 2, 3};
+            P->add_tpc_grid(isa_.at("q4e_df2_vc_gather_rerope_gaudi2"), t, srfs,
+                            {64u, cfg_.layers * KV, 1, 1, 1}, 0, 24, 0, 1, -1, 0xf, ttags, 0u, stags);
+        }
+        P->prepare();
+        vc_plan_ = std::move(P);
+    }
+    vc_plan_->patch_addr(0, st.ctx_k_raw.address());
+    vc_plan_->patch_addr(1, st.ctx_v_raw.address());
+    vc_plan_->patch_addr(2, st.ctx_k_ring.address());
+    vc_plan_->patch_addr(3, st.ctx_v_ring.address());
+    vc_plan_->patch_addr(4, vc_topb_addr_);
+    vc_plan_->patch_srf(10, cpos);
+    vc_plan_->patch_srf(11, vc_mode_);
+    vc_plan_->patch_srf(12, vc_sink_);
+    vc_plan_->patch_srf(13, vc_dist_);
+    vc_plan_->patch_srf(14, vc_local_);
+    vc_plan_->patch_srf(15, use_topb);
+    vc_plan_->patch_srf(16, n_valid);
+    DirectPlan* chain[] = {vc_plan_.get()};
+    rt_.flush_patches(chain);
+    rt_.run_chain(chain);
+    return (cpos <= 2048u) ? cpos : 2048u;
 }
 
 uint64_t Qwen4ExpDFlash2::state_bytes() const {
@@ -572,8 +778,21 @@ DirectPlan& Qwen4ExpDFlash2::get_ingest_plan(uint32_t slot, uint32_t T) {
             // Stage 3 (MME): FP8 df2_ctx_kv_{T}_f8 (26.2 MB FP8 instead of 52.4 MB BF16!)
             P->add_mme(t_ckv, s_.xq_f8, fp8_q("ctx_kv"), buf_kv, 0, 2, q_tpcs, 3);
 
-            // Stage 4 (TPC): fused fp8_rescale(ctx_kv) + K/V prep + ring commit (tags 2=ctx_k_ring, 3=ctx_v_ring)
-            {
+            // Stage 4 (TPC): fused fp8_rescale(ctx_kv) + K/V prep + ring/raw commit (tags 2=k, 3=v)
+            if (vc_enabled_) {
+                const DirectTpcTensor t[] = {
+                    dtt(buf_kv, bf, {N_kv, T}),
+                    dtt(s_.xq_sc, f32, {64, T}),
+                    dtt(fp8_sint("ctx_kv"), f32, {N_kv}),
+                    dtt(k_norms_all_.address(), bf, {cfg_.head_dim, cfg_.layers}),
+                    dtt(ctrl_dev_.address() + kOffPos0, i32, {2}),
+                    dtt(st.ctx_k_raw.address(), bf, {cfg_.head_dim, vc_cap_, cfg_.kv_heads, cfg_.layers}),
+                    dtt(st.ctx_v_raw.address(), bf, {cfg_.head_dim, vc_cap_, cfg_.kv_heads, cfg_.layers}),
+                };
+                const int rtags[] = {-1, -1, -1, -1, -1, 2, 3};
+                P->add_tpc_grid(isa_.at("q4e_df2_vc_ctx_kv_raw_f8s_bf16_gaudi2"), t, seps,
+                                {cfg_.layers * cfg_.kv_heads, T, 1, 1, 1}, 0, 24, 3, t_ckv.signal_count, -1, 0xf, rtags);
+            } else {
                 const DirectTpcTensor t[] = {
                     dtt(buf_kv, bf, {N_kv, T}),
                     dtt(s_.xq_sc, f32, {64, T}),
@@ -609,8 +828,20 @@ DirectPlan& Qwen4ExpDFlash2::get_ingest_plan(uint32_t slot, uint32_t T) {
             const auto& t_ckv = mme_.at("df2_ctx_kv_" + ts);
             P->add_mme(t_ckv, buf_h, W("ctx_kv"), buf_kv, 0, 1, norm_tpcs, 2);
 
-            // 4. TPC q4e_df2_ctx_kv_prep: tags 2=ctx_k_ring, 3=ctx_v_ring
-            {
+            // 4. TPC q4e_df2_ctx_kv_prep (or VC raw): tags 2=k, 3=v
+            if (vc_enabled_) {
+                const DirectTpcTensor t[] = {
+                    dtt(buf_kv, bf, {cfg_.layers * 2 * cfg_.kv_heads * cfg_.head_dim, T}),
+                    dtt(k_norms_all_.address(), bf, {cfg_.head_dim, cfg_.layers}),
+                    dtt(ctrl_dev_.address() + kOffPos0, i32, {2}),
+                    dtt(st.ctx_k_raw.address(), bf, {cfg_.head_dim, vc_cap_, cfg_.kv_heads, cfg_.layers}),
+                    dtt(st.ctx_v_raw.address(), bf, {cfg_.head_dim, vc_cap_, cfg_.kv_heads, cfg_.layers}),
+                };
+                const int rtags[] = {-1, -1, -1, 2, 3};
+                const uint32_t sdim = (T >= 512u) ? 1u : 0u;
+                P->add_tpc_grid(isa_.at("q4e_df2_vc_ctx_kv_raw_bf16_gaudi2"), t, seps,
+                                {cfg_.layers * cfg_.kv_heads, T, 1, 1, 1}, sdim, 24, 2, t_ckv.signal_count, -1, 0xf, rtags);
+            } else {
                 const DirectTpcTensor t[] = {
                     dtt(buf_kv, bf, {cfg_.layers * 2 * cfg_.kv_heads * cfg_.head_dim, T}),
                     dtt(k_norms_all_.address(), bf, {cfg_.head_dim, cfg_.layers}),
@@ -629,8 +860,8 @@ DirectPlan& Qwen4ExpDFlash2::get_ingest_plan(uint32_t slot, uint32_t T) {
         P->prepare();
         it = ingest_plans_.emplace(T, std::move(P)).first;
     }
-    it->second->patch_addr(2, st.ctx_k_ring.address());
-    it->second->patch_addr(3, st.ctx_v_ring.address());
+    it->second->patch_addr(2, vc_enabled_ ? st.ctx_k_raw.address() : st.ctx_k_ring.address());
+    it->second->patch_addr(3, vc_enabled_ ? st.ctx_v_raw.address() : st.ctx_v_ring.address());
     return *it->second;
 }
 
@@ -1688,13 +1919,16 @@ const std::vector<std::unique_ptr<DirectPlan>>& Qwen4ExpDFlash2::get_ingest_2048
 void Qwen4ExpDFlash2::ingest_context(uint64_t taps_dev_addr, uint32_t T, uint32_t pos0) {
     if (!ready_ || T == 0) return;
     const uint64_t row_bytes = uint64_t(cfg_.target_layer_ids.size()) * cfg_.hidden * 2;  // 12800 * 2 = 25600 B
-    if (T > cfg_.sliding_window) {
+    if (vc_enabled_) {
+        if (pos0 >= vc_cap_) return;
+        if (pos0 + T > vc_cap_) T = vc_cap_ - pos0;
+    } else if (T > cfg_.sliding_window) {
         const uint32_t skip = T - cfg_.sliding_window;
         taps_dev_addr += uint64_t(skip) * row_bytes;
         pos0 += skip;
         T = cfg_.sliding_window;
     }
-    if (has_ingest_512_ && (T == 512u || T == 1024u || T == 2048u)) {
+    if (!vc_enabled_ && has_ingest_512_ && (T == 512u || T == 1024u || T == 2048u)) {
         const uint32_t nchunks = T / 512u;
         fill_rope_128(pos0, T, cs512_host_.data());
         alignas(64) uint8_t pos_buf[4 * 256] = {};
@@ -1787,6 +2021,7 @@ bool Qwen4ExpDFlash2::prepare_ingest_and_draft16_waves(uint64_t taps_dev_addr, u
     ing_f8_out = false;
     pass1_nodes_out = 0;
     d_plans_out.clear();
+    if (vc_enabled_) return false;
     if (!ready_ || !has_tree16_ || acc == 0 || acc > 16u || (acc > 8u && !fp8_ingest_fused_)) return false;
 
     const int mode = [this]() {
@@ -2032,13 +2267,18 @@ void Qwen4ExpDFlash2::finalize_overlapped_draft16(uint32_t new_pos, int32_t next
 void Qwen4ExpDFlash2::run_draft_pass(uint32_t B, uint32_t S_draft, uint32_t row_off,
                                      const int32_t* blk_ids, int32_t sel_anchor, uint32_t pos0,
                                      int32_t* cand_ids_out, float* edge_sc_out, int32_t* draft_toks_out) {
-    const uint32_t valid_ctx = std::min(slots_[active_slot_].ctx_pos, cfg_.sliding_window);
+    uint32_t eff_pos0 = pos0;
+    uint32_t valid_ctx = std::min(slots_[active_slot_].ctx_pos, cfg_.sliding_window);
+    if (vc_enabled_ && slots_[active_slot_].ctx_pos > 0u) {
+        eff_pos0 = vc_prepare_ring();
+        valid_ctx = std::min(slots_[active_slot_].ctx_pos, 2048u);
+    }
     const uint32_t S_ctx = ctx_bucket(valid_ctx);
 
     *reinterpret_cast<int32_t*>(ctrl_host_.data() + kOffCtxLen) = int32_t(valid_ctx);
     std::memcpy(ctrl_host_.data() + kOffBlkIds, blk_ids, size_t(B) * 4);
     *reinterpret_cast<int32_t*>(ctrl_host_.data() + kOffAnchor) = sel_anchor;
-    fill_rope_128(pos0, B, reinterpret_cast<float*>(ctrl_host_.data() + kOffCsBlk));
+    fill_rope_128(eff_pos0, B, reinterpret_cast<float*>(ctrl_host_.data() + kOffCsBlk));
 
     // Upload ctx_len .. cs_blk[0..B-1] in ONE contiguous PDMA
     rt_.pdma_h2d_sync(ctrl_host_.data() + kOffCtxLen, ctrl_dev_.address() + kOffCtxLen,
@@ -2067,13 +2307,18 @@ void Qwen4ExpDFlash2::run_tree_pass(uint32_t B, uint32_t S_draft, uint32_t row_o
                                     const int32_t* blk_ids, int32_t sel_anchor, uint32_t pos0,
                                     const float tree_cfg[4], const float* rand_u_64,
                                     int32_t* draft_toks_out, Draft16Output* tree_out, uint32_t n_nodes) {
-    const uint32_t valid_ctx = std::min(slots_[active_slot_].ctx_pos, cfg_.sliding_window);
+    uint32_t eff_pos0 = pos0;
+    uint32_t valid_ctx = std::min(slots_[active_slot_].ctx_pos, cfg_.sliding_window);
+    if (vc_enabled_ && slots_[active_slot_].ctx_pos > 0u) {
+        eff_pos0 = vc_prepare_ring();
+        valid_ctx = std::min(slots_[active_slot_].ctx_pos, 2048u);
+    }
     const uint32_t S_ctx = ctx_bucket(valid_ctx);
 
     *reinterpret_cast<int32_t*>(ctrl_host_.data() + kOffCtxLen) = int32_t(valid_ctx);
     std::memcpy(ctrl_host_.data() + kOffBlkIds, blk_ids, size_t(B) * 4);
     *reinterpret_cast<int32_t*>(ctrl_host_.data() + kOffAnchor) = sel_anchor;
-    fill_rope_128(pos0, B, reinterpret_cast<float*>(ctrl_host_.data() + kOffCsBlk));
+    fill_rope_128(eff_pos0, B, reinterpret_cast<float*>(ctrl_host_.data() + kOffCsBlk));
 
     const uint32_t main_bytes = uint32_t((kOffCsBlk + uint64_t(B) * 1024ull) - kOffCtxLen);
     if (run_tree && tree_cfg) {

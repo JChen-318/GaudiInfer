@@ -994,6 +994,7 @@ private:
                 if (sp.greedy()) {
                     std::array<int32_t, 16> v_am{};
                     q4e->direct()->verify_block16(d16.tokens, pos3d, d16.par, false, nullptr, &v_am);
+                    if (q4e->dflash2_ready() && pos > 2048u) q4e->dflash2()->vc_set_topb_valid(s, true);
                     int32_t cur = 0;
                     acc_path.push_back(0);
                     acc_toks.push_back(d16.tokens[0]);
@@ -1014,6 +1015,7 @@ private:
                     }
                 } else if (sp.top_k > 0 && sp.top_k <= 64 && q4e->direct()->v16_topk64_ready()) {
                     q4e->direct()->verify_block16(d16.tokens, pos3d, d16.par, true, nullptr, nullptr, true);
+                    if (q4e->dflash2_ready() && pos > 2048u) q4e->dflash2()->vc_set_topb_valid(s, true);
                     Qwen4ExpDirect::TopK64Part tk16[16];
                     q4e->direct()->download_v16_topk64_all(tk16);
                     thread_local std::vector<float> q4e_lrow;
@@ -1030,6 +1032,7 @@ private:
                     const size_t V = q4e->config().vocab;
                     if (q4e_lrow.size() != V) q4e_lrow.resize(V);
                     q4e->direct()->verify_block16(d16.tokens, pos3d, d16.par, true, nullptr, nullptr);
+                    if (q4e->dflash2_ready() && pos > 2048u) q4e->dflash2()->vc_set_topb_valid(s, true);
                     auto fetch_row = [&](int32_t cur) -> const float* {
                         q4e->direct()->download_v16_logits_row(uint32_t(cur), q4e_lrow.data());
                         return q4e_lrow.data();
@@ -1209,6 +1212,7 @@ private:
             if (sp.greedy()) {
                 std::array<int32_t, 8> v_am{};
                 q4e->direct()->verify_block(blk, pos3d, false, nullptr, &v_am);
+                if (q4e->dflash2_ready() && pos > 2048u) q4e->dflash2()->vc_set_topb_valid(s, true);
                 while (j < 7 && v_am[j] == blk[size_t(j + 1)]) ++j;
                 bonus = v_am[j];
             } else {
@@ -1218,6 +1222,7 @@ private:
                 const size_t V = q4e->config().vocab;
                 if (!use_tk64 && q4e_lrow.size() != V) q4e_lrow.resize(V);
                 q4e->direct()->verify_block(blk, pos3d, true, nullptr, nullptr, {}, use_tk64);
+                if (q4e->dflash2_ready() && pos > 2048u) q4e->dflash2()->vc_set_topb_valid(s, true);
                 if (use_tk64) q4e->direct()->download_v8_topk64_all(tk8);
                 auto row_dist = [&](uint32_t r) {
                     if (use_tk64) {

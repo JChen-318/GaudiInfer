@@ -128,6 +128,9 @@ public:
     void commit_verify(uint32_t acc, std::span<const int32_t> path, std::span<const int32_t> accepted_tokens,
                        CommitNextDraft* next_draft = nullptr);
     uint64_t verify_hc_last_addr() const { return v_hc_last_.address(); }  // BF16 [16, 8192] pre-mixer HC!
+    uint64_t vc_topb_addr() const { return v_.qsa_sel_blks; }              // I32 [512] last QSA layer's union top-K blocks
+    uint64_t vc_sc32_addr() const { return vc_sc32_buf_.address(); }       // F32 [vc_max_b32_, 3] 3-layer pooled b=32 QSA scores
+    uint32_t vc_max_b32() const { return vc_max_b32_; }
 
     // Convenience wrappers matching Qwen4ExpDirect signatures for server drop-in
     void verify_block8(std::span<const int32_t> tokens, std::span<const std::array<int32_t, 3>> pos3d,
@@ -465,6 +468,9 @@ private:
     DeviceBuffer v_utk_scr_;      // Shared 24-TPC parallel radix top-k scratch (~2.23 MiB HBM for up to 1M ctx: T=1/MTP/Verify!)
     bool t1_tk_par_ready_ = false;
     bool v_utk_par_ready_ = false;
+    DeviceBuffer vc_sc32_buf_;    // Optional VeriCompact 3-layer pooled b=32 QSA scores F32 [vc_max_b32_, 3]
+    uint32_t vc_max_b32_ = 0;
+    int32_t vc_pool_mode_ = 0;
     DeviceBuffer v_logits_dev_;   // F32  [16, vocab]
     DeviceBuffer v_am_dev_;       // 512 B
     DeviceBuffer v_topk_dev_;     // 108 KiB: val[256,3,16], idx[256,3,16], meta[64,3,16]

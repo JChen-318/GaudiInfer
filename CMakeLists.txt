@@ -121,6 +121,13 @@ add_library(g2e_mistral5 STATIC
 g2e_configure_module(g2e_mistral5)
 target_link_libraries(g2e_mistral5 PUBLIC g2e_base g2e_nemochonk_vision)
 
+add_library(g2e_muse15 STATIC
+    src/muse15.cpp
+    src/muse15_direct.cpp
+    src/muse15_dflash2.cpp)
+g2e_configure_module(g2e_muse15)
+target_link_libraries(g2e_muse15 PUBLIC g2e_base)
+
 # Backwards-compatible umbrella target for unit tests and tools.
 add_library(g2e_core INTERFACE)
 target_link_libraries(g2e_core INTERFACE
@@ -139,6 +146,7 @@ add_library(g2e_server_frontend STATIC
     src/qwen3_parser.cpp
     src/inkling_parser.cpp
     src/mistral_parser.cpp
+    src/muse15_parser.cpp
     third_party/httplib/httplib.cpp)
 target_include_directories(g2e_server_frontend PUBLIC apps third_party)
 target_link_libraries(g2e_server_frontend PUBLIC g2e_base g2e_text)
@@ -157,6 +165,9 @@ target_link_libraries(g2e_srv_inkling2 PUBLIC g2e_inkling2 g2e_server_frontend)
 
 add_library(g2e_srv_mistral5 STATIC apps/server/backend_mistral5.cpp)
 target_link_libraries(g2e_srv_mistral5 PUBLIC g2e_mistral5 g2e_server_frontend)
+
+add_library(g2e_srv_muse15 STATIC apps/server/backend_muse15.cpp)
+target_link_libraries(g2e_srv_muse15 PUBLIC g2e_muse15 g2e_server_frontend)
 
 # Dedicated isolated model servers: each links ONLY its own engine + its own TPC .so library.
 add_executable(g2e_qwen35_server apps/g2e_qwen35_server.cpp)
@@ -184,6 +195,10 @@ target_link_libraries(g2e_mistral5_server PRIVATE g2e_srv_mistral5)
 target_compile_definitions(g2e_mistral5_server PRIVATE G2E_TPC_LIB="$<TARGET_FILE:g2e_tpc_mistral5>")
 add_dependencies(g2e_mistral5_server g2e_tpc_mistral5 g2e_tpc_mistral5_objs)
 
+add_executable(g2e_muse15_server apps/g2e_muse15_server.cpp)
+target_link_libraries(g2e_muse15_server PRIVATE g2e_srv_muse15)
+add_dependencies(g2e_muse15_server g2e_tpc_muse15_objs)
+
 # Backwards-compatible auto-dispatching server wrapper (probes .g2w header and loads that model's isolated TPC .so).
 add_executable(g2e_server apps/g2e_server.cpp)
 target_link_libraries(g2e_server PRIVATE g2e_srv_qwen35 g2e_srv_qwen4_moe g2e_srv_qwen4_exp g2e_srv_inkling2 g2e_srv_mistral5)
@@ -199,6 +214,59 @@ add_dependencies(g2e_server
     g2e_tpc_qwen4_exp g2e_tpc_qwen4_exp_objs
     g2e_tpc_inkling g2e_tpc_inkling_objs
     g2e_tpc_mistral5 g2e_tpc_mistral5_objs)
+
+# ---- Isolated private Qwen4 Direct-SCAL (Native FP8 / BF16) backend (opt-in, zero cross-model coupling) ----
+option(G2E_BUILD_QWEN4_DIRECT "Build isolated private Qwen4 Direct-SCAL (FP8/BF16) backend" ON)
+set(G2E_QWEN4_DIRECT_ROOT "${CMAKE_SOURCE_DIR}/third_party/qwen4_direct")
+if(G2E_BUILD_QWEN4_DIRECT AND EXISTS "${G2E_QWEN4_DIRECT_ROOT}/direct/qwen4_model.cpp")
+    find_package(OpenMP QUIET)
+    set(Q4D_RUNTIME_DIR "${G2E_QWEN4_DIRECT_ROOT}/runtime")
+    set(Q4D_DIRECT_DIR  "${G2E_QWEN4_DIRECT_ROOT}/direct")
+    set(Q4D_TP_DIR      "${Q4D_RUNTIME_DIR}/third_party")
+
+    add_library(g2e_qwen4_direct_rt STATIC
+        "${Q4D_RUNTIME_DIR}/direct_runtime.cpp"
+        "${Q4D_RUNTIME_DIR}/ep4w_loader.cpp")
+    target_compile_definitions(g2e_qwen4_direct_rt PUBLIC
+        QWEN4_BF16_DEFAULT_ROOT="${G2E_QWEN4_DIRECT_ROOT}")
+    target_include_directories(g2e_qwen4_direct_rt PUBLIC
+        "${Q4D_DIRECT_DIR}"
+        "${Q4D_RUNTIME_DIR}")
+    target_include_directories(g2e_qwen4_direct_rt SYSTEM PRIVATE
+        "${Q4D_TP_DIR}"
+        "${Q4D_TP_DIR}/gaudi2_direct/hcl"
+        "${Q4D_TP_DIR}/gaudi2_direct/synapseai-core"
+        ${G2E_SYSTEM_INCLUDES})
+    target_link_directories(g2e_qwen4_direct_rt PUBLIC /usr/lib/habanalabs)
+    target_link_libraries(g2e_qwen4_direct_rt PUBLIC
+        SynapseAI::SynapseAI scal hl-thunk Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_options(g2e_qwen4_direct_rt PUBLIC "-Wl,-rpath,/usr/lib/habanalabs")
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(g2e_qwen4_direct_rt PUBLIC OpenMP::OpenMP_CXX)
+    endif()
+    target_compile_options(g2e_qwen4_direct_rt PRIVATE -O3 -fno-omit-frame-pointer -Wall -Wextra -Wno-unused-parameter)
+
+    add_library(g2e_qwen4_direct STATIC
+        "${Q4D_DIRECT_DIR}/qwen4_model.cpp"
+        "${Q4D_DIRECT_DIR}/dflash2_drafter.cpp")
+    target_link_libraries(g2e_qwen4_direct PUBLIC g2e_qwen4_direct_rt)
+    target_compile_options(g2e_qwen4_direct PRIVATE -O3 -march=native -Wall -Wextra -Wno-unused-parameter)
+
+    add_library(g2e_srv_qwen4_direct STATIC apps/server/backend_qwen4_direct.cpp)
+    target_compile_definitions(g2e_srv_qwen4_direct PUBLIC
+        G2E_HAVE_QWEN4_DIRECT=1
+        G2E_QWEN4_DIRECT_ROOT="${G2E_QWEN4_DIRECT_ROOT}")
+    target_link_libraries(g2e_srv_qwen4_direct PUBLIC g2e_qwen4_direct g2e_server_frontend)
+    target_compile_options(g2e_srv_qwen4_direct PRIVATE -O3 -march=native -Wall -Wextra -Wno-unused-parameter)
+
+    add_executable(g2e_qwen4_direct_server apps/g2e_qwen4_direct_server.cpp)
+    target_link_libraries(g2e_qwen4_direct_server PRIVATE g2e_srv_qwen4_direct)
+
+    add_executable(g2e_qwen4_direct_dump_mme "${Q4D_DIRECT_DIR}/dump_qwen4_mme_descs.cpp")
+    target_link_libraries(g2e_qwen4_direct_dump_mme PRIVATE g2e_qwen4_direct_rt)
+
+    target_link_libraries(g2e_server PRIVATE g2e_srv_qwen4_direct)
+endif()
 
 # ---- MiniMax-H3 native audio-video generation CLI & OpenAI/ComfyUI server ----
 add_executable(g2e_h3_cli apps/g2e_h3_cli.cpp src/h3_pipeline.cpp)
@@ -247,3 +315,9 @@ add_executable(nemochonk_vision_test apps/nemochonk_vision_test.cpp)
 target_link_libraries(nemochonk_vision_test PRIVATE g2e_nemochonk_vision)
 target_include_directories(nemochonk_vision_test PRIVATE third_party)
 target_compile_options(nemochonk_vision_test PRIVATE -Wall -Wextra)
+
+# ---- Muse-Glimmer-1.5-30B isolated unit test, parity & benchmark ----
+add_executable(g2e_test_muse15 tests/test_muse15.cpp)
+target_include_directories(g2e_test_muse15 PRIVATE third_party)
+target_link_libraries(g2e_test_muse15 PRIVATE g2e_muse15 g2e_text)
+add_dependencies(g2e_test_muse15 g2e_tpc_muse15_objs)

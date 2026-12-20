@@ -1711,6 +1711,19 @@ void Qwen4ExpDirect::append_v16_qsa_attn_plans(std::vector<DirectPlan*>& chain, 
             P->add_tpc_grid(isa_.at("q4e_qsa_score_v16_max_gaudi2"), t, {}, {nbg, 1, 1, 1, 1}, 0, smax_tpcs,
                             x_isc_st, isc_st_cnt, x_bmax);
         }
+        if (vc_sc32_buf_.size() && isa_.count("q4e_df2_vc_bsc_pool_gaudi2") && NB >= 512u && (NB % 512u == 0u)) {
+            const int vc_slot = (qi == 5u) ? 0 : ((qi == 7u) ? 1 : ((qi == 9u) ? 2 : -1));
+            if (vc_slot >= 0) {
+                struct { int32_t slot; int32_t pmode; } vc_prm{vc_slot, vc_pool_mode_};
+                const DirectTpcTensor tvp[] = {
+                    v16tt(v16_bsc_.address(), f32, {NB, 1}),
+                    v16tt(vc_sc32_buf_.address(), f32, {vc_max_b32_, 3}),
+                };
+                P->add_tpc_grid(isa_.at("q4e_df2_vc_bsc_pool_gaudi2"), tvp, v16srf(vc_prm),
+                                {NB / 512u, 1, 1, 1, 1}, 0, std::min<uint32_t>(24u, NB / 512u),
+                                x_bmax, smax_tpcs, -1);
+            }
+        }
         const int x_utk = nsob++;
         static const uint32_t utk_par_min_nb = []() {
             const char* e = std::getenv("G2E_Q4E_UTK_PAR_MIN_NB");

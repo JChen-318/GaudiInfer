@@ -332,6 +332,15 @@ void Qwen4ExpDirect::init_v8() {
     v8_qsa_qkv_idx_ = DeviceBuffer(m_.dev_, uint64_t(m_.n_qsa_) * kV8 * QKV_IDX_W * 2);
     v8_idx_sc_      = DeviceBuffer(m_.dev_, kV8 * c.indexer_heads * MAX_NB * 4);
     v8_bsc_         = DeviceBuffer(m_.dev_, kV8 * MAX_NB * 4);
+    if (std::getenv("G2E_Q4E_DF2_VC") && std::atoi(std::getenv("G2E_Q4E_DF2_VC")) != 0 &&
+        std::filesystem::exists(tpc_dir + "/q4e_df2_vc_bsc_pool_gaudi2.o")) {
+        if (!isa_.count("q4e_df2_vc_bsc_pool_gaudi2"))
+            isa_["q4e_df2_vc_bsc_pool_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4e_df2_vc_bsc_pool_gaudi2.o");
+        vc_max_b32_ = uint32_t(((MAX_NB / 8ull) + 63ull) & ~63ull);
+        if (vc_max_b32_ > 8192u) vc_max_b32_ = 8192u;
+        vc_pool_mode_ = (std::getenv("G2E_Q4E_DF2_VC_POOL") && std::atoi(std::getenv("G2E_Q4E_DF2_VC_POOL")) != 0) ? 1 : 0;
+        vc_sc32_buf_ = DeviceBuffer(m_.dev_, uint64_t(vc_max_b32_) * 3ull * 4ull + 256ull);
+    }
     v8_logits_dev_  = DeviceBuffer(m_.dev_, kV8 * c.vocab * 4);
     v8_am_dev_      = DeviceBuffer(m_.dev_, 512);
     static const bool want_tk64 = !(std::getenv("G2E_Q4E_TOPK64") && std::string(std::getenv("G2E_Q4E_TOPK64")) == "0");
@@ -1514,6 +1523,19 @@ void Qwen4ExpDirect::append_v8_qsa_attn_plans(std::vector<DirectPlan*>& chain, u
             };
             P->add_tpc_grid(isa_.at("q4e_qsa_score_v16_max_gaudi2"), t, {}, {nbg, 1, 1, 1, 1}, 0, smax_tpcs,
                             x_isc_st, isc_st_cnt, x_bmax);
+        }
+        if (vc_sc32_buf_.size() && isa_.count("q4e_df2_vc_bsc_pool_gaudi2") && NB >= 512u && (NB % 512u == 0u)) {
+            const int vc_slot = (qi == 5u) ? 0 : ((qi == 7u) ? 1 : ((qi == 9u) ? 2 : -1));
+            if (vc_slot >= 0) {
+                struct { int32_t slot; int32_t pmode; } vc_prm{vc_slot, vc_pool_mode_};
+                const DirectTpcTensor tvp[] = {
+                    vtt(v8_bsc_.address(), f32, {NB, 1}),
+                    vtt(vc_sc32_buf_.address(), f32, {vc_max_b32_, 3}),
+                };
+                P->add_tpc_grid(isa_.at("q4e_df2_vc_bsc_pool_gaudi2"), tvp, vsrf(vc_prm),
+                                {NB / 512u, 1, 1, 1, 1}, 0, std::min<uint32_t>(24u, NB / 512u),
+                                x_bmax, smax_tpcs, -1);
+            }
         }
         const int x_utk = nsob++;
         static const uint32_t utk_par_min_nb = []() {

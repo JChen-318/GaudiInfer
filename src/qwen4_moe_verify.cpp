@@ -317,6 +317,15 @@ void Qwen4MoeDirect::init_verify() {
     v_qsa_qkv_idx_ = DeviceBuffer(m_.dev_, al256v(uint64_t(m_.n_qsa_) * Vmax * (QKV_W + IDX_W) * 2));
     v_idx_sc_      = DeviceBuffer(m_.dev_, al256v(2ull * Vmax * c.indexer_heads * std::min<uint64_t>(max_nb, 65536ull) * 4ull));
     v_bsc_         = DeviceBuffer(m_.dev_, al256v(max_nb * 4));
+    if (std::getenv("G2E_Q4E_DF2_VC") && std::atoi(std::getenv("G2E_Q4E_DF2_VC")) != 0 &&
+        std::filesystem::exists(tpc_dir + "/q4e_df2_vc_bsc_pool_gaudi2.o")) {
+        if (!isa_.count("q4e_df2_vc_bsc_pool_gaudi2"))
+            isa_["q4e_df2_vc_bsc_pool_gaudi2"] = rt_->load_tpc_elf(tpc_dir + "/q4e_df2_vc_bsc_pool_gaudi2.o");
+        vc_max_b32_ = uint32_t(((max_nb / 8ull) + 63ull) & ~63ull);
+        if (vc_max_b32_ > 8192u) vc_max_b32_ = 8192u;
+        vc_pool_mode_ = (std::getenv("G2E_Q4E_DF2_VC_POOL") && std::atoi(std::getenv("G2E_Q4E_DF2_VC_POOL")) != 0) ? 1 : 0;
+        vc_sc32_buf_ = DeviceBuffer(m_.dev_, al256v(uint64_t(vc_max_b32_) * 3ull * 4ull));
+    }
     if (v_utk_par_ready_ && v_utk_scr_.address() == 0) v_utk_scr_ = DeviceBuffer(m_.dev_, al256v(kUtkScrBytes));
     v_logits_dev_  = DeviceBuffer(m_.dev_, al256v(Vmax * c.vocab * 4));
     v_am_dev_      = DeviceBuffer(m_.dev_, 512);
@@ -1231,6 +1240,19 @@ void Qwen4MoeDirect::append_v_qsa_attn_plans(std::vector<DirectPlan*>& chain, ui
             }
             last_bmax_sob = s_bmax_c.back();
             last_bmax_cnt = c_bmax_c.back();
+        }
+        if (vc_sc32_buf_.size() && isa_.count("q4e_df2_vc_bsc_pool_gaudi2") && NB >= 512u && (NB % 512u == 0u)) {
+            const int vc_slot = (qi == 4u) ? 0 : ((qi == 6u) ? 1 : ((qi == 8u) ? 2 : -1));
+            if (vc_slot >= 0) {
+                struct { int32_t slot; int32_t pmode; } vc_prm{vc_slot, vc_pool_mode_};
+                const DirectTpcTensor tvp[] = {
+                    vtt(v_bsc_.address(), f32, {NB, 1}),
+                    vtt(vc_sc32_buf_.address(), f32, {vc_max_b32_, 3}),
+                };
+                v_add_tpc(*P, isa_.at("q4e_df2_vc_bsc_pool_gaudi2"), tvp, vsrf(vc_prm),
+                          {NB / 512u, 1, 1, 1, 1}, 0, std::min<uint32_t>(24u, NB / 512u),
+                          last_bmax_sob, last_bmax_cnt, -1);
+            }
         }
         const int s_utk = nsob++;
         if (v_utk_par_ready_ && NB >= 4096u) {

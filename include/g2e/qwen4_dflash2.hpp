@@ -155,14 +155,24 @@ public:
                    float tempB = 0.0f, const float* randB = nullptr);
     void profile_draft(int32_t anchor_id, uint32_t pos);
 
+    // Optional VeriCompact QSA-guided sparse context retrieval (env: G2E_Q4E_DF2_VC=1).
+    void enable_vericompact(uint32_t max_ctx_cap, uint64_t topb_addr, uint64_t sc32_addr = 0, uint32_t max_b32 = 0);
+    bool vc_enabled() const { return vc_enabled_; }
+    void vc_set_topb_valid(uint32_t slot, bool valid) {
+        if (slot < slots_.size()) slots_[slot].vc_topb_valid = valid;
+    }
+
     // Debug helper: download final normalized block hidden [B, 2560] BF16 after draft() for parity checks.
     std::vector<uint16_t> debug_download_hout() const;
 
 private:
     struct SlotState {
-        DeviceBuffer ctx_k_ring;  // BF16 [5, 8, 2048, 128] (20 MiB)
-        DeviceBuffer ctx_v_ring;  // BF16 [5, 8, 2048, 128] (20 MiB)
+        DeviceBuffer ctx_k_ring;  // BF16 [5, KV, 2048, 128]
+        DeviceBuffer ctx_v_ring;  // BF16 [5, KV, 2048, 128]
+        DeviceBuffer ctx_k_raw;   // Optional VeriCompact unrotated linear K [5, KV, vc_cap, 128]
+        DeviceBuffer ctx_v_raw;   // Optional VeriCompact linear V [5, KV, vc_cap, 128]
         uint32_t ctx_pos = 0;
+        bool vc_topb_valid = false;
     };
 
     struct Scratch {
@@ -276,6 +286,24 @@ private:
     //   batched 2x8 draft layer: (L, S_ctxA, S_ctxB); tags 0..15=slotA k/v, 16..31=slotB k/v
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::unique_ptr<DirectPlan>> draft_2x8_layer_plans_;
     std::unique_ptr<DirectPlan> draft_2x8_head_plan_;
+
+    // VeriCompact state (QSA-guided sparse block retrieval + compact Re-RoPE)
+    bool vc_enabled_ = false;
+    uint32_t vc_cap_ = 0;
+    uint32_t vc_mode_ = 0;   // 0=pure QSA-2048, 1=hybrid QSA-topb, 2=3-layer softmax+exact Top-K (paper VeriCompact!)
+    uint32_t vc_sink_ = 64;
+    uint32_t vc_dist_ = 1024;
+    uint32_t vc_local_ = 960;
+    uint64_t vc_topb_addr_ = 0;
+    uint64_t vc_sc32_addr_ = 0;
+    uint32_t vc_max_b32_ = 0;
+    float vc_sm_scale_ = 1.0f;
+    DeviceBuffer vc_cs_compact_;  // F32 [64, 4, 2048]
+    DeviceBuffer vc_sel_pos_;     // I32 [2048]
+    DeviceBuffer vc_scr_;         // I32 [64] (256B line for dual-sentinel VRF->SRF handoff)
+    std::unique_ptr<DirectPlan> vc_plan_;
+    std::unique_ptr<DirectPlan> vc_plan3_;
+    uint32_t vc_prepare_ring();
 };
 
 }  // namespace g2e

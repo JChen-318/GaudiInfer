@@ -242,6 +242,9 @@ bool Qwen4Exp::attach_dflash2(const WeightPack& draft_pack) {
         taps_dev_ = DeviceBuffer(dev_, uint64_t(kMaxT + 8) * tids.size() * cfg_.hidden * 2);
     }
     dflash2_ = std::move(df);
+    if (std::getenv("G2E_Q4E_DF2_VC") && std::atoi(std::getenv("G2E_Q4E_DF2_VC")) != 0) {
+        dflash2_->enable_vericompact(max_ctx_, direct_->vc_topb_addr(), direct_->vc_sc32_addr(), direct_->vc_max_b32());
+    }
     dflash2_->select_slot(active_slot_);
     direct_->clear_layer_plans();
     return true;
@@ -2593,7 +2596,7 @@ std::vector<float> Qwen4Exp::forward(std::span<const int32_t> tokens, bool want_
             pos3d[t] = {p, p, p};
         }
         const bool last = (done + T == tokens.size());
-        const bool need_df2 = !dflash2_ || (rem - T) < dflash2_->config().sliding_window;
+        const bool need_df2 = !dflash2_ || dflash2_->vc_enabled() || (rem - T) < dflash2_->config().sliding_window;
         run_chunk(tokens.subspan(done, T), pos3d, last && want_logits, last && want_logits ? &out : nullptr, nullptr,
                   {}, 0, need_df2);
         done += T;
@@ -2640,7 +2643,7 @@ int32_t Qwen4Exp::forward_argmax(std::span<const int32_t> tokens) {
             pos3d[t] = {p, p, p};
         }
         const bool last = (done + T == tokens.size());
-        const bool need_df2 = !dflash2_ || (rem - T) < dflash2_->config().sliding_window;
+        const bool need_df2 = !dflash2_ || dflash2_->vc_enabled() || (rem - T) < dflash2_->config().sliding_window;
         run_chunk(tokens.subspan(done, T), pos3d, false, nullptr, last ? &ans : nullptr, {}, 0, need_df2);
         done += T;
     }
@@ -3214,7 +3217,7 @@ std::vector<float> Qwen4Exp::prefill_images(std::span<const int32_t> tokens, std
             }
         }
         const bool last = (done + T == N);
-        const bool need_df2 = !dflash2_ || (rem - T) < dflash2_->config().sliding_window;
+        const bool need_df2 = !dflash2_ || dflash2_->vc_enabled() || (rem - T) < dflash2_->config().sliding_window;
         run_chunk(tokens.subspan(done, T), std::span<const std::array<int32_t, 3>>(all_pos).subspan(done, T),
                   last && want_logits, last && want_logits ? &out : nullptr, nullptr, images, uint32_t(done), need_df2);
         done += T;
