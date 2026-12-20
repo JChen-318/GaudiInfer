@@ -1340,7 +1340,7 @@ function renderMonitor(snap) {
     const liveDec = lv.supported && ((lv.decode_tps || 0) > 0 || (lv.decoding_slots || 0) > 0);
     const livePre = lv.supported && ((lv.prefill_tps || 0) > 0 || (lv.prefilling_slots || 0) > 0);
     $('kl0').textContent = en ? 'Decode Speed' : 'Decode 吞吐'; $('ku0').textContent = 'tok/s';
-    tween($('vDecode'), lv.supported ? (lv.decode_tps || 0) : last?.decode_tps, 1);
+    tween($('vDecode'), liveDec ? (lv.decode_tps || 0) : (last?.decode_tps ?? (lv.decode_tps || 0)), 1);
     $('bDecode').textContent = liveDec ? `${en ? 'Live' : '实时'} · ${Math.max(1, lv.decoding_slots)}` : `${en ? 'Last' : '上次'} ${last ? fmt(last.decode_tps, 1) : '–'}`;
     $('mDecAvg').textContent = fmt(avg(recent, r => r.decode_tps), 1);
     $('mDecMax').textContent = reqs.length ? fmt(Math.max(...reqs.map(r => r.decode_tps)), 1) : '–';

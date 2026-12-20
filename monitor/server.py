@@ -1137,17 +1137,64 @@ class EngineManager:
         threading.Thread(target=_worker, daemon=True).start()
         return True, f"switching to {engine_id}"
 
+    @staticmethod
+    def _find_external_log_path(engine_id: str):
+        sp = ENGINE_SPECS.get(engine_id)
+        if not sp:
+            return None
+        bins = {sp["binary"]}
+        if sp.get("fallback_binary"):
+            bins.add(sp["fallback_binary"])
+        proc_dir = pathlib.Path("/proc")
+        if not proc_dir.is_dir():
+            return None
+        best = None
+        for entry in proc_dir.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                raw = (entry / "cmdline").read_bytes()
+                if not raw:
+                    continue
+                argv = raw.decode("utf-8", errors="ignore").split("\0")
+                exe_name = os.path.basename(argv[0]) if argv else ""
+                if exe_name not in bins:
+                    continue
+                # If using the fallback multi-model wrapper, ensure port matches if specified
+                if exe_name == sp.get("fallback_binary") and exe_name != sp["binary"]:
+                    port_str = str(sp["port"])
+                    if port_str not in argv:
+                        continue
+                for fd_name in ("1", "2"):
+                    fd_path = entry / "fd" / fd_name
+                    target = os.readlink(fd_path)
+                    if target.startswith("/") and not target.startswith("/dev/") and " (deleted)" not in target:
+                        p = pathlib.Path(target)
+                        if p.is_file():
+                            mt = p.stat().st_mtime
+                            if best is None or mt > best[0]:
+                                best = (mt, p)
+                            break
+            except Exception:
+                continue
+        return best[1] if best else None
+
     def read_managed_log(self, engine_id=None, max_bytes=98304):
         paths = []
         with self.lock:
-            if self.proc_log_path and self.proc_log_path.is_file():
+            if self.proc_log_path and self.proc_log_path.is_file() and (engine_id is None or self.proc_engine == engine_id):
                 paths.append(self.proc_log_path)
         if engine_id:
+            ext = self._find_external_log_path(engine_id)
+            if ext is not None:
+                paths.append(ext)
             paths.append(LOG_DIR / f"g2e_{engine_id}.log")
         if engine_id == "h3":
             paths.append(pathlib.Path("/tmp/g2e_h3_server.log"))
         if engine_id == "llm":
             paths.append(pathlib.Path("/mnt/sas/g2e/server.log"))
+        if engine_id == "muse15":
+            paths.append(pathlib.Path("/tmp/muse15_srv.log"))
         for p in paths:
             if p.is_file():
                 try:
