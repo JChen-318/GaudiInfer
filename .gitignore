@@ -1,2 +1,4 @@
 build/
+.sync_state.json
 __pycache__/
+tools/remote.local.json
