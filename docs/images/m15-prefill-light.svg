@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 330" width="760" height="330" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<rect width="760" height="330" rx="8" fill="#ffffff"/>
+<text x="24" y="30" font-size="16" font-weight="600" fill="#0b0b0b">Muse-Glimmer-1.5-30B Prefill throughput (512 to 128K)</text>
+<text x="24" y="50" font-size="12" fill="#52514e">Single Gaudi2 · OpenAI API (llm_speedtest, 9/9 runs) · Direct-SCAL FP8 + FP8 SDPA (512/1K cold compile)</text>
+<line x1="68" x2="736" y1="282.0" y2="282.0" stroke="#e6e5e0" stroke-width="1"/>
+<text x="60" y="286.0" font-size="11" text-anchor="end" fill="#8a8984">0</text>
+<line x1="68" x2="736" y1="239.6" y2="239.6" stroke="#e6e5e0" stroke-width="1"/>
+<text x="60" y="243.6" font-size="11" text-anchor="end" fill="#8a8984">2,000</text>
+<line x1="68" x2="736" y1="197.2" y2="197.2" stroke="#e6e5e0" stroke-width="1"/>
+<text x="60" y="201.2" font-size="11" text-anchor="end" fill="#8a8984">4,000</text>
+<line x1="68" x2="736" y1="154.8" y2="154.8" stroke="#e6e5e0" stroke-width="1"/>
+<text x="60" y="158.8" font-size="11" text-anchor="end" fill="#8a8984">6,000</text>
+<line x1="68" x2="736" y1="112.4" y2="112.4" stroke="#e6e5e0" stroke-width="1"/>
+<text x="60" y="116.4" font-size="11" text-anchor="end" fill="#8a8984">8,000</text>
+<line x1="68" x2="736" y1="70.0" y2="70.0" stroke="#e6e5e0" stroke-width="1"/>
+<text x="60" y="74.0" font-size="11" text-anchor="end" fill="#8a8984">10,000</text>
+<text x="68.0" y="300" font-size="11" text-anchor="middle" fill="#8a8984">512</text>
+<text x="151.5" y="300" font-size="11" text-anchor="middle" fill="#8a8984">1K</text>
+<text x="235.0" y="300" font-size="11" text-anchor="middle" fill="#8a8984">2K</text>
+<text x="318.5" y="300" font-size="11" text-anchor="middle" fill="#8a8984">4K</text>
+<text x="402.0" y="300" font-size="11" text-anchor="middle" fill="#8a8984">8K</text>
+<text x="485.5" y="300" font-size="11" text-anchor="middle" fill="#8a8984">16K</text>
+<text x="569.0" y="300" font-size="11" text-anchor="middle" fill="#8a8984">32K</text>
+<text x="652.5" y="300" font-size="11" text-anchor="middle" fill="#8a8984">64K</text>
+<text x="736.0" y="300" font-size="11" text-anchor="middle" fill="#8a8984">128K</text>
+<text x="402.0" y="322" font-size="11" text-anchor="middle" fill="#52514e">prompt length (tokens)</text>
+<text x="14" y="176.0" font-size="11" text-anchor="middle" fill="#52514e" transform="rotate(-90 14 176.0)">tokens/s</text>
+<path d="M68.0,271.6 L151.5,277.3 L235.0,168.8 L318.5,109.9 L402.0,107.3 L485.5,108.2 L569.0,120.5 L652.5,143.3 L736.0,175.2" fill="none" stroke="#7c3aed" stroke-width="2.2" stroke-linejoin="round"/>
+<circle cx="68.0" cy="271.6" r="4" fill="#7c3aed" stroke="#ffffff" stroke-width="2"><title>512: 490</title></circle>
+<circle cx="151.5" cy="277.3" r="4" fill="#7c3aed" stroke="#ffffff" stroke-width="2"><title>1K: 221</title></circle>
+<circle cx="235.0" cy="168.8" r="4" fill="#7c3aed" stroke="#ffffff" stroke-width="2"><title>2K: 5,340</title></circle>
+<circle cx="318.5" cy="109.9" r="4" fill="#7c3aed" stroke="#ffffff" stroke-width="2"><title>4K: 8,120</title></circle>
+<circle cx="402.0" cy="107.3" r="4" fill="#7c3aed" stroke="#ffffff" stroke-width="2"><title>8K: 8,243</title></circle>
+<circle cx="485.5" cy="108.2" r="4" fill="#7c3aed" stroke="#ffffff" stroke-width="2"><title>16K: 8,197</title></circle>
+<circle cx="569.0" cy="120.5" r="4" fill="#7c3aed" stroke="#ffffff" stroke-width="2"><title>32K: 7,619</title></circle>
+<circle cx="652.5" cy="143.3" r="4" fill="#7c3aed" stroke="#ffffff" stroke-width="2"><title>64K: 6,541</title></circle>
+<circle cx="736.0" cy="175.2" r="4" fill="#7c3aed" stroke="#ffffff" stroke-width="2"><title>128K: 5,038</title></circle>
+<text x="235.0" y="156.8" font-size="12" font-weight="600" text-anchor="middle" fill="#0b0b0b">5,340</text>
+<text x="402.0" y="95.3" font-size="12" font-weight="600" text-anchor="middle" fill="#0b0b0b">8,243</text>
+<text x="569.0" y="108.5" font-size="12" font-weight="600" text-anchor="middle" fill="#0b0b0b">7,619</text>
+<text x="732.0" y="163.2" font-size="12" font-weight="600" text-anchor="end" fill="#0b0b0b">5,038</text>
+</svg>

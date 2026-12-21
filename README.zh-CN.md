@@ -10,7 +10,7 @@
 [![Language](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#编译)
 [![SDK](https://img.shields.io/badge/SynapseAI-1.24-6E40C9)](#环境要求)
 [![API](https://img.shields.io/badge/API-OpenAI%20%2F%20ComfyUI-10A37F)](#api)
-[![Models](https://img.shields.io/badge/models-Mistral5--95B%20%7C%20Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next%20%7C%20Qwen3.8--27B%20%7C%20H3-FF6A00)](#模型准备)
+[![Models](https://img.shields.io/badge/models-Muse--1.5--30B%20%7C%20Mistral5--95B%20%7C%20Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next%20%7C%20Qwen3.8--27B%20%7C%20H3-FF6A00)](#模型准备)
 
 [English](README.md) · **简体中文**
 
@@ -20,6 +20,7 @@
 
 GaudiInfer（代码里叫 `g2e`）在**单张 Intel Gaudi2（96 GiB HBM2E）**上提供多套原生 C++ 大模型与多模态扩散推理引擎，直接调用 SynapseAI、自研 TPC-C 内核与 Direct MME/SRAM，推理路径零 PyTorch、零 Python：
 
+- **Muse-Glimmer-1.5-30B（FP8 + DFlash2-b16 + VeriCompact）** — **Direct-SCAL** prefill 与 decode（启动预热约 5 秒），支持最高 **256K 上下文**（FP8 KV + 3 层全局 NoPE **VeriCompact** 默认开启，彻底消除长文草稿模型衰减，实测提速 `+40%–+180%`），prefill 峰值 **`8,243 tok/s`**（16K `8,197 tok/s`、128K `5,038 tok/s`），512–128K 单路解码均值 **`221.0 tok/s`**（区间 **`152–312 tok/s`**，32K `250.5 tok/s`、128K `162.6 tok/s`，结构化/续写场景最高 `370–650 tok/s`），支持无损 HBM 混合 SWA-Checkpoint LCP 前缀复用与原生 `<atem:function_calls>` 工具调用/思考解析（`g2e_muse15_server`，默认 `:8007`）。
 - **NemoChonk-Nano-95B-A7B-Preview（Mistral 5 Nano，95.2B / 6.7B 激活 MXFP4 512E MoE + 32L GDP + 8L 稀疏 MQA + 原生 MTP-3）** — **零 Synapse 全链路 Direct-SCAL** prefill 与 decode（启动预热仅约 3 秒），支持最高 **1M（104.8 万）上下文**（满 1M KV 仅占约 10 GiB HBM），**100% 无损** BF16 DSA 索引器 + BF16 `lm_head` + 纯 VPU 精确 Top-2048，8K–256K prefill 稳态 **`5,115–5,230 tok/s`**（256K 首字 `50.46 s`），512–256K 单路解码 **`125–204 tok/s`**（平均出字间隔 `17.3 ms`，区间 `13.0–21.1 ms`），无损自适应多并发合批（`C=4` **`320–366 tok/s`**、`C=8` **`478–500 tok/s`**），原生支持 Tekken v15 `[THINK]` 思考解析与工具调用（`g2e_mistral5_server` / `g2e_server`）。
 - **Qwen4-35B-A3B-FP8（40L 256E top-8 MoE + Hybrid-4/8 MTP+DFlash2 + Vision）** — 支持最高 **1M（104.8 万）上下文**、Rolling-SRAM 稀疏 QSA prefill（256K 实测 `25.8K tok/s`、512K `24.6K tok/s`，Synapse 临时工作区仅 `352 MiB`，支持 1M + 512K 同驻 HBM）、100% 无损 Hybrid-4/8 联合草稿树投机解码（512–512K OpenAI 接口平均 ITL `13.1 ms`、`152–202 tok/s`，代码/数学推理最高 `270–377 tok/s`）与长 Prefill 5 秒 SSE `: keep-alive` 心跳保活（`g2e_server`）。
 - **Qwen3.8-Flash-Next（48L 512E top-10 NVFP4 MoE + Host-RAM PLE + DFlash2 + Vision）** — 支持最高 **256K 上下文**、原生 NVFP4 Rolling-SRAM MoE，prefill 峰值 `12.4K tok/s`，6 类全场景 512–128K 平均解码 `134.4 tok/s` 且至 128K 零衰减（`g2e_server`）。
@@ -42,6 +43,41 @@ GaudiInfer（代码里叫 `g2e`）在**单张 Intel Gaudi2（96 GiB HBM2E）**�
 | 🌐 **兼容 OpenAI 的服务** | `/v1/chat/completions` 和 `/v1/completions`，支持流式输出。C++ 实现的分词器和 Jinja 对话模板（与 HF 结果一致）、Qwen3 工具调用解析、可选的推理内容解析、带 `cached_tokens` 的用量统计，以及图片输入。 |
 
 ## 性能
+
+### Muse-Glimmer-1.5-30B（FP8 + DFlash2-b16 + VeriCompact，512 到 128K 实测，最高支持 256K 上下文）
+
+用 **[llm_speedtest](https://github.com/gengchaogit/llm_speedtest)** 在单张 Gaudi2 上通过 OpenAI 兼容接口实测（`Muse-Glimmer-1.5-30B`，默认端口 `:8007`，Direct-SCAL FP8 目标模型 + FP8 KV + DFlash2-b16 + 3 层全局 NoPE **VeriCompact** 默认开启，并发 1，512 到 131,072 token 共 9 档长度）。**9 组全部成功。** 原始结果 CSV：[docs/benchmarks/muse15-30b_llm_speedtest_512-128k.csv](docs/benchmarks/muse15-30b_llm_speedtest_512-128k.csv)。
+
+| prefill 峰值 | 32K 首 token | 128K 首 token | 单路解码（512–128K） | 出字间隔（均值） |
+|:---:|:---:|:---:|:---:|:---:|
+| **8,243 tok/s**<br><sub>8K prompt（16K 仍达 `8,197`）</sub> | **4.42 s**<br><sub>7,619 tok/s</sub> | **26.23 s**<br><sub>5,038 tok/s</sub> | **221.0 tok/s**<br><sub>512–128K 区间 152.3–312.1</sub> | **25.4 ms**<br><sub>全区间仅 22.6–30.7 ms</sub> |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/m15-prefill-dark.svg">
+  <img alt="Muse-Glimmer-1.5-30B prefill 吞吐（512 到 128K）" src="docs/images/m15-prefill-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/m15-decode-dark.svg">
+  <img alt="Muse-Glimmer-1.5-30B 解码吞吐（512 到 128K）" src="docs/images/m15-decode-light.svg" width="760">
+</picture>
+
+- **VeriCompact 无损长上下文投机解码（默认开启）**：原生 DFlash2-b16 仅有 2048 滑窗，在长文场景下接受率会大幅衰减。VeriCompact 复用目标模型 3 层全局 NoPE 引导层（`[23, 31, 39]`）的分块均值键评分，在设备端无损将 `[0, cpos)` 压缩筛选为 `M=2048`（`sink=64 + dist=1024 + local=960`，仅占约 `5.0 GiB` HBM，目标模型分布 100% 不变），使 512–128K 单路解码保持在 **`152.3–312.1 tok/s`**（32K `250.5 tok/s`、128K `162.6 tok/s`；**256K** 亦实测达 `150.5 tok/s`）。
+- **Direct-SCAL FP8 Prefill 与 HBM 混合 SWA-Checkpoint 前缀复用**：2K–128K 稳态 prefill 达 **`5,038–8,243 tok/s`**（下表 512 / 1,024 档包含首次冷启动编译 SDPA 算子的一次性开销）。多轮 Agent / Tool Call 会话支持 HBM 原地 LCP 前缀复用与 39 层滑窗 Ring Checkpoint（`78 MiB` 显存内 D2D 恢复仅约 `0.1 ms`），续轮可实现 **99% 前缀命中** 与 **`47–158 ms`** 首字延迟。
+
+| prompt（token） | 首 token | 出字间隔 | prefill（tok/s） | 解码（tok/s） |
+|---:|---:|---:|---:|---:|
+| 512* | 1,104 ms | 24.65 ms | 490.34 | 312.13 |
+| 1,024* | 4,675 ms | 29.48 ms | 221.12 | 268.27 |
+| 2,048 | 431 ms | 23.08 ms | 5,339.87 | 267.18 |
+| 4,096 | 574 ms | 22.63 ms | 8,119.57 | 198.30 |
+| 8,192 | 1,063 ms | 23.08 ms | 8,242.53 | 212.02 |
+| 16,384 | 2,087 ms | 24.82 ms | 8,196.96 | 152.31 |
+| 32,768 | 4,423 ms | 24.85 ms | 7,619.12 | 250.50 |
+| 65,536 | 10.22 s | 25.12 ms | 6,541.20 | 165.56 |
+| 131,072 | 26.23 s | 30.69 ms | 5,037.77 | 162.57 |
+
+<sub>\* 512 与 1,024 两档包含首次运行冷编译 SDPA 算子的一次性开销；热态 512–1K 首字延迟在 200 ms 以内。</sub>
 
 ### NemoChonk-Nano-95B-A7B-Preview（Mistral 5 Nano MXFP4 MoE，512 到 256K 实测，最高支持 1M 上下文）
 

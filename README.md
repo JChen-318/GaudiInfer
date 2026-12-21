@@ -10,7 +10,7 @@ Native C++ on SynapseAI · Direct MME + SRAM · Custom TPC kernels · LLM/VLM ·
 [![Language](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#build)
 [![SDK](https://img.shields.io/badge/SynapseAI-1.24-6E40C9)](#requirements)
 [![API](https://img.shields.io/badge/API-OpenAI%20%2F%20ComfyUI-10A37F)](#api)
-[![Models](https://img.shields.io/badge/models-Mistral5--95B%20%7C%20Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next%20%7C%20Qwen3.8--27B%20%7C%20H3-FF6A00)](#models)
+[![Models](https://img.shields.io/badge/models-Muse--1.5--30B%20%7C%20Mistral5--95B%20%7C%20Qwen4--35B--A3B%20%7C%20Qwen3.8--Flash--Next%20%7C%20Qwen3.8--27B%20%7C%20H3-FF6A00)](#models)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -20,6 +20,7 @@ Native C++ on SynapseAI · Direct MME + SRAM · Custom TPC kernels · LLM/VLM ·
 
 GaudiInfer (`g2e` in the code) runs native C++ LLM/VLM and multimodal diffusion inference engines on a **single Intel Gaudi2 (96 GiB HBM2E)** card — directly on SynapseAI + custom TPC-C kernels + Direct MME/SRAM execution, with zero PyTorch or Python on the inference path:
 
+- **Muse-Glimmer-1.5-30B (FP8 + DFlash2-b16 + VeriCompact)** — **Direct-SCAL** prefill & decode (~5 s warm-up), up to **256K-token context** (FP8 KV + 3L NoPE VeriCompact default ON, eliminating long-context drafter cliff with `+40%–+180%` speedup), peak **`8,243 tok/s`** prefill (`8,197 tok/s` @ 16K, `5,038 tok/s` @ 128K), **`221.0 tok/s`** mean decode across 512–128K (**`152–312 tok/s`**, `250.5 tok/s` @ 32K, `162.6 tok/s` @ 128K, up to `370–650 tok/s` on structured/copy workloads), lossless hybrid in-HBM SWA-checkpoint LCP prefix reuse, and native `<atem:function_calls>` / reasoning parsing (`g2e_muse15_server`, default `:8007`).
 - **NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano, 95.2B / 6.7B active MXFP4 512E MoE + 32L GDP + 8L Sparse MQA + Built-in MTP-3)** — **0-Synapse Direct-SCAL** prefill & decode (~3 s warm-up), up to **1M-token context** (only ~10 GiB KV at full 1M), **100% lossless** BF16 DSA indexer + BF16 `lm_head` + exact pure-VPU Top-2048, sustained **`5,115–5,230 tok/s`** prefill from 8K through 256K (`50.46 s` TTFT @ 256K), **`125–204 tok/s`** single-stream decode (`13.0–21.1 ms` ITL across 512–256K), lossless adaptive batching (**`320–366 tok/s`** @ `C=4`, **`478–500 tok/s`** @ `C=8`), and Tekken v15 `[THINK]` / tool-call parsing (`g2e_mistral5_server` / `g2e_server`).
 - **Qwen4-35B-A3B-FP8 (40L MoE 256E top-8 + Hybrid-4/8 MTP+DFlash2 + Vision)** — up to **1M-token context**, Rolling-SRAM sparse QSA prefill (`25.8K tok/s` @ 256K, `24.6K tok/s` @ 512K, `352 MiB` Synapse workspace enabling 1M + 512K coexistence in HBM), lossless Hybrid-4/8 speculative decoding (`11.6–14.2 ms` ITL, `152–202 tok/s` across 512–512K over OpenAI API; up to `270–377 tok/s` on code/math), and 5s SSE prefill keep-alive (`g2e_server`).
 - **Qwen3.8-Flash-Next (48L MoE 512E top-10 NVFP4 + Host-RAM PLE + DFlash2 + Vision)** — up to **256K-token context**, native NVFP4 Rolling-SRAM MoE with `12.4K tok/s` prefill and flat `134.4 tok/s` 6-workload average decode through 128K (`g2e_server`).
@@ -42,6 +43,41 @@ GaudiInfer (`g2e` in the code) runs native C++ LLM/VLM and multimodal diffusion 
 | 🌐 **OpenAI-compatible server** | `/v1/chat/completions` and `/v1/completions` with streaming, a C++ tokenizer and Jinja chat template (identical to HF), the Qwen3 tool-call parser, an optional reasoning parser, usage stats with `cached_tokens`, and image input. |
 
 ## Performance
+
+### Muse-Glimmer-1.5-30B (FP8 + DFlash2-b16 + VeriCompact, 512 to 128K, up to 256K Context)
+
+Measured with **[llm_speedtest](https://github.com/gengchaogit/llm_speedtest)** on a single Gaudi2 card over the OpenAI-compatible API (`Muse-Glimmer-1.5-30B` on `:8007`, Direct-SCAL FP8 target + FP8 KV + DFlash2-b16 + 3-layer NoPE **VeriCompact** enabled by default, concurrency 1, 9 prompt lengths from 512 to 131,072 tokens). **All 9 runs succeeded.** Raw CSV: [docs/benchmarks/muse15-30b_llm_speedtest_512-128k.csv](docs/benchmarks/muse15-30b_llm_speedtest_512-128k.csv).
+
+| Peak prefill | 32K TTFT | 128K TTFT | Decode (512–128K) | Inter-token latency (mean) |
+|:---:|:---:|:---:|:---:|:---:|
+| **8,243 tok/s**<br><sub>8K prompt (`8,197` @ 16K)</sub> | **4.42 s**<br><sub>7,619 tok/s</sub> | **26.23 s**<br><sub>5,038 tok/s</sub> | **221.0 tok/s**<br><sub>152.3–312.1 across 512–128K</sub> | **25.4 ms**<br><sub>22.6–30.7 ms through 128K</sub> |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/m15-prefill-dark.svg">
+  <img alt="Muse-Glimmer-1.5-30B prefill throughput from 512 to 128K" src="docs/images/m15-prefill-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/m15-decode-dark.svg">
+  <img alt="Muse-Glimmer-1.5-30B decode throughput from 512 to 128K" src="docs/images/m15-decode-light.svg" width="760">
+</picture>
+
+- **VeriCompact lossless long-context speculation (default ON)**: Standard DFlash2-b16 loses distant context past its 2048-token sliding window. VeriCompact scores block-mean keys across 3 global NoPE guide layers (`[23, 31, 39]`) to compact `[0, cpos)` into `M=2048` (`sink=64 + dist=1024 + local=960`) on-device (`~5.0 GiB` HBM, zero target-distribution change), keeping single-stream decode at **`152.3–312.1 tok/s`** all the way to **128K** (`250.5 tok/s` @ 32K, `162.6 tok/s` @ 128K; **256K** also verified live at `150.5 tok/s`).
+- **Direct-SCAL FP8 prefill + hybrid in-HBM SWA-checkpoint prefix reuse**: Sustained **`5,038–8,243 tok/s`** steady-state prefill from 2K through 128K (the 512 and 1,024 rows in the table below include one-time cold SDPA recipe compilation on first hit). Multi-turn agent/tool-call sessions reuse `[0, LCP)` in HBM with 39-layer SWA ring checkpoints (`78 MiB` D2D restore in `~0.1 ms`), hitting **99% prefix cache** and **`47–158 ms`** TTFT on follow-up turns.
+
+| Prompt (tokens) | TTFT | Inter-token | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 512* | 1,104 ms | 24.65 ms | 490.34 | 312.13 |
+| 1,024* | 4,675 ms | 29.48 ms | 221.12 | 268.27 |
+| 2,048 | 431 ms | 23.08 ms | 5,339.87 | 267.18 |
+| 4,096 | 574 ms | 22.63 ms | 8,119.57 | 198.30 |
+| 8,192 | 1,063 ms | 23.08 ms | 8,242.53 | 212.02 |
+| 16,384 | 2,087 ms | 24.82 ms | 8,196.96 | 152.31 |
+| 32,768 | 4,423 ms | 24.85 ms | 7,619.12 | 250.50 |
+| 65,536 | 10.22 s | 25.12 ms | 6,541.20 | 165.56 |
+| 131,072 | 26.23 s | 30.69 ms | 5,037.77 | 162.57 |
+
+<sub>\* 512 and 1,024 runs reflect first-hit cold SDPA recipe compilation; warm steady-state TTFT at 512–1K is under 200 ms.</sub>
 
 ### NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano MXFP4 MoE, 512 to 256K, up to 1M Context)
 
