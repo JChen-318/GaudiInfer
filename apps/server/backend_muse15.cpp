@@ -1,21 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
-// Muse-Glimmer-1.5-30B (+ DFlash2-b16) OpenAI-compatible HTTP server backend.
+// Muse-Glimmer-1.5-30B (+ DFlash2-b16 + VeriCompact + 50L ViT-G/14 Image/Video) OpenAI HTTP backend.
 // 100% isolated module: zero cross-model includes.
 #include "common.hpp"
+#include "muse_verify.hpp"
+#include "muse_vision_cache.hpp"
 
 #include "g2e/muse15.hpp"
 #include "g2e/muse15_dflash2.hpp"
+#include "g2e/muse_video.hpp"
+#include "g2e/muse_vision.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <initializer_list>
+#include <limits>
+#include <map>
 #include <memory>
 #include <random>
-#include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -23,386 +33,379 @@
 namespace g2e::server {
 namespace {
 
-std::string replace_all(std::string s, std::string_view from, std::string_view to) {
-    if (from.empty()) return s;
-    size_t pos = 0;
-    while ((pos = s.find(from, pos)) != std::string::npos) {
-        s.replace(pos, from.size(), to);
-        pos += to.size();
-    }
-    return s;
+DirectTpcTensor m15_tpc_tensor(uint64_t addr, DType dtype, std::initializer_list<uint32_t> sizes) {
+    DirectTpcTensor t{};
+    t.addr = addr;
+    t.dtype = dtype;
+    t.dims = uint32_t(sizes.size());
+    uint32_t i = 0;
+    for (uint32_t s : sizes) t.sizes[i++] = s;
+    for (; i < 5u; ++i) t.sizes[i] = 1u;
+    return t;
 }
 
-std::string esc_text(const std::string& v) {
-    std::string s = replace_all(v, "<|", "< |");
-    s = replace_all(s, "<image>", "< image>");
-    s = replace_all(s, "<video>", "< video>");
-    return s;
+std::string resolve_tpc_obj_dir() {
+    if (const char* td = std::getenv("G2E_TPC_OBJ_DIR"); td && *td) return td;
+#ifdef G2E_TPC_OBJ_DIR
+    return std::string(G2E_TPC_OBJ_DIR);
+#else
+    std::error_code ec;
+    const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec) {
+        const auto cand = exe.parent_path() / "tpc" / "flashinfer_gaudi";
+        if (std::filesystem::exists(cand)) return cand.string();
+    }
+    return {};
+#endif
 }
 
-std::string esc_header(const std::string& v) {
-    std::string s = esc_text(v);
-    s = replace_all(s, "\r", " ");
-    s = replace_all(s, "\n", " ");
-    return s;
-}
-
-std::string esc_attr(const std::string& v) {
-    std::string s = esc_header(v);
-    s = replace_all(s, "&", "&amp;");
-    s = replace_all(s, "\"", "&quot;");
-    s = replace_all(s, "'", "&#39;");
-    s = replace_all(s, "<", "&lt;");
-    s = replace_all(s, ">", "&gt;");
-    return s;
-}
-
-std::string render_content(const ojson& content) {
-    if (content.is_string()) return esc_text(content.get<std::string>());
-    if (!content.is_array()) return "";
-    std::string out;
-    for (const auto& part : content) {
-        const std::string pt = part.value("type", "");
-        if (pt == "image" || pt == "input_image" || pt == "image_url") out += "<|patch|>";
-        else if (pt == "video" || pt == "input_video" || pt == "video_url") out += "<|video|>";
-        else if (pt == "text" || pt == "input_text" || pt == "output_text")
-            out += esc_text(part.value("text", ""));
+struct ClearEmbedSpansGuard {
+    Muse15Direct* direct = nullptr;
+    ~ClearEmbedSpansGuard() {
+        if (direct) direct->clear_embed_spans();
     }
-    return out;
-}
-
-std::string render_atem(const ojson& tc) {
-    const auto& fn = tc.contains("function") ? tc["function"] : tc;
-    const std::string name = fn.value("name", "");
-    ojson args = ojson::object();
-    if (fn.contains("arguments")) {
-        if (fn["arguments"].is_object()) args = fn["arguments"];
-        else if (fn["arguments"].is_string()) {
-            auto p = ojson::parse(fn["arguments"].get<std::string>(), nullptr, false);
-            if (!p.is_discarded() && p.is_object()) args = p;
-        }
-    }
-    std::string out = "<atem:function_calls>\n<atem:invoke name=\"" + esc_attr(name) + "\">\n";
-    for (const auto& [k, v] : args.items()) {
-        out += "<atem:parameter name=\"" + esc_attr(k) + "\">";
-        if (v.is_boolean()) out += v.get<bool>() ? "true" : "false";
-        else if (v.is_null()) out += "null";
-        else if (v.is_object() || v.is_array()) out += esc_text(v.dump());
-        else if (v.is_string()) out += esc_text(v.get<std::string>());
-        else out += esc_text(v.dump());
-        out += "</atem:parameter>\n";
-    }
-    out += "</atem:invoke>\n</atem:function_calls>";
-    return out;
-}
-
-std::string fn_line(const std::string& name, const ojson& fn, bool deferred) {
-    std::string desc = fn.contains("description") && fn["description"].is_string()
-                           ? fn["description"].get<std::string>()
-                           : "";
-    if (deferred) {
-        desc = (desc.empty() ? "" : (desc + " ")) + "[deferred: use tool_search to load full schema]";
-        return "\n{\"name\": " + esc_text(ojson(name).dump()) +
-               ", \"description\": " + esc_text(ojson(desc).dump()) + ", \"defer_loading\": true}";
-    }
-    ojson p = (fn.contains("parameters") && fn["parameters"].is_object()) ? fn["parameters"] : ojson::object();
-    std::string p_str;
-    if (p.empty()) {
-        p_str = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
-    } else {
-        if (!p.contains("additionalProperties")) p["additionalProperties"] = false;
-        p_str = p.dump();
-    }
-    return "\n{\"name\": " + esc_text(ojson(name).dump()) +
-           ", \"description\": " + esc_text(ojson(desc).dump()) +
-           ", \"parameters\": " + esc_text(p_str) + "}";
-}
-
-std::string render_tool_defs(const ojson& tools) {
-    std::string out =
-        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
-        "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
-        "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
-        "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n"
-        "</atem:invoke>\n</atem:function_calls>\n\n"
-        "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
-        "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n"
-        "Here are the functions available in JSONSchema format:\n";
-    std::string meta, fns;
-    bool loose = false;
-    for (const auto& tool : tools) {
-        if (tool.is_object() && tool.value("type", "") == "namespace") {
-            const bool ns_def = tool.value("defer_loading", false);
-            std::string ns_desc = tool.value("description", "");
-            if (ns_def) ns_desc = (ns_desc.empty() ? "" : (ns_desc + " ")) + "[deferred: use tool_search to discover functions]";
-            const std::string ns_name = tool.value("name", "");
-            meta += "\n{\"name\": " + esc_text(ojson(ns_name).dump()) +
-                    ", \"description\": " + esc_text(ojson(ns_desc).dump()) +
-                    (ns_def ? ", \"has_deferred_functions\": true}" : "}");
-            const ojson members = (tool.contains("tools") && tool["tools"].is_array()) ? tool["tools"] : ojson::array();
-            bool has_t = false, has_f = false;
-            for (const auto& m : members) {
-                const auto& mfn = m.contains("function") ? m["function"] : m;
-                if (mfn.contains("defer_loading") && mfn["defer_loading"].is_boolean()) {
-                    if (mfn["defer_loading"].get<bool>()) has_t = true;
-                    else has_f = true;
-                } else {
-                    has_t = true;
-                }
-            }
-            for (const auto& m : members) {
-                const auto& mfn = m.contains("function") ? m["function"] : m;
-                const bool eager = has_t && has_f && mfn.contains("defer_loading") &&
-                                   mfn["defer_loading"].is_boolean() && !mfn["defer_loading"].get<bool>();
-                if (!ns_def || eager) {
-                    const bool def = ns_def ? !eager : mfn.value("defer_loading", false);
-                    fns += fn_line(ns_name + "." + mfn.value("name", ""), mfn, def);
-                }
-            }
-        } else {
-            const auto& fn = tool.contains("function") ? tool["function"] : tool;
-            if (!loose) { meta += "\n{\"name\": \"\", \"description\": \"\"}"; loose = true; }
-            fns += fn_line(fn.value("name", ""), fn, fn.value("defer_loading", false));
-        }
-    }
-    out += "// Tool metadata" + meta + "\n// Function schemas" + fns + "\n\n";
-    out +=
-        "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n"
-        "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n"
-        "to=example_tool_name_1.example_function_name_1\n\n"
-        "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n"
-        "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
-        "</atem:invoke>\n</atem:function_calls>\n\n"
-        "to=example_tool_name_2.example_function_name_2\n\n"
-        "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n"
-        "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n"
-        "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n"
-        "</atem:invoke>\n</atem:function_calls>\n\n"
-        "Tool Use Constraints:\n"
-        "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.";
-    return out;
-}
-
-std::string render_valid_recipients(const ojson& tools) {
-    std::vector<std::string> rec = {"\"self\"", "\"commentary\""};
-    std::string out = "Use the appropriate recipient for each message:\n\n"
-                      "- \"self\": private reasoning and tool planning.\n"
-                      "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n";
-    if (tools.is_array() && !tools.empty()) {
-        std::set<std::string> names;
-        std::string first;
-        for (const auto& t : tools) {
-            if (t.is_object() && t.value("type", "") == "namespace") {
-                names.insert(t.value("name", "") + ".*");
-            } else if (first.empty()) {
-                const auto& fn = t.contains("function") ? t["function"] : t;
-                first = fn.value("name", "");
-                names.insert("[func_name] (e.g., " + first + ")");
-            }
-        }
-        for (const auto& n : names) rec.push_back("\"" + esc_header(n) + "\"");
-        out += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
-    }
-    rec.push_back("\"user\"");
-    out += "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: ";
-    for (size_t i = 0; i < rec.size(); ++i) {
-        if (i) out += ", ";
-        out += rec[i];
-    }
-    out += ".";
-    return out;
-}
-
-std::string today_utc() {
-    std::time_t now = std::time(nullptr);
-    std::tm tm{};
-    gmtime_r(&now, &tm);
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
-    return buf;
-}
+};
 
 class Muse15Backend final : public ServerBackend {
 public:
     explicit Muse15Backend(Options opt_in) : ServerBackend(std::move(opt_in)) {}
+    ~Muse15Backend() override { shutdown(); }
 
     void load() override { load_m15(); }
+    void shutdown() override { teardown_m15(); }
+
     bool is_muse15() const override { return true; }
-    bool has_vision() const override { return false; }
-    VisionImage preprocess_rgb(const uint8_t*, int, int) const override {
-        throw HttpError(400, "Muse 1.5 vision encoder is not loaded");
+    bool has_vision() const override { return bool(muse_vision); }
+    bool has_video() const override { return bool(muse_vision); }
+
+    VisionImage preprocess_rgb(const uint8_t* rgb, int w, int h) const override {
+        if (!muse_vision) throw HttpError(400, "Muse vision encoder is not loaded");
+        const auto& vc = muse_vision->config();
+        return preprocess_muse_image(rgb, w, h, muse_max_image_tokens, vc.patch_size, vc.merge_size,
+                                     vc.patch_temporal);
     }
-    int32_t image_token() const override { return 200018; }
 
-    // Exact match to /mnt/sas/models/Muse-Glimmer-1.5-30B/chat_template.jinja
+    MuseVideo preprocess_video_bytes(const uint8_t* data, size_t size) const override {
+        if (!muse_vision) throw HttpError(400, "Muse vision encoder is not loaded");
+        const auto& vc = muse_vision->config();
+        MuseVideoDecodeOptions vopt;
+        vopt.max_tokens = vc.max_video_frame_tokens;
+        vopt.patch_size = vc.patch_size;
+        vopt.merge_size = vc.merge_size;
+        vopt.patch_temporal = vc.patch_temporal;
+        vopt.video_compression_ratio = vc.video_compression_ratio;
+        vopt.target_fps = double(vc.video_fps);
+        vopt.max_frames = vc.video_num_frames;
+        return decode_muse_video_bytes(data, size, vopt);
+    }
+
+    MuseVideo preprocess_video_frames(const std::vector<std::vector<uint8_t>>& rgb_frames, int width,
+                                      int height) const override {
+        if (!muse_vision) throw HttpError(400, "Muse vision encoder is not loaded");
+        const auto& vc = muse_vision->config();
+        std::vector<const uint8_t*> ptrs;
+        ptrs.reserve(rgb_frames.size());
+        for (const auto& f : rgb_frames) ptrs.push_back(f.data());
+        return preprocess_muse_video_frames(ptrs, width, height, {}, vc.max_video_frame_tokens,
+                                            vc.patch_size, vc.merge_size, vc.patch_temporal,
+                                            vc.video_compression_ratio, double(vc.video_fps));
+    }
+
+    int32_t image_token() const override {
+        return muse_vision ? muse_vision->image_token_id() : (m15 ? m15->config().image_token_id : 200092);
+    }
+
     std::string render_chat(const ojson& vars) const override {
-        const auto& msgs = vars.at("messages");
-        const bool add_gen = vars.value("add_generation_prompt", true);
-        std::string effort = vars.value("reasoning_effort", std::string("xhigh"));
-        int strength = 512;
-        if (effort == "low") strength = 8;
-        else if (effort == "medium") strength = 32;
-        else if (effort == "high") strength = 256;
+        ojson v = vars;
+        if (!v.contains("bos_token") || v["bos_token"].is_null())
+            v["bos_token"] = "<|begin_of_text|>";
+        return tpl->render(v);
+    }
 
-        std::string instructions;
-        size_t start_idx = 0;
-        if (msgs.is_array() && !msgs.empty()) {
-            const std::string r0 = msgs[0].value("role", "");
-            if (r0 == "system" || r0 == "developer") {
-                instructions = render_content(msgs[0].value("content", ojson("")));
-                instructions = replace_all(instructions, "Reasoning effort", "Reasoning strength");
-                instructions = replace_all(instructions, "Reasoning Effort", "Reasoning Strength");
-                instructions = replace_all(instructions, "reasoning effort", "reasoning strength");
-                instructions = replace_all(instructions, "REASONING EFFORT", "REASONING STRENGTH");
-                start_idx = 1;
+    std::vector<int32_t> render_chat_tokens(const ojson& vars, std::vector<VisionImage>& images,
+                                            std::vector<JobImageSpan>& out_spans) const override {
+        out_spans.clear();
+        const std::vector<int32_t> raw = tok->encode(render_chat(vars));
+        std::vector<uint32_t> counts;
+        counts.reserve(images.size());
+        for (const auto& im : images) counts.push_back(im.tokens());
+        const int32_t img_tok = image_token();
+        const int32_t img_start_tok = muse_vision ? muse_vision->image_start_token_id() : 200080;
+        const int32_t img_end_tok = muse_vision ? muse_vision->image_end_token_id() : 200081;
+        std::vector<std::pair<uint32_t, uint32_t>> raw_spans;
+        std::vector<int32_t> expanded;
+        try {
+            expanded = expand_muse_chat_tokens(raw, counts, img_tok, img_start_tok, img_end_tok, raw_spans);
+        } catch (const std::invalid_argument& e) {
+            throw HttpError(400, e.what());
+        }
+        out_spans.reserve(raw_spans.size());
+        for (const auto& sp : raw_spans) out_spans.push_back({sp.first, sp.second});
+        return expanded;
+    }
+
+    std::vector<int32_t> render_chat_tokens_mm(const ojson& vars, std::vector<VisionImage>& images,
+                                               std::vector<std::shared_ptr<const MuseVideo>>& videos,
+                                               std::vector<JobImageSpan>& out_image_spans,
+                                               std::vector<JobMediaSpan>& out_media_spans) const override {
+        out_image_spans.clear();
+        out_media_spans.clear();
+        const std::vector<int32_t> raw = tok->encode(render_chat(vars));
+        std::vector<uint32_t> counts;
+        counts.reserve(images.size());
+        for (const auto& im : images) counts.push_back(im.tokens());
+        std::vector<MuseVideoExpandDesc> vdescs;
+        vdescs.reserve(videos.size());
+        for (const auto& vp : videos) {
+            if (!vp)
+                throw HttpError(400, "Muse video: null video entry");
+            const auto& v = *vp;
+            if (v.grid_t == 0 || v.tokens_per_group == 0 ||
+                v.pair_timestamps.size() != size_t(v.grid_t) || v.group_hashes.size() != size_t(v.grid_t))
+                throw HttpError(400, "Muse video: invalid grid_t/tokens_per_group/timestamps/hashes");
+            MuseVideoExpandDesc d;
+            d.tokens_per_group = v.tokens_per_group;
+            d.group_timestamp_tokens.resize(v.grid_t);
+            for (uint32_t g = 0; g < v.grid_t; ++g) {
+                d.group_timestamp_tokens[g] =
+                    tok->encode(muse_format_video_timestamp(v.pair_timestamps[g]), false);
+            }
+            vdescs.push_back(std::move(d));
+        }
+        const int32_t img_tok = image_token();
+        const int32_t img_start_tok = muse_vision ? muse_vision->image_start_token_id() : 200080;
+        const int32_t img_end_tok = muse_vision ? muse_vision->image_end_token_id() : 200081;
+        const int32_t vid_tok = muse_vision ? muse_vision->video_token_id() : 200091;
+        const int32_t vid_start_tok = muse_vision ? muse_vision->vid_start_token_id() : 200082;
+        const int32_t vid_end_tok = muse_vision ? muse_vision->vid_end_token_id() : 200083;
+        const int32_t vid_sep_tok = muse_vision ? muse_vision->vid_frame_separator_token_id() : 200087;
+        std::vector<MuseExpandedMediaSpan> spans;
+        std::vector<int32_t> expanded;
+        try {
+            expanded = expand_muse_multimodal_tokens(raw, counts, vdescs, img_tok, img_start_tok,
+                                                     img_end_tok, vid_tok, vid_start_tok, vid_end_tok,
+                                                     vid_sep_tok, spans);
+        } catch (const std::invalid_argument& e) {
+            throw HttpError(400, e.what());
+        }
+        out_image_spans.resize(images.size());
+        std::vector<uint8_t> image_seen(images.size(), 0);
+        out_media_spans.reserve(spans.size());
+        for (const auto& sp : spans) {
+            out_media_spans.push_back(
+                JobMediaSpan{sp.tok_start, sp.tok_len, sp.is_video, sp.media_idx, sp.group_idx});
+            if (!sp.is_video) {
+                if (sp.media_idx >= images.size())
+                    throw HttpError(400, "Muse vision: image span index out of bounds");
+                out_image_spans[sp.media_idx] = JobImageSpan{sp.tok_start, sp.tok_len};
+                image_seen[sp.media_idx] = 1;
+            } else if (sp.media_idx >= videos.size()) {
+                throw HttpError(400, "Muse vision: video span index out of bounds");
             }
         }
-        const ojson tools = (vars.contains("tools") && vars["tools"].is_array()) ? vars["tools"] : ojson();
-        std::vector<std::string> sys_parts = {
-            "You are an open source large language model trained by Meta Superintelligence Labs",
-            "Knowledge cutoff: 2026-02-28.",
-            "Current date: " + today_utc() + "."
-        };
-        if (!instructions.empty()) sys_parts.push_back(instructions);
-        if (!tools.empty()) sys_parts.push_back(render_tool_defs(tools));
-        std::string lower_inst = instructions;
-        std::transform(lower_inst.begin(), lower_inst.end(), lower_inst.begin(),
-                       [](unsigned char c) { return char(std::tolower(c)); });
-        if (lower_inst.find("reasoning strength:") == std::string::npos) {
-            sys_parts.push_back("Reasoning strength: " + std::to_string(strength) + ".");
-        }
-        sys_parts.push_back(render_valid_recipients(tools));
-
-        std::string out = "<|begin_of_text|><|start|>system<|message|>";
-        for (size_t i = 0; i < sys_parts.size(); ++i) {
-            if (i) out += "\n\n";
-            out += sys_parts[i];
-        }
-        out += "<|eot|>";
-
-        const size_t n = msgs.size();
-        for (size_t i = start_idx; i < n; ++i) {
-            const auto& m = msgs[i];
-            const std::string role = m.value("role", "");
-            const std::string end_tok = (i + 1 < n && msgs[i + 1].value("role", "") == role) ? "<|eom|>" : "<|eot|>";
-            if (role == "system" || role == "developer") {
-                out += "<|start|>" + role + "<|message|>" + render_content(m.value("content", ojson(""))) + "<|eot|>";
-            } else if (role == "user") {
-                out += "<|start|>user<|message|>" + render_content(m.value("content", ojson(""))) + "<|eot|>";
-            } else if (role == "tool") {
-                std::string tname = m.value("name", "");
-                if (tname.empty() && m.contains("tool_call_id") && m["tool_call_id"].is_string()) {
-                    const std::string tcid = m["tool_call_id"].get<std::string>();
-                    // Search backwards from preceding messages only: a tool output at index i can only
-                    // belong to an earlier assistant tool_call, never a future turn (prevents prefix
-                    // invalidation if historical messages contain duplicate tool_call_ids like "call_1").
-                    for (size_t j = i; j-- > 0 && tname.empty();) {
-                        const auto& pm = msgs[j];
-                        if (pm.contains("tool_calls") && pm["tool_calls"].is_array()) {
-                            for (const auto& tc : pm["tool_calls"]) {
-                                if (tc.value("id", "") == tcid && tc.contains("function")) {
-                                    tname = tc["function"].value("name", "");
-                                    if (!tname.empty()) break;
-                                }
-                            }
-                        }
-                    }
-                    if (tname.empty()) tname = tcid;
-                }
-                out += "<|start|>tool " + esc_header(tname) + "<|message|><tool_output name=\"" + esc_attr(tname) + "\">\n";
-                out += render_content(m.value("content", ojson(""))) + "\n</tool_output><|eot|>";
-            } else if (role == "assistant") {
-                std::string reasoning;
-                if (m.contains("reasoning_content") && m["reasoning_content"].is_string())
-                    reasoning = m["reasoning_content"].get<std::string>();
-                else if (m.contains("reasoning") && m["reasoning"].is_string())
-                    reasoning = m["reasoning"].get<std::string>();
-                if (!reasoning.empty()) {
-                    out += "<|start|>assistant to=self<|message|>" + esc_text(reasoning) + "<|eom|>";
-                }
-                const std::string body = m.contains("content") && !m["content"].is_null()
-                                             ? render_content(m["content"])
-                                             : "";
-                if (m.contains("tool_calls") && m["tool_calls"].is_array() && !m["tool_calls"].empty()) {
-                    if (!body.empty()) {
-                        out += "<|start|>assistant to=commentary<|message|>" + body + "<|eom|>";
-                    }
-                    const auto& tcs = m["tool_calls"];
-                    for (size_t k = 0; k < tcs.size(); ++k) {
-                        const auto& fn = tcs[k].contains("function") ? tcs[k]["function"] : tcs[k];
-                        out += "<|start|>assistant to=" + esc_header(fn.value("name", "")) + "<|message|>";
-                        out += render_atem(tcs[k]);
-                        out += (k + 1 == tcs.size()) ? end_tok : "<|eom|>";
-                    }
-                } else if (!body.empty() || reasoning.empty()) {
-                    const std::string rec = m.value("recipient", "user");
-                    const bool end_turn = (rec == "user");
-                    out += "<|start|>assistant to=" + esc_header(rec) + "<|message|>" + body + (end_turn ? "<|eot|>" : "<|eom|>");
-                }
-            }
-        }
-        if (add_gen) out += "<|start|>assistant";
-        return out;
+        for (size_t i = 0; i < image_seen.size(); ++i)
+            if (!image_seen[i]) throw HttpError(400, "Muse vision: missing image span");
+        return expanded;
     }
 
     void fill_stats(ojson& j) override {
+        refresh_device_memory();
         j["slots"] = {{"total", 1}, {"active", slots_active.load()},
                       {"decoding", slots_decoding.load(std::memory_order_relaxed)},
                       {"prefilling", slots_prefilling.load(std::memory_order_relaxed)},
                       {"queued", queued()},
-                      {"kv_used_gib", double(kv_used.load()) / (1ull << 30)},
-                      {"kv_budget_gib", double(kv_budget) / (1ull << 30)},
+                      {"kv_used_gib", double(kv_used.load()) / double(1ull << 30)},
+                      {"kv_budget_gib", double(kv_budget) / double(1ull << 30)},
                       {"kv_evictions", kv_evictions.load()},
                       {"kv_budget_tokens", m15_kv_budget_tokens},
                       {"device_free_gib", double(device_free_bytes.load(std::memory_order_relaxed)) / double(1ull << 30)},
                       {"device_total_gib", double(device_total_bytes.load(std::memory_order_relaxed)) / double(1ull << 30)}};
         j["engine"] = "muse15-direct-fp8";
+        j["fp8"] = true;
+        j["direct"] = bool(m15 && m15->ready());
         j["drafter"] = (df2 && df2->ready() && use_spec) ? "dflash2-b16-fp8" : "none";
-        j["prefix_cache"] = {{"host_gib", 0.0}, {"host_budget_gib", 0.0}, {"disk_gib", 0.0},
+
+        const uint64_t target_w = target_weight_bytes_;
+        const uint64_t draft_w = draft_weight_bytes_;
+        const uint64_t vision_w = vision_weight_bytes_;
+        j["weight_hbm_gib"] = double(target_w + draft_w + vision_w) / double(1ull << 30);
+        j["target_weight_hbm_gib"] = double(target_w) / double(1ull << 30);
+        j["draft_weight_hbm_gib"] = double(draft_w) / double(1ull << 30);
+        j["vision_weight_hbm_gib"] = double(vision_w) / double(1ull << 30);
+
+        const uint64_t dc = spec_draft_calls_.load(std::memory_order_relaxed);
+        const uint64_t dt = spec_draft_tokens_.load(std::memory_order_relaxed);
+        const uint64_t acc = spec_accepted_tokens_.load(std::memory_order_relaxed);
+        const double dus = double(spec_draft_us_.load(std::memory_order_relaxed));
+        const double vus = double(spec_verify_us_.load(std::memory_order_relaxed));
+        j["spec"] = {{"enabled", bool(df2 && df2->ready() && use_spec)},
+                     {"drafter", (df2 && df2->ready() && use_spec) ? "dflash2-b16-fp8" : "none"},
+                     {"vericompact", bool(df2 && df2->vc_enabled())},
+                     {"draft_calls", dc},
+                     {"draft_tokens", dt},
+                     {"accepted_tokens", acc},
+                     {"mean_accept", dc ? double(acc) / double(dc) : 0.0},
+                     {"draft_ms", dc ? dus / (1000.0 * double(dc)) : 0.0},
+                     {"verify_ms", dc ? vus / (1000.0 * double(dc)) : 0.0}};
+
+        j["vision"] = has_vision();
+        j["video"] = has_video();
+        j["vision_encodes"] = muse_vision_encodes_.load(std::memory_order_relaxed);
+        j["video_encodes"] = muse_video_encodes_.load(std::memory_order_relaxed);
+        j["video_groups_encoded"] = muse_video_groups_encoded_.load(std::memory_order_relaxed);
+        j["vision_feature_cache"] = {
+            {"entries", muse_vf_entries_.load(std::memory_order_relaxed)},
+            {"bytes", muse_vf_used_bytes_.load(std::memory_order_relaxed)},
+            {"budget_bytes", muse_vf_budget_live_.load(std::memory_order_relaxed)},
+            {"host_mib", double(muse_vf_used_bytes_.load(std::memory_order_relaxed)) / double(1ull << 20)},
+            {"budget_mib", double(muse_vf_budget_live_.load(std::memory_order_relaxed)) / double(1ull << 20)},
+            {"hits", muse_vf_hits_.load(std::memory_order_relaxed)},
+            {"misses", muse_vf_misses_.load(std::memory_order_relaxed)}};
+
+        j["prefix_cache"] = {{"host_gib", 0.0},
+                             {"host_budget_gib", pc_reported_budget_gib_.load(std::memory_order_relaxed)},
+                             {"disk_gib", 0.0},
                              {"spare_pinned_gib", 0.0},
-                             {"chunks", swa_ckpts_.size()}, {"snapshots", resident_tokens_.empty() ? 0 : 1},
+                             {"chunks", swa_ckpts_.size()},
+                             {"snapshots", resident_tokens_.empty() ? 0 : 1},
                              {"hits", pc_hits_.load(std::memory_order_relaxed)},
                              {"misses", pc_misses_.load(std::memory_order_relaxed)},
                              {"restored_tokens", pc_restored_tokens_.load(std::memory_order_relaxed)}};
     }
 
-    ojson prefix_budget_response(double) override {
-        return {{"ok", true}, {"host_budget_gib", 0.0}, {"host_gib", 0.0},
-                {"spare_pinned_gib", 0.0}, {"chunks", 0}, {"snapshots", 0}};
+    ojson prefix_budget_response(double requested_gb) override {
+        const double clamped = std::clamp(requested_gb, 0.0, 512.0);
+        pc_reported_budget_gib_.store(clamped, std::memory_order_relaxed);
+        return {{"ok", true}, {"host_budget_gib", clamped}, {"host_gib", 0.0},
+                {"spare_pinned_gib", 0.0}, {"chunks", swa_ckpts_.size()},
+                {"snapshots", resident_tokens_.empty() ? 0 : 1}};
     }
 
     std::string banner_suffix() const override {
+        std::string s = ", Muse 1.5 30B FP8";
         if (df2 && df2->ready() && use_spec) {
-            return df2->vc_enabled() ? ", Muse 1.5 30B FP8 + DFlash2-b16 + VeriCompact" : ", Muse 1.5 30B FP8 + DFlash2-b16";
+            s += df2->vc_enabled() ? " + DFlash2-b16 + VeriCompact" : " + DFlash2-b16";
         }
-        return ", Muse 1.5 30B FP8";
+        if (muse_vision) s += " + Vision+Video";
+        return s;
     }
 
 private:
     std::unique_ptr<Muse15> m15;
     std::unique_ptr<Muse15DFlash2> df2;
+    std::unique_ptr<MuseVision> muse_vision;
     std::unique_ptr<DeviceBuffer> taps_buf;
+    std::unique_ptr<DeviceBuffer> own_lm_f8_q_, own_lm_f8_s_;
+    std::unique_ptr<HostBuffer> muse_vf_stage_, muse_vf_batch_;
+    MuseVisionFeatCache muse_vf_cache_{512ull << 20};
+    uint32_t muse_max_image_tokens = 4096;
     bool use_spec = false;
     bool prefix_cache_enabled_ = true;
+    float df2_temp_scale_ = 0.85f;
     uint64_t m15_kv_budget_tokens = 0;
-    // In-HBM lossless hybrid SWA + Full-Attention LCP prefix reuse state:
-    // - Global 13 layers & VC DF2 5 layers are linear [0, 262144) and NEVER overwritten.
-    // - Local 39 SWA layers use a 4096-row circular ring (sw=2048); we keep up to max_swa_ckpts_
-    //   fast D2D ring checkpoints (78 MiB each, ~0.1 ms copy) in HBM so rollbacks >2048 tokens
-    //   (like vLLM Hybrid SWA KV manager) still restore the nearest checkpoint losslessly!
+    uint64_t target_weight_bytes_ = 0;
+    uint64_t draft_weight_bytes_ = 0;
+    uint64_t vision_weight_bytes_ = 0;
+
+    std::atomic<bool> stop_sched_{false};
+    bool torn_down_ = false;
+
+    // In-HBM lossless hybrid SWA + Full-Attention + SHA-256 Multimodal LCP prefix reuse state.
     struct SwaCkpt {
         uint32_t pos = 0;
         uint32_t ring_hi = 0;
+        std::vector<MuseMediaSpanKey> media_spans;
         std::unique_ptr<DeviceBuffer> buf;
     };
     std::vector<int32_t> resident_tokens_;
+    std::vector<MuseMediaSpanKey> resident_media_;
     uint32_t resident_df2_pos_ = 0;
     uint32_t resident_ring_hi_ = 0;
     std::vector<SwaCkpt> swa_ckpts_;
     std::vector<std::unique_ptr<DeviceBuffer>> swa_pool_;
     size_t max_swa_ckpts_ = 48;
     uint64_t swa_ring_bytes_ = 0;
+
+    std::atomic<double> pc_reported_budget_gib_{0.0};
     std::atomic<uint64_t> pc_hits_{0}, pc_misses_{0}, pc_restored_tokens_{0};
+    std::atomic<uint64_t> spec_draft_calls_{0}, spec_draft_tokens_{0}, spec_accepted_tokens_{0};
+    std::atomic<uint64_t> spec_draft_us_{0}, spec_verify_us_{0};
+    std::atomic<uint64_t> muse_vision_encodes_{0}, muse_video_encodes_{0}, muse_video_groups_encoded_{0};
+    std::atomic<size_t> muse_vf_entries_{0};
+    std::atomic<uint64_t> muse_vf_used_bytes_{0}, muse_vf_budget_live_{0}, muse_vf_hits_{0}, muse_vf_misses_{0};
+
+    void publish_vf_stats() {
+        muse_vf_entries_.store(muse_vf_cache_.entries(), std::memory_order_relaxed);
+        muse_vf_used_bytes_.store(muse_vf_cache_.bytes(), std::memory_order_relaxed);
+        muse_vf_budget_live_.store(muse_vf_cache_.budget_bytes(), std::memory_order_relaxed);
+        muse_vf_hits_.store(muse_vf_cache_.hits(), std::memory_order_relaxed);
+        muse_vf_misses_.store(muse_vf_cache_.misses(), std::memory_order_relaxed);
+    }
+
+    bool is_cancelled(const std::shared_ptr<Job>& job) const {
+        if (stop_sched_.load(std::memory_order_relaxed) || shutting_down.load(std::memory_order_relaxed))
+            return true;
+        if (!job) return true;
+        std::lock_guard lk(job->mu);
+        return job->cancel;
+    }
+
+    void teardown_m15() {
+        if (torn_down_) return;
+        torn_down_ = true;
+        stop_sched_.store(true, std::memory_order_release);
+        std::deque<std::shared_ptr<Job>> leftover;
+        {
+            std::lock_guard lk(sched_mu);
+            leftover.swap(queue);
+        }
+        for (auto& j : leftover) {
+            if (!j) continue;
+            {
+                std::lock_guard jlk(j->mu);
+                j->cancel = true;
+                j->error = "server shutting down";
+                j->done = true;
+            }
+            j->cv.notify_all();
+        }
+        {
+            std::lock_guard clk(cfg_mu);
+            prefix_budget_pending = false;
+            cfg_cv.notify_all();
+        }
+        sched_cv.notify_all();
+        if (sched_thread.joinable()) sched_thread.join();
+
+        if (stream) {
+            try { stream->synchronize(); } catch (...) {}
+        }
+        swa_ckpts_.clear();
+        swa_pool_.clear();
+        resident_tokens_.clear();
+        resident_media_.clear();
+        muse_vf_stage_.reset();
+        muse_vf_batch_.reset();
+        muse_vf_cache_.clear();
+        df2.reset();
+        taps_buf.reset();
+        own_lm_f8_q_.reset();
+        own_lm_f8_s_.reset();
+        muse_vision.reset();
+        m15.reset();
+        draft.reset();
+        vpack.reset();
+        target.reset();
+        stream.reset();
+        dev.reset();
+    }
+
+    void refresh_device_memory() {
+        if (!dev) return;
+        const auto info = dev->info();
+        device_free_bytes.store(info.free_bytes, std::memory_order_relaxed);
+        device_total_bytes.store(info.total_bytes, std::memory_order_relaxed);
+    }
 
     static uint32_t round_tb(uint32_t n) {
         for (uint32_t b : {1u, 4u, 8u, 16u, 32u, 64u, 128u, 256u, 512u, 1024u, 2048u}) {
@@ -413,6 +416,7 @@ private:
 
     void clear_resident_prefix() {
         resident_tokens_.clear();
+        resident_media_.clear();
         resident_df2_pos_ = 0;
         resident_ring_hi_ = 0;
         for (auto& ck : swa_ckpts_) {
@@ -428,7 +432,7 @@ private:
         }
     }
 
-    void save_swa_ckpt(uint32_t pos, uint32_t ring_hi) {
+    void save_swa_ckpt(uint32_t pos, uint32_t ring_hi, const std::vector<MuseMediaSpanKey>& media_spans) {
         if (!prefix_cache_enabled_ || max_swa_ckpts_ == 0 || swa_ring_bytes_ == 0 || pos < 2048u) return;
         if (!swa_ckpts_.empty() && swa_ckpts_.back().pos == pos) return;
         std::unique_ptr<DeviceBuffer> buf;
@@ -438,7 +442,6 @@ private:
         } else if (swa_ckpts_.size() < max_swa_ckpts_) {
             buf = std::make_unique<DeviceBuffer>(*dev, swa_ring_bytes_);
         } else {
-            // Recycle the checkpoint with the smallest gap to its neighbors (keeps coverage uniform!)
             size_t victim = 1;
             uint32_t best_gap = UINT32_MAX;
             for (size_t i = 1; i + 1 < swa_ckpts_.size(); ++i) {
@@ -449,7 +452,7 @@ private:
             swa_ckpts_.erase(swa_ckpts_.begin() + long(victim));
         }
         m15->save_local_rings_dev(*buf);
-        swa_ckpts_.push_back({pos, ring_hi, std::move(buf)});
+        swa_ckpts_.push_back({pos, ring_hi, muse_media_in_prefix(media_spans, pos), std::move(buf)});
     }
 
     std::string snippet_around(const std::vector<int32_t>& toks, size_t at) const {
@@ -462,30 +465,457 @@ private:
         return s;
     }
 
+    static std::vector<MuseMediaSpanKey> build_req_media(const Job& job) {
+        std::vector<MuseMediaSpanKey> out;
+        if (!job.media_spans.empty()) {
+            out.reserve(job.media_spans.size());
+            uint64_t prev_end = 0;
+            uint32_t prev_start = 0;
+            for (size_t i = 0; i < job.media_spans.size(); ++i) {
+                const auto& sp = job.media_spans[i];
+                if (sp.tok_len == 0)
+                    throw std::runtime_error("Muse vision: empty media span");
+                if (uint64_t(sp.tok_start) + uint64_t(sp.tok_len) > job.prompt.size())
+                    throw std::runtime_error("Muse vision: media span out of prompt bounds");
+                if (i > 0 && (sp.tok_start <= prev_start || uint64_t(sp.tok_start) < prev_end))
+                    throw std::runtime_error("Muse vision: media spans overlap or are unsorted");
+                prev_end = uint64_t(sp.tok_start) + uint64_t(sp.tok_len);
+                prev_start = sp.tok_start;
+                MuseMediaSpanKey m;
+                m.tok_start = sp.tok_start;
+                m.tok_len = sp.tok_len;
+                if (sp.is_video) {
+                    if (sp.media_idx >= job.videos.size() || !job.videos[sp.media_idx])
+                        throw std::runtime_error("Muse vision: video media index out of bounds");
+                    const auto& vid = *job.videos[sp.media_idx];
+                    if (sp.group_idx >= vid.grid_t || sp.group_idx >= vid.group_hashes.size())
+                        throw std::runtime_error("Muse vision: video group index out of bounds");
+                    if (sp.tok_len != vid.tokens_per_group)
+                        throw std::runtime_error("Muse vision: video span token count mismatch");
+                    m.sha256 = vid.group_hashes[sp.group_idx];
+                } else {
+                    if (sp.media_idx >= job.images.size())
+                        throw std::runtime_error("Muse vision: image media index out of bounds");
+                    const auto& im = job.images[sp.media_idx];
+                    if (sp.tok_len != im.tokens())
+                        throw std::runtime_error("Muse vision: image span token count mismatch");
+                    m.sha256 = im.has_content_hash ? im.content_hash : sha256_muse_image(im, 'I');
+                }
+                out.push_back(m);
+            }
+            return out;
+        }
+        if (!job.videos.empty())
+            throw std::runtime_error("Muse vision: video input without media spans");
+        if (job.images.size() != job.image_spans.size())
+            throw std::runtime_error("Muse vision: images/image_spans size mismatch");
+        out.reserve(job.images.size());
+        for (size_t i = 0; i < job.images.size(); ++i) {
+            const auto& sp = job.image_spans[i];
+            if (uint64_t(sp.tok_start) + uint64_t(sp.tok_len) > job.prompt.size())
+                throw std::runtime_error("Muse vision: image span out of prompt bounds");
+            if (i > 0 &&
+                uint64_t(sp.tok_start) < uint64_t(out.back().tok_start) + uint64_t(out.back().tok_len))
+                throw std::runtime_error("Muse vision: image spans overlap or are unsorted");
+            const auto& im = job.images[i];
+            if (sp.tok_len != im.tokens())
+                throw std::runtime_error("Muse vision: image span token count mismatch");
+            MuseMediaSpanKey m;
+            m.tok_start = sp.tok_start;
+            m.tok_len = sp.tok_len;
+            m.sha256 = im.has_content_hash ? im.content_hash : sha256_muse_image(im, 'I');
+            out.push_back(m);
+        }
+        return out;
+    }
+
+    static uint32_t muse_longest_valid_prefix(const std::vector<int32_t>& cached_toks,
+                                              const std::vector<MuseMediaSpanKey>& cached_media,
+                                              const std::vector<int32_t>& req_toks,
+                                              const std::vector<MuseMediaSpanKey>& req_media,
+                                              size_t max_lcp) {
+        size_t L = 0;
+        while (L < max_lcp && cached_toks[L] == req_toks[L]) ++L;
+        while (L > 0) {
+            size_t clamped = L;
+            for (const auto& sp : req_media) {
+                if (sp.tok_start < clamped && clamped < size_t(sp.tok_start) + size_t(sp.tok_len))
+                    clamped = std::min(clamped, size_t(sp.tok_start));
+            }
+            for (const auto& sp : cached_media) {
+                if (sp.tok_start < clamped && clamped < size_t(sp.tok_start) + size_t(sp.tok_len))
+                    clamped = std::min(clamped, size_t(sp.tok_start));
+            }
+            if (clamped != L) {
+                L = clamped;
+                continue;
+            }
+            const auto cm = muse_media_in_prefix(cached_media, L);
+            const auto rm = muse_media_in_prefix(req_media, L);
+            const size_t mn = std::min(cm.size(), rm.size());
+            size_t mismatch_at = L;
+            for (size_t i = 0; i < mn; ++i) {
+                if (!(cm[i] == rm[i])) {
+                    mismatch_at = std::min<size_t>(cm[i].tok_start, rm[i].tok_start);
+                    break;
+                }
+            }
+            if (mismatch_at == L && cm.size() != rm.size()) {
+                const auto& extra = (cm.size() > mn) ? cm[mn] : rm[mn];
+                mismatch_at = std::min(mismatch_at, size_t(extra.tok_start));
+            }
+            if (mismatch_at != L) {
+                L = mismatch_at;
+                continue;
+            }
+            break;
+        }
+        return uint32_t(L);
+    }
+
+    void upload_vf_to_device(const uint8_t* src, const DeviceBuffer& dst, uint64_t offset, uint64_t bytes) {
+        if (!muse_vf_stage_) muse_vf_stage_ = std::make_unique<HostBuffer>(*dev, 8ull << 20);
+        uint64_t done = 0;
+        while (done < bytes) {
+            const uint64_t n = std::min<uint64_t>(muse_vf_stage_->size(), bytes - done);
+            std::memcpy(muse_vf_stage_->data(), src + done, size_t(n));
+            stream->upload(*muse_vf_stage_, 0, dst, offset + done, n);
+            stream->synchronize();
+            done += n;
+        }
+    }
+
+    void download_vf_from_device(const DeviceBuffer& src, uint64_t offset, uint64_t bytes,
+                                 std::vector<uint8_t>& out) {
+        if (!muse_vf_stage_) muse_vf_stage_ = std::make_unique<HostBuffer>(*dev, 8ull << 20);
+        out.resize(size_t(bytes));
+        uint64_t done = 0;
+        while (done < bytes) {
+            const uint64_t n = std::min<uint64_t>(muse_vf_stage_->size(), bytes - done);
+            stream->download(src, offset + done, *muse_vf_stage_, 0, n);
+            stream->synchronize();
+            std::memcpy(out.data() + done, muse_vf_stage_->data(), size_t(n));
+            done += n;
+        }
+    }
+
+    bool encode_media_for_job(const std::shared_ptr<Job>& job,
+                              const std::vector<MuseMediaSpanKey>& req_media,
+                              uint32_t lcp,
+                              std::unique_ptr<DeviceBuffer>& out_feats,
+                              std::vector<MuseEmbedSpan>& out_spans) {
+        out_feats.reset();
+        out_spans.clear();
+        if (req_media.empty()) return true;
+        if (!muse_vision)
+            throw std::runtime_error("Muse vision encoder is not loaded");
+
+        const uint32_t out_hidden = muse_vision->out_hidden();
+        const auto& vc = muse_vision->config();
+        const uint64_t patch_dim = uint64_t(vc.patch_temporal) * 3ull *
+                                   uint64_t(vc.patch_size) * uint64_t(vc.patch_size);
+        const bool has_ms = !job->media_spans.empty();
+        if (has_ms && job->media_spans.size() != req_media.size())
+            throw std::runtime_error("Muse vision: media_spans/req_media size mismatch");
+
+        struct WorkSpan {
+            size_t k = 0;
+            uint64_t off = 0;
+            uint64_t bytes = 0;
+            bool is_video = false;
+            uint32_t media_idx = 0;
+            uint32_t group_idx = 0;
+        };
+        std::vector<WorkSpan> work;
+        work.reserve(req_media.size());
+        uint64_t total_bytes = 0;
+        for (size_t k = 0; k < req_media.size(); ++k) {
+            // Lazy ViT Skipping: skip spans fully covered by the reused prefix [0, lcp).
+            if (muse_span_covered_by_prefix(req_media[k], lcp)) continue;
+            WorkSpan w;
+            w.k = k;
+            if (has_ms) {
+                const auto& ms = job->media_spans[k];
+                w.is_video = ms.is_video;
+                w.media_idx = ms.media_idx;
+                w.group_idx = ms.group_idx;
+            } else {
+                if (k >= job->images.size())
+                    throw std::runtime_error("Muse vision: image span index out of bounds");
+                w.is_video = false;
+                w.media_idx = uint32_t(k);
+                w.group_idx = 0;
+            }
+            w.bytes = uint64_t(req_media[k].tok_len) * uint64_t(out_hidden) * 2ull;
+            if (w.bytes > std::numeric_limits<uint64_t>::max() - total_bytes)
+                throw std::runtime_error("Muse vision: feature buffer size overflow");
+            w.off = total_bytes;
+            total_bytes += w.bytes;
+            work.push_back(w);
+        }
+        if (work.empty()) return true;
+        if (is_cancelled(job)) return false;
+
+        out_feats = std::make_unique<DeviceBuffer>(*dev, total_bytes);
+        out_spans.reserve(work.size());
+        for (const auto& w : work) {
+            out_spans.push_back(MuseEmbedSpan{
+                out_feats.get(), w.off, req_media[w.k].tok_start, req_media[w.k].tok_len});
+        }
+
+        bool ran_vit_graph = false;
+        std::map<uint32_t, std::vector<size_t>> video_miss_work;
+        for (size_t wi = 0; wi < work.size(); ++wi) {
+            if (is_cancelled(job)) {
+                if (ran_vit_graph && m15) m15->direct().restore_sram_cache();
+                publish_vf_stats();
+                return false;
+            }
+            const auto& w = work[wi];
+            const auto& span = req_media[w.k];
+            MuseVisionFeatKey fk;
+            fk.sha256 = span.sha256;
+            fk.tokens = span.tok_len;
+            fk.hidden = out_hidden;
+            const std::vector<uint8_t>* cached = muse_vf_cache_.lookup(fk);
+            if (cached && cached->size() == w.bytes) {
+                upload_vf_to_device(cached->data(), *out_feats, w.off, w.bytes);
+            } else if (!w.is_video) {
+                if (is_cancelled(job)) {
+                    if (ran_vit_graph && m15) m15->direct().restore_sram_cache();
+                    publish_vf_stats();
+                    return false;
+                }
+                if (w.media_idx >= job->images.size())
+                    throw std::runtime_error("Muse vision: image media index out of bounds");
+                const auto& im = job->images[w.media_idx];
+                muse_vision->encode(im, *out_feats, w.off);
+                ran_vit_graph = true;
+                muse_vision_encodes_.fetch_add(1, std::memory_order_relaxed);
+                if (muse_vf_cache_.enabled() && w.bytes <= muse_vf_cache_.budget_bytes()) {
+                    std::vector<uint8_t> blob;
+                    download_vf_from_device(*out_feats, w.off, w.bytes, blob);
+                    muse_vf_cache_.insert(fk, std::move(blob));
+                }
+            } else {
+                video_miss_work[w.media_idx].push_back(wi);
+            }
+        }
+
+        for (auto& [vid_idx, wis] : video_miss_work) {
+            if (is_cancelled(job)) {
+                if (ran_vit_graph && m15) m15->direct().restore_sram_cache();
+                publish_vf_stats();
+                return false;
+            }
+            if (wis.empty()) continue;
+            if (vid_idx >= job->videos.size() || !job->videos[vid_idx])
+                throw std::runtime_error("Muse vision: video media index out of bounds");
+            const auto& vid = *job->videos[vid_idx];
+            const uint64_t NP = uint64_t(vid.grid_h) * uint64_t(vid.grid_w);
+            const uint64_t group_floats = NP * patch_dim;
+            const uint64_t expect_floats = uint64_t(vid.grid_t) * group_floats;
+            if (patch_dim == 0 || vid.patches.size() != expect_floats)
+                throw std::runtime_error("Muse vision: video patch tensor mismatch");
+            const uint32_t M = uint32_t(wis.size());
+            std::vector<float> batch(size_t(uint64_t(M) * group_floats));
+            for (uint32_t j = 0; j < M; ++j) {
+                const auto& w = work[wis[j]];
+                if (w.group_idx >= vid.grid_t)
+                    throw std::runtime_error("Muse vision: video group index out of bounds");
+                std::memcpy(batch.data() + size_t(j) * group_floats,
+                            vid.patches.data() + size_t(w.group_idx) * group_floats,
+                            size_t(group_floats * sizeof(float)));
+            }
+            const uint64_t bytes_per_group =
+                uint64_t(vid.tokens_per_group) * uint64_t(out_hidden) * 2ull;
+            bool contiguous = true;
+            uint64_t expect_off = work[wis[0]].off;
+            for (uint32_t j = 0; j < M; ++j) {
+                const auto& w = work[wis[j]];
+                if (w.off != expect_off || w.bytes != bytes_per_group) {
+                    contiguous = false;
+                    break;
+                }
+                expect_off += bytes_per_group;
+            }
+            if (contiguous) {
+                muse_vision->encode_patches(batch.data(), M, vid.grid_h, vid.grid_w,
+                                            true, *out_feats, work[wis[0]].off);
+            } else {
+                DeviceBuffer tmp(*dev, uint64_t(M) * bytes_per_group);
+                muse_vision->encode_patches(batch.data(), M, vid.grid_h, vid.grid_w,
+                                            true, tmp, 0);
+                for (uint32_t j = 0; j < M; ++j) {
+                    const auto& w = work[wis[j]];
+                    stream->copy(tmp, uint64_t(j) * bytes_per_group, *out_feats, w.off, bytes_per_group);
+                }
+                stream->synchronize();
+            }
+            ran_vit_graph = true;
+            muse_vision_encodes_.fetch_add(1, std::memory_order_relaxed);
+            muse_video_encodes_.fetch_add(1, std::memory_order_relaxed);
+            muse_video_groups_encoded_.fetch_add(M, std::memory_order_relaxed);
+
+            if (muse_vf_cache_.enabled()) {
+                std::vector<uint32_t> keep;
+                keep.reserve(M);
+                for (uint32_t j = 0; j < M; ++j) {
+                    const auto& w = work[wis[j]];
+                    if (w.bytes <= muse_vf_cache_.budget_bytes()) keep.push_back(j);
+                }
+                if (!keep.empty()) {
+                    const bool keep_contig = [&]() {
+                        uint64_t expect = work[wis[keep[0]]].off;
+                        for (uint32_t j : keep) {
+                            const auto& w = work[wis[j]];
+                            if (w.off != expect || w.bytes != bytes_per_group) return false;
+                            expect += w.bytes;
+                        }
+                        return true;
+                    }();
+                    uint64_t total = 0;
+                    if (keep_contig) total = uint64_t(keep.size()) * bytes_per_group;
+                    else
+                        for (uint32_t j : keep) total += work[wis[j]].bytes;
+                    if (!muse_vf_batch_ || muse_vf_batch_->size() < total) {
+                        muse_vf_batch_ = std::make_unique<HostBuffer>(*dev, total);
+                    }
+                    if (keep_contig) {
+                        stream->download(*out_feats, work[wis[keep[0]]].off, *muse_vf_batch_, 0, total);
+                        stream->synchronize();
+                        const uint8_t* base = muse_vf_batch_->as<uint8_t>();
+                        for (size_t q = 0; q < keep.size(); ++q) {
+                            const auto& w = work[wis[keep[q]]];
+                            MuseVisionFeatKey fk;
+                            fk.sha256 = req_media[w.k].sha256;
+                            fk.tokens = req_media[w.k].tok_len;
+                            fk.hidden = out_hidden;
+                            const uint64_t off = uint64_t(q) * bytes_per_group;
+                            std::vector<uint8_t> blob(base + size_t(off), base + size_t(off + bytes_per_group));
+                            muse_vf_cache_.insert(fk, std::move(blob));
+                        }
+                    } else {
+                        uint64_t off = 0;
+                        for (uint32_t j : keep) {
+                            const auto& w = work[wis[j]];
+                            stream->download(*out_feats, w.off, *muse_vf_batch_, off, w.bytes);
+                            off += w.bytes;
+                        }
+                        stream->synchronize();
+                        const uint8_t* base = muse_vf_batch_->as<uint8_t>();
+                        off = 0;
+                        for (uint32_t j : keep) {
+                            const auto& w = work[wis[j]];
+                            MuseVisionFeatKey fk;
+                            fk.sha256 = req_media[w.k].sha256;
+                            fk.tokens = req_media[w.k].tok_len;
+                            fk.hidden = out_hidden;
+                            std::vector<uint8_t> blob(base + size_t(off), base + size_t(off + w.bytes));
+                            off += w.bytes;
+                            muse_vf_cache_.insert(fk, std::move(blob));
+                        }
+                    }
+                }
+            }
+        }
+        // Synapse graph execution in MuseVision uses Gaudi2 SRAM as scratchpad and overwrites
+        // Muse15Direct's cached 52L BF16 gu.s_int block (~3.96 MiB). Restore it via ~0.2ms PDMA.
+        if (ran_vit_graph && m15) m15->direct().restore_sram_cache();
+        publish_vf_stats();
+        return true;
+    }
+
     void load_m15() {
         opt.max_model_len = std::max<uint32_t>(4096u, (opt.max_model_len + 2047u) / 2048u * 2048u);
         opt.slots = 1;
         tok = std::make_unique<Tokenizer>(opt.model_dir + "/tokenizer.json");
+        tpl = std::make_unique<ChatTemplate>(read_file(opt.model_dir + "/chat_template.jinja"));
+
         // Official Muse-Glimmer-1.5-30B generation_config.json defaults
         gen_defaults["temperature"] = 1.0;
         gen_defaults["top_p"] = 0.95;
         gen_defaults["top_k"] = 64;
+        try {
+            const std::string gc_path = opt.model_dir + "/generation_config.json";
+            if (std::filesystem::exists(gc_path)) {
+                auto gc = ojson::parse(read_file(gc_path));
+                for (const char* k : {"temperature", "top_p", "top_k", "min_p", "repetition_penalty"}) {
+                    if (gc.contains(k) && gc[k].is_number()) gen_defaults[k] = gc[k];
+                }
+            }
+        } catch (...) {}
+
+        if (const char* e = std::getenv("G2E_MUSE_DF2_TEMP_SCALE"); e && *e) {
+            const float s = float(std::atof(e));
+            if (std::isfinite(s) && s > 0.0f) df2_temp_scale_ = s;
+        }
 
         target = std::make_unique<WeightPack>(opt.target_pack);
         dev = std::make_unique<Device>();
         stream = std::make_unique<Stream>(*dev);
         const auto up = target->upload(*dev, *stream);
+        target_weight_bytes_ = target->arena().size();
         std::fprintf(stderr, "[g2e] muse15 target %.2f GiB in %.1f s\n", up.gib, up.seconds);
 
-        // Preallocate up to max_model_len (capped at 262K: FP8 KV is only ~1.74 GiB) to avoid mid-stream reallocs.
-        const uint32_t init_cap = std::min<uint32_t>(opt.max_model_len, 262144u);
-        m15 = std::make_unique<Muse15>(*dev, *stream, *target, opt.max_model_len, 1u, init_cap);
+        // Optional 50L ViT-G/14 BF16 Vision + Video encoder
+        if (!opt.vision_pack.empty()) {
+            vpack = std::make_unique<WeightPack>(opt.vision_pack);
+            const auto vu = vpack->upload(*dev, *stream);
+            muse_vision = std::make_unique<MuseVision>(*dev, *stream, *vpack);
+            vision_weight_bytes_ = muse_vision->weight_hbm_bytes();
+            const auto& vc = muse_vision->config();
+            muse_max_image_tokens = vc.max_image_tokens;
+            if (opt.max_image_pixels > 0) {
+                const uint64_t patch_side = uint64_t(vc.patch_size) * uint64_t(vc.merge_size);
+                const uint64_t px_per_tok = patch_side * patch_side;
+                if (px_per_tok > 0) {
+                    const uint64_t lim = opt.max_image_pixels / px_per_tok;
+                    muse_max_image_tokens = uint32_t(std::clamp<uint64_t>(lim, 1ull, uint64_t(vc.max_image_tokens)));
+                }
+            }
+            uint64_t vf_mib = 512ull;
+            if (const char* e = std::getenv("G2E_MUSE_VISION_CACHE_MIB"); e && *e) {
+                const long long v = std::atoll(e);
+                vf_mib = v > 0 ? uint64_t(v) : 0ull;
+            }
+            muse_vf_cache_.set_budget(vf_mib << 20);
+            publish_vf_stats();
+            std::fprintf(stderr,
+                         "[g2e] muse15 vision weights %.2f GiB in %.1f s (max_image_tokens=%u, vf_cache=%.1f MiB)\n",
+                         vu.gib, vu.seconds, muse_max_image_tokens,
+                         double(muse_vf_cache_.budget_bytes()) / double(1ull << 20));
+            const char* wm = std::getenv("G2E_MUSE_VISION_WARMUP");
+            const bool do_warmup = (!wm || *wm == '\0' || std::atoi(wm) != 0);
+            if (do_warmup) {
+                const auto vw0 = std::chrono::steady_clock::now();
+                muse_vision->warmup({256u, 1024u, 4096u});
+                const double vw_s =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - vw0).count();
+                std::fprintf(stderr, "[g2e] muse15 vision warmup (buckets 256/1024/4096) done in %.1f s\n",
+                             vw_s);
+                const auto vv0 = std::chrono::steady_clock::now();
+                muse_vision->warmup_video({256u, 1024u, 4096u});
+                const double vv_s =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - vv0).count();
+                std::fprintf(stderr,
+                             "[g2e] muse15 vision video warmup (buckets 256/1024/4096) done in %.1f s\n",
+                             vv_s);
+            }
+        }
+
+        // Preallocate up to max_model_len + 2048 padded-chunk headroom (capped at 262K: FP8 KV is only ~1.74 GiB)
+        const uint32_t max_ctx_alloc = opt.max_model_len + 2048u;
+        const uint32_t init_cap = std::min<uint32_t>(max_ctx_alloc, 262144u);
+        m15 = std::make_unique<Muse15>(*dev, *stream, *target, max_ctx_alloc, 1u, init_cap);
         if (!m15->ready()) throw std::runtime_error("Muse15Direct failed to initialize");
         eos = m15->config().eos_token_ids;
 
+        const bool want_bf16_lm = (std::getenv("G2E_M15_BF16_LM") && std::atoi(std::getenv("G2E_M15_BF16_LM")) != 0);
         if (!opt.draft_pack.empty() && opt.spec_mode != "off") {
             draft = std::make_unique<WeightPack>(opt.draft_pack);
             const auto dup = draft->upload(*dev, *stream);
+            draft_weight_bytes_ = draft->arena().size();
             std::fprintf(stderr, "[g2e] muse15_df2 draft %.2f GiB in %.1f s\n", dup.gib, dup.seconds);
             const char* ob_env = std::getenv("G2E_M15_DF2_ONE_BASED");
             const bool one_based_taps = ob_env ? (std::atoi(ob_env) != 0) : false;
@@ -493,29 +923,64 @@ private:
                                                   m15->embed_addr(), m15->lm_head_addr(), one_based_taps, 1u);
             if (!df2->ready()) throw std::runtime_error("Muse15DFlash2 failed to initialize");
             m15->set_tap_layers(df2->tap_layers());
-            if (df2->has_fp8_lm_head() && !(std::getenv("G2E_M15_BF16_LM") && std::atoi(std::getenv("G2E_M15_BF16_LM")) != 0)) {
+            if (df2->has_fp8_lm_head() && !want_bf16_lm) {
                 m15->direct().set_fp8_lm_head(df2->lm_f8_q_addr(), df2->lm_f8_s_addr());
                 std::fprintf(stderr, "[g2e] muse15 target FP8 lm_head enabled (reusing df2 quantized head)\n");
             }
             use_spec = true;
             const char* vc_env = std::getenv("G2E_M15_VC");
-            // VeriCompact default ON (A/B verified: +40..+180% long-context tok/s, flat short-context); G2E_M15_VC=0 disables.
             if (!vc_env || std::atoi(vc_env) != 0) {
                 m15->direct().enable_vc_capture(true);
                 if (m15->direct().vc_enabled()) {
                     df2->enable_vericompact(init_cap, m15->active_k_addrs(), m15->active_global_cap(),
                                             m15->direct().vc_q_addr(), m15->direct().vc_layers());
+                    m15->set_on_capacity_change([this](std::span<const uint64_t> k_addrs, uint32_t gcap) {
+                        if (df2 && df2->vc_enabled()) df2->set_vc_kv_ptrs(k_addrs, gcap);
+                    });
                 }
             }
-            // Taps staging buffer holds up to 2048 prefill chunk rows (5 * 6656 * 2 B = 65 KiB/row -> 133 MiB)
             taps_buf = std::make_unique<DeviceBuffer>(*dev, 2048ull * 5ull * m15->config().hidden * 2ull);
         }
+        if (!want_bf16_lm && !m15->direct().has_fp8_lm_head()) {
+            const auto& cfg = m15->config();
+            const uint32_t V = cfg.vocab;
+            const uint32_t H = cfg.hidden;
+            const std::string tpc_dir = resolve_tpc_obj_dir();
+            const std::string kpath = tpc_dir.empty() ? std::string()
+                                                      : (tpc_dir + "/m15_quant_rows_bf16_f8_gaudi2.o");
+            if ((V % 64u == 0u) && (H % 256u == 0u) && (H / 128u <= 52u) &&
+                !kpath.empty() && std::filesystem::exists(kpath)) {
+                const auto qt0 = std::chrono::steady_clock::now();
+                auto& rt = m15->direct().runtime();
+                const uint64_t isa_q = rt.load_tpc_elf(kpath);
+                own_lm_f8_q_ = std::make_unique<DeviceBuffer>(*dev, uint64_t(V) * H);
+                own_lm_f8_s_ = std::make_unique<DeviceBuffer>(*dev, uint64_t(V) * 4ull);
+                target_weight_bytes_ += own_lm_f8_q_->size() + own_lm_f8_s_->size();
+                DirectPlan qp(rt);
+                DirectTpcTensor qts[] = {
+                    m15_tpc_tensor(m15->lm_head_addr(), DType::BF16, {H, V}),
+                    m15_tpc_tensor(own_lm_f8_q_->address(), DType::F8, {H, V}),
+                    m15_tpc_tensor(own_lm_f8_s_->address(), DType::F32, {V}),
+                };
+                qp.add_tpc_grid(isa_q, qts, {}, {V / 64u, 1u, 1u, 1u, 1u}, 0u, 24u, -1, 0u, -1, 0x2u);
+                qp.prepare();
+                DirectPlan* qchain[] = {&qp};
+                rt.run_chain_io(qchain, nullptr, 0, 0, 0, nullptr, 0);
+                m15->direct().set_fp8_lm_head(own_lm_f8_q_->address(), own_lm_f8_s_->address());
+                const double qms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - qt0).count();
+                std::fprintf(stderr, "[g2e] muse15 target FP8 lm_head enabled (standalone quantized head, %.2f GiB in %.1f ms)\n",
+                             double(own_lm_f8_q_->size()) / double(1ull << 30), qms);
+            } else {
+                std::fprintf(stderr,
+                             "[g2e] muse15 target FP8 lm_head unavailable (standalone quantization prerequisites not met)\n");
+            }
+        }
 
-        // Warmup common buckets so the first user request runs at full steady-state speed!
+        // Warmup common buckets in descending order so scratch allocations never invalidate cached buckets.
         const auto w0 = std::chrono::steady_clock::now();
         std::vector<int32_t> warm(2048, 100);
         warm[0] = m15->config().bos_token_id;
-        for (uint32_t wl : {16u, 32u, 64u, 2048u}) {
+        for (uint32_t wl : {2048u, 1024u, 512u, 16u}) {
             m15->reset();
             const uint64_t tdst = taps_buf ? taps_buf->address() : 0ull;
             (void)m15->direct().run_forward(std::span<const int32_t>(warm.data(), wl), 0,
@@ -526,9 +991,26 @@ private:
         (void)m15->direct().run_forward(std::span<const int32_t>(&one, 1), 16u,
                                         m15->active_k_addrs(), m15->active_v_addrs(),
                                         m15->active_global_cap(), false, true);
+        {
+            const uint64_t wtdst = taps_buf ? taps_buf->address() : 0ull;
+            Muse15Direct::Topk256Row tk1{};
+            m15->direct().run_forward_topk(std::span<const int32_t>(&one, 1), 16u,
+                                           m15->active_k_addrs(), m15->active_v_addrs(),
+                                           m15->active_global_cap(), &tk1, wtdst);
+            std::array<int32_t, 16> w16{};
+            w16[0] = one;
+            for (int i = 1; i < 16; ++i) w16[size_t(i)] = 100 + i;
+            std::array<Muse15Direct::Topk256Row, 16> tk16{};
+            m15->direct().run_forward_topk(std::span<const int32_t>(w16.data(), 16), 16u,
+                                           m15->active_k_addrs(), m15->active_v_addrs(),
+                                           m15->active_global_cap(), tk16.data(), wtdst);
+        }
         if (use_spec && df2) {
             df2->reset_slot(0);
-            df2->ingest_context(taps_buf->address(), 1u, 0);
+            for (uint32_t ing_t : {2048u, 512u, 256u, 64u, 16u, 1u}) {
+                df2->ingest_context(taps_buf->address(), ing_t, 0);
+            }
+            df2->reset_slot(0);
             df2->ingest_context(taps_buf->address(), 16u, 0);
             Muse15DFlash2::DraftOutput wd;
             df2->draft(one, 16u, wd);
@@ -543,7 +1025,12 @@ private:
         }
         m15->reset();
         const double warm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
-        std::fprintf(stderr, "[g2e] muse15 warmup done in %.1f s (spec=%s)\n", warm_s, use_spec ? "dflash2-b16" : "off");
+        std::fprintf(stderr, "[g2e] muse15 warmup done in %.1f s (spec=%s, vision=%d, df2_temp_scale=%.2f)\n",
+                     warm_s, use_spec ? "dflash2-b16" : "off", int(has_vision()), df2_temp_scale_);
+        std::fprintf(stderr, "[g2e] muse15 warm cache: prefill_cache_size=%zu bucket_cache_size=%zu invalidate_buckets_count=%llu\n",
+                     m15->direct().prefill_cache_size(),
+                     m15->direct().bucket_cache_size(),
+                     (unsigned long long)m15->direct().invalidate_buckets_count());
 
         const char* pc_env = std::getenv("G2E_M15_PREFIX_CACHE");
         prefix_cache_enabled_ = (!pc_env || std::atoi(pc_env) != 0);
@@ -564,11 +1051,10 @@ private:
         const uint64_t avail = info.free_bytes + kv_now > kMarginBytes ? info.free_bytes + kv_now - kMarginBytes : kv_now;
         kv_budget = opt.kv_gib > 0 ? uint64_t(opt.kv_gib * double(1ull << 30)) : avail;
         kv_used.store(kv_now, std::memory_order_relaxed);
-        const uint64_t per_tok_b = 13ull * 2ull * 2ull * m15->config().head_dim * 2ull;  // 13 global layers, 2 KV heads, K+V BF16
+        const uint64_t per_tok_b = 13ull * 2ull * 2ull * m15->config().head_dim * m15->direct().kv_elem_bytes();
         m15_kv_budget_tokens = per_tok_b ? kv_budget / per_tok_b : 0;
 
         sched_thread = std::thread([this] { m15_scheduler(); });
-        sched_thread.detach();
     }
 
     bool is_stop_tok(int32_t tok_id, const SamplingParams& sp, GenerationResult& r) const {
@@ -585,11 +1071,11 @@ private:
         }
         r.tokens.push_back(tok_id);
         live_decode_tokens.fetch_add(1, std::memory_order_relaxed);
-        bool cancelled = false;
+        bool cancelled = stop_sched_.load(std::memory_order_relaxed) || shutting_down.load(std::memory_order_relaxed);
         {
             std::lock_guard lk(job->mu);
             job->tokens.push_back(tok_id);
-            cancelled = job->cancel;
+            if (job->cancel) cancelled = true;
         }
         job->cv.notify_one();
         if (cancelled) { r.finish = "abort"; return false; }
@@ -597,25 +1083,28 @@ private:
         return true;
     }
 
-    int32_t prefill_with_taps(const std::vector<int32_t>& prompt, bool greedy,
-                              const SamplingParams& sp, std::mt19937_64& rng,
-                              uint32_t& out_reused) {
+    int32_t prefill_with_taps(const std::shared_ptr<Job>& job,
+                              const std::vector<MuseMediaSpanKey>& req_media,
+                              bool greedy, const SamplingParams& sp, std::mt19937_64& rng,
+                              uint32_t& out_reused, bool& out_aborted) {
+        out_aborted = false;
+        const auto& prompt = job->prompt;
         const uint32_t T = uint32_t(prompt.size());
         m15->ensure_capacity(T + sp.max_tokens + 64u);
+        refresh_device_memory();
         kv_used.store(m15->kv_total(), std::memory_order_relaxed);
         const uint32_t sw = m15->config().sliding_window;
         const uint32_t ring_cap = Muse15Direct::kLocalRingCap;
         const bool vc_on = (use_spec && df2 && df2->vc_enabled());
-        if (vc_on) df2->set_vc_kv_ptrs(m15->active_k_addrs(), m15->active_global_cap());
 
-        // Compute exact lossless LCP against resident HBM KV + local ring (+ HBM SWA checkpoints) + DF2/VC state.
+        // Compute exact lossless multimodal SHA-256 LCP against resident HBM KV + local ring + SWA checkpoints.
         uint32_t lcp = 0;
         const char* reuse_src = "miss";
         if (prefix_cache_enabled_ && !resident_tokens_.empty() && T > 1u) {
             size_t max_lcp = std::min<size_t>(resident_tokens_.size(), size_t(T - 1u));
             if (use_spec && df2) max_lcp = std::min<size_t>(max_lcp, size_t(resident_df2_pos_));
             if (vc_on) max_lcp = std::min<size_t>(max_lcp, size_t(df2->vc_cap()));
-            while (size_t(lcp) < max_lcp && resident_tokens_[size_t(lcp)] == prompt[size_t(lcp)]) ++lcp;
+            lcp = muse_longest_valid_prefix(resident_tokens_, resident_media_, prompt, req_media, max_lcp);
             const uint32_t raw_lcp = lcp;
             const uint32_t need_from = (lcp > sw) ? (lcp - sw) : 0u;
             const bool ring_ok = (resident_ring_hi_ <= need_from + ring_cap);
@@ -623,13 +1112,13 @@ private:
             if (lcp > 0u && ring_ok && df2_ok) {
                 reuse_src = "live";
             } else if (raw_lcp >= 2048u && (!use_spec || (df2 && vc_on))) {
-                // Local ring wrapped past raw_lcp: restore nearest in-HBM SWA checkpoint <= raw_lcp (~0.1 ms D2D copy!).
                 int best_ck = -1;
                 for (int i = int(swa_ckpts_.size()) - 1; i >= 0; --i) {
                     const auto& ck = swa_ckpts_[size_t(i)];
                     if (ck.pos <= raw_lcp) {
                         const uint32_t ck_need = (ck.pos > sw) ? (ck.pos - sw) : 0u;
-                        if (ck.ring_hi <= ck_need + ring_cap) {
+                        if (ck.ring_hi <= ck_need + ring_cap &&
+                            muse_prefix_matches(resident_tokens_, ck.media_spans, prompt, req_media, ck.pos)) {
                             best_ck = i;
                             break;
                         }
@@ -665,6 +1154,7 @@ private:
             m15->set_position(lcp);
             if (use_spec && df2) df2->rollback_slot(0, lcp);
             resident_tokens_.resize(lcp);
+            resident_media_ = muse_media_in_prefix(resident_media_, lcp);
             resident_df2_pos_ = lcp;
             truncate_swa_ckpts(lcp);
         } else {
@@ -674,17 +1164,47 @@ private:
             clear_resident_prefix();
         }
 
+        if (is_cancelled(job)) {
+            out_aborted = true;
+            return -1;
+        }
+
+        // Encode or upload ONLY media spans not covered by [0, lcp) (Lazy ViT Skipping + Feature LRU).
+        std::unique_ptr<DeviceBuffer> media_feats;
+        std::vector<MuseEmbedSpan> pending_embed_spans;
+        if (!encode_media_for_job(job, req_media, lcp, media_feats, pending_embed_spans)) {
+            out_aborted = true;
+            return -1;
+        }
+
+        ClearEmbedSpansGuard embed_guard{&m15->direct()};
+        if (!pending_embed_spans.empty()) {
+            m15->direct().set_embed_spans(std::move(pending_embed_spans));
+        }
+
         const uint32_t head_n = T > 1u ? (T - 1u) : 0u;
         const uint32_t chunk = 2048u;
         const uint32_t keep_from = vc_on ? lcp : std::max<uint32_t>(lcp, (T > sw) ? (T - sw) : 0u);
         uint32_t off = lcp;
         while (off < head_n) {
+            if (is_cancelled(job)) {
+                m15->reset();
+                if (df2) df2->reset_slot(0);
+                clear_resident_prefix();
+                out_aborted = true;
+                return -1;
+            }
             uint32_t n = std::min<uint32_t>(chunk, head_n - off);
-            // If starting unaligned and there is enough remaining work to benefit from SDPA,
-            // align up to the next 2048-token boundary so subsequent chunks hit sdpa_recomp_fwd_hf8.
             const uint32_t rem_to_align = (off % chunk) ? (chunk - (off % chunk)) : 0u;
             if (rem_to_align > 0u && head_n - off >= chunk + rem_to_align) {
                 n = rem_to_align;
+            }
+            const uint32_t need_cap = std::max<uint32_t>(T + sp.max_tokens + 64u, off + round_tb(n));
+            if (need_cap > m15->active_global_cap()) {
+                m15->set_position(off);
+                m15->ensure_capacity(need_cap);
+                refresh_device_memory();
+                kv_used.store(m15->kv_total(), std::memory_order_relaxed);
             }
             const uint64_t tdst = (use_spec && taps_buf && off + n > keep_from) ? taps_buf->address() : 0ull;
             m15->direct().run_forward(std::span<const int32_t>(prompt.data() + off, n), off,
@@ -698,22 +1218,37 @@ private:
                 resident_df2_pos_ = off + n;
             }
             off += n;
-            // Save a lightweight 78 MiB HBM SWA ring checkpoint every 4096 aligned tokens (vLLM Hybrid SWA)
             if ((off % 4096u) == 0u && off >= 4096u && off < head_n) {
                 const uint32_t ck_need = (off > sw) ? (off - sw) : 0u;
                 if (resident_ring_hi_ <= ck_need + ring_cap) {
-                    save_swa_ckpt(off, resident_ring_hi_);
+                    save_swa_ckpt(off, resident_ring_hi_, req_media);
                 }
             }
         }
+        if (is_cancelled(job)) {
+            m15->reset();
+            if (df2) df2->reset_slot(0);
+            clear_resident_prefix();
+            out_aborted = true;
+            return -1;
+        }
         const uint32_t last_pos = head_n;
+        {
+            const uint32_t need_cap = std::max<uint32_t>(T + sp.max_tokens + 64u, last_pos + 1u);
+            if (need_cap > m15->active_global_cap()) {
+                m15->set_position(last_pos);
+                m15->ensure_capacity(need_cap);
+                refresh_device_memory();
+                kv_used.store(m15->kv_total(), std::memory_order_relaxed);
+            }
+        }
         const uint64_t tdst = (use_spec && taps_buf) ? taps_buf->address() : 0ull;
         int32_t first_tok = -1;
         if (greedy) {
             first_tok = m15->direct().run_forward(std::span<const int32_t>(prompt.data() + last_pos, 1), last_pos,
                                                   m15->active_k_addrs(), m15->active_v_addrs(),
                                                   m15->active_global_cap(), false, true, nullptr, tdst);
-        } else if (m15->direct().has_fp8_lm_head() && sp.top_k >= 1 && sp.top_k <= 64) {
+        } else if (sp.top_k >= 1 && sp.top_k <= 64) {
             Muse15Direct::Topk256Row tk{};
             std::vector<float> fb_row;
             m15->direct().run_forward_topk(std::span<const int32_t>(prompt.data() + last_pos, 1), last_pos,
@@ -739,12 +1274,12 @@ private:
             resident_df2_pos_ = T;
         }
         resident_tokens_.assign(prompt.begin(), prompt.end());
+        resident_media_ = req_media;
         m15->set_position(T);
-        // Save turn-boundary SWA checkpoint right after prefill so even >2048-token generations can roll back to T!
         if (T >= 2048u && (swa_ckpts_.empty() || T >= swa_ckpts_.back().pos + 512u)) {
             const uint32_t ck_need = (T > sw) ? (T - sw) : 0u;
             if (resident_ring_hi_ <= ck_need + ring_cap) {
-                save_swa_ckpt(T, resident_ring_hi_);
+                save_swa_ckpt(T, resident_ring_hi_, req_media);
             }
         }
         live_prefill_tokens.fetch_add(T - lcp, std::memory_order_relaxed);
@@ -758,7 +1293,6 @@ private:
         const auto& sp = job->sp;
         std::mt19937_64 rng(sp.seed >= 0 ? uint64_t(sp.seed)
                                          : uint64_t(clk::now().time_since_epoch().count()));
-        std::uniform_real_distribution<double> u01(0.0, 1.0);
         const size_t V = m15->config().vocab;
 
         slots_active.store(1, std::memory_order_relaxed);
@@ -766,165 +1300,204 @@ private:
         const auto t0 = clk::now();
         std::string err;
         try {
+            const std::vector<MuseMediaSpanKey> req_media = build_req_media(*job);
             uint32_t reused = 0;
-            int32_t anchor = prefill_with_taps(job->prompt, sp.greedy(), sp, rng, reused);
+            bool aborted = false;
+            int32_t anchor = prefill_with_taps(job, req_media, sp.greedy(), sp, rng, reused, aborted);
             r.reused_tokens = reused;
             const auto t1 = clk::now();
             r.prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             slots_prefilling.store(0, std::memory_order_relaxed);
-            slots_decoding.store(1, std::memory_order_relaxed);
 
-            bool cont = emit_tok(job, anchor, r);
-            const bool use_topk_cert = m15->direct().has_fp8_lm_head() && !sp.greedy() && sp.top_k >= 1 && sp.top_k <= 64;
-            std::vector<float> logits_all(use_spec && !sp.greedy() && !use_topk_cert ? (16ull * V) : 0ull);
-            std::array<Muse15Direct::Topk256Row, 16> tk_all{};
-            std::vector<float> lg1(use_topk_cert ? 0ull : V);
-            std::vector<float> fb_row;
+            if (aborted) {
+                r.finish = "abort";
+            } else {
+                slots_decoding.store(1, std::memory_order_relaxed);
+                bool cont = emit_tok(job, anchor, r);
+                const bool use_topk_cert = !sp.greedy() && sp.top_k >= 1 && sp.top_k <= 64;
+                std::vector<float> logits_all(use_spec && !sp.greedy() && !use_topk_cert ? (16ull * V) : 0ull);
+                std::array<Muse15Direct::Topk256Row, 16> tk_all{};
+                std::vector<float> lg1(use_topk_cert ? 0ull : V);
+                std::vector<float> fb_row;
+                std::vector<int32_t> acc_toks;
+                std::vector<int32_t> emitted;
 
-            int32_t vc_last_acc = 0;
-            while (cont && m15->position() + 1u < opt.max_model_len) {
-                const uint32_t pos = m15->position();
-                if (use_spec && df2 && pos + 16u < opt.max_model_len) {
-                    Muse15DFlash2::DraftOutput dout;
-                    df2->draft(anchor, pos, dout, vc_last_acc);
-
-                    std::array<int32_t, 16> blk{};
-                    blk[0] = anchor;
-                    for (int k = 0; k < 15; ++k) blk[size_t(k + 1)] = dout.draft_tokens[size_t(k)];
-
-                    uint32_t acc = 0;
-                    std::vector<int32_t> emitted;
-                    emitted.reserve(16);
-
-                    if (sp.greedy()) {
-                        std::array<int32_t, 16> am{};
-                        m15->direct().run_forward(blk, pos, m15->active_k_addrs(), m15->active_v_addrs(),
-                                                  m15->active_global_cap(), false, true, nullptr,
-                                                  taps_buf->address(), 0, am.data());
-                        while (acc < 15u && am[acc] == blk[acc + 1u]) {
-                            emitted.push_back(blk[acc + 1u]);
-                            ++acc;
-                        }
-                        emitted.push_back(am[acc]);
-                    } else {
-                        // Exact lossless rejection sampling for deterministic DFlash2 proposal under target dist!
-                        if (use_topk_cert) {
-                            m15->direct().run_forward_topk(blk, pos, m15->active_k_addrs(), m15->active_v_addrs(),
-                                                           m15->active_global_cap(), tk_all.data(), taps_buf->address());
+                int32_t vc_last_acc = 0;
+                while (cont && !is_cancelled(job) && m15->position() + 1u < opt.max_model_len) {
+                    const uint32_t pos = m15->position();
+                    if (pos + 16u > m15->active_global_cap()) {
+                        m15->ensure_capacity(pos + 16u);
+                        refresh_device_memory();
+                        kv_used.store(m15->kv_total(), std::memory_order_relaxed);
+                    }
+                    if (use_spec && df2 && pos + 16u < opt.max_model_len) {
+                        Muse15DFlash2::DraftOutput dout;
+                        const auto dt0 = clk::now();
+                        if (sp.greedy()) {
+                            df2->draft(anchor, pos, dout, vc_last_acc);
                         } else {
-                            m15->direct().run_forward(blk, pos, m15->active_k_addrs(), m15->active_v_addrs(),
-                                                      m15->active_global_cap(), true, false, logits_all.data(),
-                                                      taps_buf->address(), 0, nullptr, true);
+                            // Calibrated Eq.11 autoregressive proposal q = softmax(edge_scores / draft_temp);
+                            // verified exactly via min(1, p/q) + (p - q)_+ / Z in muse_verify.hpp.
+                            const float draft_temp =
+                                (sp.temperature >= 0.5f)
+                                    ? std::max(0.05f, float(sp.temperature) * df2_temp_scale_)
+                                    : float(sp.temperature);
+                            std::array<float, 15> rand_u{};
+                            std::uniform_real_distribution<float> uf(0.0f, 1.0f);
+                            for (float& u : rand_u) u = uf(rng);
+                            df2->draft(anchor, pos, dout, vc_last_acc, draft_temp, rand_u.data());
                         }
-                        for (uint32_t k = 0; k < 16u; ++k) {
-                            const auto dist = use_topk_cert
-                                ? build_target_dist_topk64(tk_all[k], V, sp, [&](float xsc) -> const float* {
-                                      fb_row.resize(V);
-                                      m15->direct().download_logits_row_rescaled(k, xsc, fb_row.data());
-                                      return fb_row.data();
-                                  })
-                                : build_target_dist(logits_all.data() + size_t(k) * V, V, sp);
-                            if (k == 15u) {
-                                emitted.push_back(draw_dist(dist, rng));
-                                break;
-                            }
-                            const int32_t dtok = blk[k + 1u];
-                            double pd = 0.0;
-                            for (const auto& [tid, pr] : dist) {
-                                if (tid == dtok) { pd = pr; break; }
-                            }
-                            if (pd > 0.0 && u01(rng) < pd) {
-                                emitted.push_back(dtok);
-                                ++acc;
-                            } else {
-                                // Residual distribution: p(x) / (1 - pd) for x != dtok
-                                std::vector<std::pair<int32_t, double>> res;
-                                res.reserve(dist.size());
-                                double sum = 0.0;
-                                for (const auto& [tid, pr] : dist) {
-                                    if (tid != dtok) { res.push_back({tid, pr}); sum += pr; }
-                                }
-                                if (sum > 0.0) {
-                                    const double inv = 1.0 / sum;
-                                    for (auto& kv : res) kv.second *= inv;
-                                    emitted.push_back(draw_dist(res, rng));
-                                } else {
-                                    emitted.push_back(draw_dist(dist, rng));
-                                }
-                                break;
-                            }
-                        }
-                    }
+                        const auto dt1 = clk::now();
 
-                    uint32_t step = uint32_t(emitted.size());
-                    for (uint32_t i = 0; i < emitted.size(); ++i) {
-                        const int32_t t = emitted[i];
-                        anchor = t;
-                        if (!emit_tok(job, t, r)) {
-                            cont = false;
-                            step = i + 1u;
-                            break;
+                        std::array<int32_t, 16> blk{};
+                        blk[0] = anchor;
+                        for (int k = 0; k < 15; ++k) blk[size_t(k + 1)] = dout.draft_tokens[size_t(k)];
+
+                        uint32_t acc = 0;
+                        acc_toks.clear();
+                        emitted.clear();
+
+                        const auto vt0 = clk::now();
+                        if (sp.greedy()) {
+                            std::array<int32_t, 16> am{};
+                            m15->direct().run_forward(blk, pos, m15->active_k_addrs(), m15->active_v_addrs(),
+                                                      m15->active_global_cap(), false, true, nullptr,
+                                                      taps_buf->address(), 0, am.data());
+                            while (acc < 15u && am[acc] == blk[acc + 1u]) {
+                                emitted.push_back(blk[acc + 1u]);
+                                ++acc;
+                            }
+                            emitted.push_back(am[acc]);
+                        } else {
+                            MuseDraftBlock mblk;
+                            mblk.count = 16;
+                            mblk.tokens = blk;
+                            mblk.cand_ids = dout.cand_ids;
+                            mblk.node_q = dout.node_q;
+                            mblk.has_proposal_q = dout.has_proposal_q;
+
+                            if (use_topk_cert) {
+                                m15->direct().run_forward_topk(blk, pos, m15->active_k_addrs(), m15->active_v_addrs(),
+                                                               m15->active_global_cap(), tk_all.data(), taps_buf->address());
+                                muse_verify_sampled_dist(
+                                    mblk,
+                                    [&](uint32_t k) {
+                                        return build_target_dist_topk64(tk_all[k], V, sp, [&](float xsc) -> const float* {
+                                            fb_row.resize(V);
+                                            m15->direct().download_logits_row_rescaled(k, xsc, fb_row.data());
+                                            return fb_row.data();
+                                        });
+                                    },
+                                    rng, acc_toks, emitted);
+                            } else {
+                                m15->direct().run_forward(blk, pos, m15->active_k_addrs(), m15->active_v_addrs(),
+                                                          m15->active_global_cap(), true, false, logits_all.data(),
+                                                          taps_buf->address(), 0, nullptr, true);
+                                if (sp.top_k <= 0 && sp.top_p >= 1.0f && sp.min_p <= 0.0f) {
+                                    muse_verify_sampled_pure_temp(
+                                        mblk,
+                                        [&](uint32_t k) -> const float* { return logits_all.data() + size_t(k) * V; },
+                                        V, sp, rng, acc_toks, emitted);
+                                } else {
+                                    muse_verify_sampled_dist(
+                                        mblk,
+                                        [&](uint32_t k) {
+                                            return build_target_dist(logits_all.data() + size_t(k) * V, V, sp);
+                                        },
+                                        rng, acc_toks, emitted);
+                                }
+                            }
+                            acc = acc_toks.size() > 1u ? uint32_t(acc_toks.size() - 1u) : 0u;
                         }
-                    }
-                    // blk[0..step-1] are now committed in target KV at [pos, pos+step);
-                    // verify-16 wrote up to pos+16 into the circular local ring.
-                    for (uint32_t i = 0; i < step; ++i) resident_tokens_.push_back(blk[i]);
-                    resident_ring_hi_ = std::max(resident_ring_hi_, pos + 16u);
-                    if (cont) {
-                        df2->ingest_context(taps_buf->address(), step, pos);
-                        resident_df2_pos_ = pos + step;
-                    }
-                    vc_last_acc = int32_t(acc);
-                    m15->set_position(pos + step);
-                    // Periodic decode SWA checkpoint every 2048 tokens for long outputs (when DF2 is caught up)
-                    if (cont && pos + step >= 2048u && (swa_ckpts_.empty() || pos + step >= swa_ckpts_.back().pos + 2048u)) {
-                        const uint32_t dpos = pos + step;
-                        const uint32_t dneed = (dpos > m15->config().sliding_window) ? (dpos - m15->config().sliding_window) : 0u;
-                        if (resident_ring_hi_ <= dneed + Muse15Direct::kLocalRingCap) {
-                            save_swa_ckpt(dpos, resident_ring_hi_);
+                        const auto vt1 = clk::now();
+                        spec_draft_calls_.fetch_add(1, std::memory_order_relaxed);
+                        spec_draft_tokens_.fetch_add(15u, std::memory_order_relaxed);
+                        spec_accepted_tokens_.fetch_add(acc, std::memory_order_relaxed);
+                        spec_draft_us_.fetch_add(
+                            uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dt1 - dt0).count()),
+                            std::memory_order_relaxed);
+                        spec_verify_us_.fetch_add(
+                            uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(vt1 - vt0).count()),
+                            std::memory_order_relaxed);
+
+                        uint32_t step = uint32_t(emitted.size());
+                        for (uint32_t i = 0; i < emitted.size(); ++i) {
+                            const int32_t t = emitted[i];
+                            anchor = t;
+                            if (!emit_tok(job, t, r)) {
+                                cont = false;
+                                step = i + 1u;
+                                break;
+                            }
                         }
-                    }
-                    r.rounds++;
-                    r.drafts_offered += 15u;
-                    r.drafts_accepted += acc;
-                    live_decode_rounds.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    int32_t next_tok = -1;
-                    if (sp.greedy()) {
-                        next_tok = m15->direct().run_forward(std::span<const int32_t>(&anchor, 1), pos,
-                                                             m15->active_k_addrs(), m15->active_v_addrs(),
-                                                             m15->active_global_cap(), false, true);
-                    } else if (use_topk_cert) {
-                        Muse15Direct::Topk256Row tk{};
-                        m15->direct().run_forward_topk(std::span<const int32_t>(&anchor, 1), pos,
-                                                       m15->active_k_addrs(), m15->active_v_addrs(),
-                                                       m15->active_global_cap(), &tk);
-                        const auto dist = build_target_dist_topk64(tk, V, sp, [&](float xsc) -> const float* {
-                            fb_row.resize(V);
-                            m15->direct().download_logits_row_rescaled(0u, xsc, fb_row.data());
-                            return fb_row.data();
-                        });
-                        next_tok = draw_dist(dist, rng);
+                        for (uint32_t i = 0; i < step; ++i) resident_tokens_.push_back(blk[i]);
+                        resident_ring_hi_ = std::max(resident_ring_hi_, pos + 16u);
+                        if (step > 0u) {
+                            df2->ingest_context(taps_buf->address(), step, pos);
+                            resident_df2_pos_ = pos + step;
+                        }
+                        vc_last_acc = int32_t(acc);
+                        m15->set_position(pos + step);
+                        if (cont && pos + step >= 2048u && (swa_ckpts_.empty() || pos + step >= swa_ckpts_.back().pos + 2048u)) {
+                            const uint32_t dpos = pos + step;
+                            const uint32_t dneed = (dpos > m15->config().sliding_window) ? (dpos - m15->config().sliding_window) : 0u;
+                            if (resident_ring_hi_ <= dneed + Muse15Direct::kLocalRingCap) {
+                                save_swa_ckpt(dpos, resident_ring_hi_, resident_media_);
+                            }
+                        }
+                        r.rounds++;
+                        r.drafts_offered += 15u;
+                        r.drafts_accepted += acc;
+                        live_decode_rounds.fetch_add(1, std::memory_order_relaxed);
                     } else {
-                        m15->direct().run_forward(std::span<const int32_t>(&anchor, 1), pos,
-                                                  m15->active_k_addrs(), m15->active_v_addrs(),
-                                                  m15->active_global_cap(), true, false, lg1.data());
-                        const auto dist = build_target_dist(lg1.data(), V, sp);
-                        next_tok = draw_dist(dist, rng);
+                        const bool save_taps = (use_spec && df2 && taps_buf);
+                        const uint64_t tdst = save_taps ? taps_buf->address() : 0ull;
+                        int32_t next_tok = -1;
+                        if (sp.greedy()) {
+                            next_tok = m15->direct().run_forward(std::span<const int32_t>(&anchor, 1), pos,
+                                                                 m15->active_k_addrs(), m15->active_v_addrs(),
+                                                                 m15->active_global_cap(), false, true, nullptr, tdst);
+                        } else if (use_topk_cert) {
+                            Muse15Direct::Topk256Row tk{};
+                            m15->direct().run_forward_topk(std::span<const int32_t>(&anchor, 1), pos,
+                                                           m15->active_k_addrs(), m15->active_v_addrs(),
+                                                           m15->active_global_cap(), &tk, tdst);
+                            const auto dist = build_target_dist_topk64(tk, V, sp, [&](float xsc) -> const float* {
+                                fb_row.resize(V);
+                                m15->direct().download_logits_row_rescaled(0u, xsc, fb_row.data());
+                                return fb_row.data();
+                            });
+                            next_tok = draw_dist(dist, rng);
+                        } else {
+                            m15->direct().run_forward(std::span<const int32_t>(&anchor, 1), pos,
+                                                      m15->active_k_addrs(), m15->active_v_addrs(),
+                                                      m15->active_global_cap(), true, false, lg1.data(), tdst);
+                            const auto dist = build_target_dist(lg1.data(), V, sp);
+                            next_tok = draw_dist(dist, rng);
+                        }
+                        resident_tokens_.push_back(anchor);
+                        resident_ring_hi_ = std::max(resident_ring_hi_, pos + 1u);
+                        if (save_taps) {
+                            df2->ingest_context(tdst, 1u, pos);
+                            resident_df2_pos_ = pos + 1u;
+                        }
+                        m15->set_position(pos + 1u);
+                        anchor = next_tok;
+                        r.rounds++;
+                        live_decode_rounds.fetch_add(1, std::memory_order_relaxed);
+                        cont = emit_tok(job, next_tok, r);
                     }
-                    resident_tokens_.push_back(anchor);
-                    resident_ring_hi_ = std::max(resident_ring_hi_, pos + 1u);
-                    m15->set_position(pos + 1u);
-                    anchor = next_tok;
-                    r.rounds++;
-                    live_decode_rounds.fetch_add(1, std::memory_order_relaxed);
-                    cont = emit_tok(job, next_tok, r);
                 }
+                if (cont && is_cancelled(job)) r.finish = "abort";
+                r.decode_ms = std::chrono::duration<double, std::milli>(clk::now() - t1).count();
             }
-            r.decode_ms = std::chrono::duration<double, std::milli>(clk::now() - t1).count();
         } catch (const std::exception& e) {
             err = e.what();
             clear_resident_prefix();
+            if (m15) {
+                m15->direct().clear_embed_spans();
+                m15->direct().restore_sram_cache();
+            }
             std::fprintf(stderr, "[g2e] muse15 request error: %s\n", err.c_str());
         }
         slots_prefilling.store(0, std::memory_order_relaxed);
@@ -940,11 +1513,15 @@ private:
     }
 
     void m15_scheduler() {
-        while (true) {
+        while (!stop_sched_.load(std::memory_order_acquire)) {
             std::shared_ptr<Job> job;
             {
                 std::unique_lock lk(sched_mu);
-                sched_cv.wait(lk, [&] { return !queue.empty() || has_pending_prefix_budget(); });
+                sched_cv.wait(lk, [&] {
+                    return stop_sched_.load(std::memory_order_acquire) ||
+                           !queue.empty() || has_pending_prefix_budget();
+                });
+                if (stop_sched_.load(std::memory_order_acquire)) break;
                 if (has_pending_prefix_budget()) {
                     std::lock_guard clk(cfg_mu);
                     prefix_budget_pending = false;

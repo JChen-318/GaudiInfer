@@ -3,6 +3,7 @@
 #pragma once
 
 #include "g2e/direct_mme.hpp"
+#include "g2e/muse_video.hpp"
 #include "g2e/runtime.hpp"
 #include "g2e/sampling.hpp"
 #include "g2e/tokenizer.hpp"
@@ -24,6 +25,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -57,6 +59,29 @@ struct HttpError : std::runtime_error {
 
 std::string error_json(const std::string& msg, const std::string& type, int code);
 std::string read_file(const std::string& path);
+
+// Fast single-pass 256-byte LUT base64 decoders (standard + URL-safe, zero-copy string_view).
+std::vector<uint8_t> decode_raw_base64_bytes(std::string_view b64_str, const std::string& kind,
+                                             size_t max_bytes);
+std::vector<uint8_t> decode_data_url_bytes(std::string_view url, const std::string& kind,
+                                           size_t max_bytes);
+
+// Self-contained FIPS-180-4 SHA-256 (hardware SHA-NI when available, scalar fallback).
+std::array<uint8_t, 32> sha256_bytes(const uint8_t* data, size_t len);
+
+struct VideoDecodeCacheStats {
+    size_t entries = 0;
+    uint64_t bytes = 0;
+    uint64_t budget_bytes = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+};
+class ServerBackend;
+std::shared_ptr<const MuseVideo> load_video_bytes_cached(const ServerBackend& S,
+                                                         const uint8_t* data, size_t size);
+VideoDecodeCacheStats video_decode_cache_stats();
+void clear_video_decode_cache();
 
 // Fast exact vectorized softmax helpers (AVX2+FMA on x86_64, scalar fallback elsewhere).
 std::pair<float, int32_t> fast_max_and_argmax(const float* lp, size_t V);
@@ -153,11 +178,19 @@ struct JobImageSpan {
     uint32_t tok_start = 0, tok_len = 0;
 };
 
+struct JobMediaSpan {
+    uint32_t tok_start = 0, tok_len = 0;
+    bool is_video = false;
+    uint32_t media_idx = 0, group_idx = 0;
+};
+
 struct Job {
     std::vector<int32_t> prompt;
     SamplingParams sp;
     std::vector<VisionImage> images;
     std::vector<JobImageSpan> image_spans;  // parallel to images, populated when expanding images
+    std::vector<std::shared_ptr<const MuseVideo>> videos;
+    std::vector<JobMediaSpan> media_spans;  // ordered image/video-group spans (Muse)
     std::mutex mu;
     std::condition_variable cv;
     std::vector<int32_t> tokens;  // delivered, not taken by the request thread yet
@@ -175,6 +208,9 @@ public:
 
     // Lifecycle & scheduling
     virtual void load() = 0;
+    // Graceful shutdown hook: called after the HTTP listen loop returns so Gaudi2 streams can
+    // synchronize and Device objects destruct cleanly without leaving runtime logs behind.
+    virtual void shutdown() {}
 
     // Telemetry & live prefix-cache budget
     virtual void fill_stats(ojson& j) = 0;  // called under stats_mu lock
@@ -188,7 +224,15 @@ public:
     virtual bool is_muse15() const { return false; }
     virtual std::string render_chat(const ojson& vars) const { return tpl->render(vars); }
     virtual bool has_vision() const = 0;
+    virtual bool has_video() const { return false; }
     virtual VisionImage preprocess_rgb(const uint8_t* rgb, int w, int h) const = 0;
+    virtual MuseVideo preprocess_video_bytes(const uint8_t* /*data*/, size_t /*size*/) const {
+        throw HttpError(400, "this server does not support video input");
+    }
+    virtual MuseVideo preprocess_video_frames(const std::vector<std::vector<uint8_t>>& /*rgb_frames*/,
+                                              int /*width*/, int /*height*/) const {
+        throw HttpError(400, "this server does not support video input");
+    }
     virtual int32_t image_token() const = 0;
     // Expand one placeholder image token into its model-specific token sequence.
     // Default (Qwen3.5/Qwen4/Inkling2): [image_token()] * img.tokens().
@@ -221,6 +265,19 @@ public:
         if (k != images.size()) throw HttpError(400, "the chat template did not place every image");
         return expanded;
     }
+    // Multimodal (image + video) variant used by the Muse backend. Other backends reject non-empty
+    // videos and delegate to the unchanged image-only path above.
+    virtual std::vector<int32_t> render_chat_tokens_mm(
+        const ojson& vars,
+        std::vector<VisionImage>& images,
+        std::vector<std::shared_ptr<const MuseVideo>>& videos,
+        std::vector<JobImageSpan>& out_image_spans,
+        std::vector<JobMediaSpan>& out_media_spans) const {
+        if (!videos.empty())
+            throw HttpError(400, "this server does not support video input");
+        out_media_spans.clear();
+        return render_chat_tokens(vars, images, out_image_spans);
+    }
 
     // Shared queue / stats / budget helpers
     size_t queued() {
@@ -250,6 +307,12 @@ public:
         cfg_cv.wait_for(lk, std::chrono::seconds(60), [&] { return !prefix_budget_pending; });
     }
 
+    static uint64_t next_backend_uid() {
+        static std::atomic<uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const uint64_t backend_uid = next_backend_uid();
     Options opt;
     std::unique_ptr<WeightPack> target, draft, vpack;
     std::unique_ptr<Device> dev;
@@ -272,6 +335,7 @@ public:
     uint64_t sched_tick = 0;
     uint64_t kv_budget = 0;
 
+    std::atomic<bool> shutting_down{false};
     std::atomic<uint64_t> kv_used{0}, kv_evictions{0}, device_free_bytes{0}, device_total_bytes{0};
     std::atomic<uint32_t> slots_active{0}, slots_decoding{0}, slots_prefilling{0};
     std::atomic<uint64_t> live_decode_tokens{0}, live_decode_rounds{0}, live_prefill_tokens{0};

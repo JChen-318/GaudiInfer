@@ -121,12 +121,23 @@ add_library(g2e_mistral5 STATIC
 g2e_configure_module(g2e_mistral5)
 target_link_libraries(g2e_mistral5 PUBLIC g2e_base g2e_nemochonk_vision)
 
+add_library(g2e_muse_vision STATIC src/muse_vision.cpp src/muse_video.cpp)
+g2e_configure_module(g2e_muse_vision)
+target_link_libraries(g2e_muse_vision PUBLIC g2e_base)
+
 add_library(g2e_muse15 STATIC
     src/muse15.cpp
+    src/muse15_mme_templates.cpp
     src/muse15_direct.cpp
     src/muse15_dflash2.cpp)
 g2e_configure_module(g2e_muse15)
-target_link_libraries(g2e_muse15 PUBLIC g2e_base)
+target_link_libraries(g2e_muse15 PUBLIC g2e_base g2e_muse_vision)
+
+add_executable(muse15_mme_capture apps/muse15_mme_capture.cpp)
+target_include_directories(muse15_mme_capture PRIVATE third_party)
+target_link_libraries(muse15_mme_capture PRIVATE g2e_muse15)
+target_compile_options(muse15_mme_capture PRIVATE -Wall -Wextra)
+add_dependencies(muse15_mme_capture g2e_tpc_muse15_objs)
 
 # Backwards-compatible umbrella target for unit tests and tools.
 add_library(g2e_core INTERFACE)
@@ -146,7 +157,7 @@ add_library(g2e_server_frontend STATIC
     src/qwen3_parser.cpp
     src/inkling_parser.cpp
     src/mistral_parser.cpp
-    src/muse15_parser.cpp
+    src/muse_parser.cpp
     third_party/httplib/httplib.cpp)
 target_include_directories(g2e_server_frontend PUBLIC apps third_party)
 target_link_libraries(g2e_server_frontend PUBLIC g2e_base g2e_text)
@@ -168,6 +179,8 @@ target_link_libraries(g2e_srv_mistral5 PUBLIC g2e_mistral5 g2e_server_frontend)
 
 add_library(g2e_srv_muse15 STATIC apps/server/backend_muse15.cpp)
 target_link_libraries(g2e_srv_muse15 PUBLIC g2e_muse15 g2e_server_frontend)
+target_compile_definitions(g2e_srv_muse15 PRIVATE G2E_TPC_OBJ_DIR="$<TARGET_FILE_DIR:flashinfer_gaudi_kernels>")
+target_compile_options(g2e_srv_muse15 PRIVATE -Wall -Wextra)
 
 # Dedicated isolated model servers: each links ONLY its own engine + its own TPC .so library.
 add_executable(g2e_qwen35_server apps/g2e_qwen35_server.cpp)
@@ -320,4 +333,50 @@ target_compile_options(nemochonk_vision_test PRIVATE -Wall -Wextra)
 add_executable(g2e_test_muse15 tests/test_muse15.cpp)
 target_include_directories(g2e_test_muse15 PRIVATE third_party)
 target_link_libraries(g2e_test_muse15 PRIVATE g2e_muse15 g2e_text)
+target_compile_definitions(g2e_test_muse15 PRIVATE G2E_TPC_OBJ_DIR="$<TARGET_FILE_DIR:flashinfer_gaudi_kernels>")
+target_compile_options(g2e_test_muse15 PRIVATE -Wall -Wextra)
 add_dependencies(g2e_test_muse15 g2e_tpc_muse15_objs)
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/apps/muse15_accuracy_test.cpp")
+  find_package(ZLIB QUIET)
+  add_executable(muse15_accuracy_test apps/muse15_accuracy_test.cpp)
+  target_include_directories(muse15_accuracy_test PRIVATE third_party)
+  target_link_libraries(muse15_accuracy_test PRIVATE g2e_muse15 g2e_text)
+  target_compile_definitions(muse15_accuracy_test PRIVATE G2E_TPC_OBJ_DIR="$<TARGET_FILE_DIR:flashinfer_gaudi_kernels>")
+  target_compile_options(muse15_accuracy_test PRIVATE -Wall -Wextra)
+  if(ZLIB_FOUND)
+    target_link_libraries(muse15_accuracy_test PRIVATE ZLIB::ZLIB)
+  endif()
+  add_dependencies(muse15_accuracy_test g2e_tpc_muse15_objs)
+endif()
+
+# ---- Muse-Glimmer-1.5-30B vision & canonical video parity tests ----
+if(EXISTS "${CMAKE_SOURCE_DIR}/apps/muse_vision_test.cpp")
+  add_executable(muse_vision_test apps/muse_vision_test.cpp)
+  target_link_libraries(muse_vision_test PRIVATE g2e_muse15 g2e_text)
+  target_include_directories(muse_vision_test PRIVATE third_party)
+  target_compile_definitions(muse_vision_test PRIVATE G2E_TPC_OBJ_DIR="$<TARGET_FILE_DIR:flashinfer_gaudi_kernels>")
+  target_compile_options(muse_vision_test PRIVATE -Wall -Wextra)
+  add_dependencies(muse_vision_test g2e_tpc_muse15_objs)
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/apps/muse_video_test.cpp")
+  add_executable(muse_video_test apps/muse_video_test.cpp)
+  target_link_libraries(muse_video_test PRIVATE g2e_muse_vision g2e_text)
+  target_include_directories(muse_video_test PRIVATE third_party apps)
+  target_compile_options(muse_video_test PRIVATE -Wall -Wextra)
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/apps/muse_parser_test.cpp")
+  add_executable(muse_parser_test apps/muse_parser_test.cpp src/muse_parser.cpp src/qwen3_parser.cpp)
+  target_link_libraries(muse_parser_test PRIVATE g2e_text)
+  target_include_directories(muse_parser_test PRIVATE include third_party)
+  target_compile_options(muse_parser_test PRIVATE -Wall -Wextra)
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/apps/muse_verify_unit_test.cpp")
+  add_executable(muse_verify_unit_test apps/muse_verify_unit_test.cpp)
+  target_link_libraries(muse_verify_unit_test PRIVATE g2e_server_frontend)
+  target_include_directories(muse_verify_unit_test PRIVATE include apps third_party)
+  target_compile_options(muse_verify_unit_test PRIVATE -Wall -Wextra)
+endif()
