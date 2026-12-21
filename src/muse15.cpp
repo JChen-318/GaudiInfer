@@ -318,4 +318,44 @@ void Muse15::load_state_host(const uint8_t* src, uint32_t pos) {
     s.pos = pos;
 }
 
+uint64_t Muse15::local_rings_bytes() const {
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    uint64_t tot = 0;
+    for (uint32_t i = 0; i < cfg_.layers; ++i) {
+        if (!cfg_.is_sliding[i]) continue;
+        tot += 2ull * cfg_.kv_heads * Muse15Direct::kLocalRingCap * cfg_.head_dim * eb;
+    }
+    return tot;
+}
+
+void Muse15::save_local_rings_dev(DeviceBuffer& dst) const {
+    const auto& s = seqs_[active_slot_];
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < cfg_.layers; ++i) {
+        if (!cfg_.is_sliding[i]) continue;
+        const uint64_t kb = s.k_cache[i].size();
+        const uint64_t vb = s.v_cache[i].size();
+        stream_.copy(s.k_cache[i], 0, dst, off, kb);
+        off += kb;
+        stream_.copy(s.v_cache[i], 0, dst, off, vb);
+        off += vb;
+    }
+    stream_.synchronize();
+}
+
+void Muse15::load_local_rings_dev(const DeviceBuffer& src) {
+    auto& s = seqs_[active_slot_];
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < cfg_.layers; ++i) {
+        if (!cfg_.is_sliding[i]) continue;
+        const uint64_t kb = s.k_cache[i].size();
+        const uint64_t vb = s.v_cache[i].size();
+        stream_.copy(src, off, s.k_cache[i], 0, kb);
+        off += kb;
+        stream_.copy(src, off, s.v_cache[i], 0, vb);
+        off += vb;
+    }
+    stream_.synchronize();
+}
+
 }  // namespace g2e

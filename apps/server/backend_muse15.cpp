@@ -355,7 +355,7 @@ public:
         j["drafter"] = (df2 && df2->ready() && use_spec) ? "dflash2-b16-fp8" : "none";
         j["prefix_cache"] = {{"host_gib", 0.0}, {"host_budget_gib", 0.0}, {"disk_gib", 0.0},
                              {"spare_pinned_gib", 0.0},
-                             {"chunks", 0}, {"snapshots", resident_tokens_.empty() ? 0 : 1},
+                             {"chunks", swa_ckpts_.size()}, {"snapshots", resident_tokens_.empty() ? 0 : 1},
                              {"hits", pc_hits_.load(std::memory_order_relaxed)},
                              {"misses", pc_misses_.load(std::memory_order_relaxed)},
                              {"restored_tokens", pc_restored_tokens_.load(std::memory_order_relaxed)}};
@@ -380,14 +380,23 @@ private:
     bool use_spec = false;
     bool prefix_cache_enabled_ = true;
     uint64_t m15_kv_budget_tokens = 0;
-    // In-HBM lossless LCP prefix reuse state (pure-attention target + linear VC DF2 KV).
-    // - resident_tokens_: exact committed tokens stored in target global KV [0, size)
-    // - resident_df2_pos_: exact DF2 ctx_pos ingested (<= resident_tokens_.size())
-    // - resident_ring_hi_: highest position written into circular local ring (cap=4096, sw=2048),
-    //                      including padded prefill slots and rejected verify-16 draft slots!
+    // In-HBM lossless hybrid SWA + Full-Attention LCP prefix reuse state:
+    // - Global 13 layers & VC DF2 5 layers are linear [0, 262144) and NEVER overwritten.
+    // - Local 39 SWA layers use a 4096-row circular ring (sw=2048); we keep up to max_swa_ckpts_
+    //   fast D2D ring checkpoints (78 MiB each, ~0.1 ms copy) in HBM so rollbacks >2048 tokens
+    //   (like vLLM Hybrid SWA KV manager) still restore the nearest checkpoint losslessly!
+    struct SwaCkpt {
+        uint32_t pos = 0;
+        uint32_t ring_hi = 0;
+        std::unique_ptr<DeviceBuffer> buf;
+    };
     std::vector<int32_t> resident_tokens_;
     uint32_t resident_df2_pos_ = 0;
     uint32_t resident_ring_hi_ = 0;
+    std::vector<SwaCkpt> swa_ckpts_;
+    std::vector<std::unique_ptr<DeviceBuffer>> swa_pool_;
+    size_t max_swa_ckpts_ = 48;
+    uint64_t swa_ring_bytes_ = 0;
     std::atomic<uint64_t> pc_hits_{0}, pc_misses_{0}, pc_restored_tokens_{0};
 
     static uint32_t round_tb(uint32_t n) {
@@ -401,6 +410,51 @@ private:
         resident_tokens_.clear();
         resident_df2_pos_ = 0;
         resident_ring_hi_ = 0;
+        for (auto& ck : swa_ckpts_) {
+            if (ck.buf) swa_pool_.push_back(std::move(ck.buf));
+        }
+        swa_ckpts_.clear();
+    }
+
+    void truncate_swa_ckpts(uint32_t max_pos) {
+        while (!swa_ckpts_.empty() && swa_ckpts_.back().pos > max_pos) {
+            if (swa_ckpts_.back().buf) swa_pool_.push_back(std::move(swa_ckpts_.back().buf));
+            swa_ckpts_.pop_back();
+        }
+    }
+
+    void save_swa_ckpt(uint32_t pos, uint32_t ring_hi) {
+        if (!prefix_cache_enabled_ || max_swa_ckpts_ == 0 || swa_ring_bytes_ == 0 || pos < 2048u) return;
+        if (!swa_ckpts_.empty() && swa_ckpts_.back().pos == pos) return;
+        std::unique_ptr<DeviceBuffer> buf;
+        if (!swa_pool_.empty()) {
+            buf = std::move(swa_pool_.back());
+            swa_pool_.pop_back();
+        } else if (swa_ckpts_.size() < max_swa_ckpts_) {
+            buf = std::make_unique<DeviceBuffer>(*dev, swa_ring_bytes_);
+        } else {
+            // Recycle the checkpoint with the smallest gap to its neighbors (keeps coverage uniform!)
+            size_t victim = 1;
+            uint32_t best_gap = UINT32_MAX;
+            for (size_t i = 1; i + 1 < swa_ckpts_.size(); ++i) {
+                const uint32_t gap = swa_ckpts_[i + 1].pos - swa_ckpts_[i - 1].pos;
+                if (gap < best_gap) { best_gap = gap; victim = i; }
+            }
+            buf = std::move(swa_ckpts_[victim].buf);
+            swa_ckpts_.erase(swa_ckpts_.begin() + long(victim));
+        }
+        m15->save_local_rings_dev(*buf);
+        swa_ckpts_.push_back({pos, ring_hi, std::move(buf)});
+    }
+
+    std::string snippet_around(const std::vector<int32_t>& toks, size_t at) const {
+        if (!tok || toks.empty()) return "";
+        const size_t beg = (at > 4) ? (at - 4) : 0;
+        const size_t end = std::min(toks.size(), at + 8);
+        std::string s = tok->decode(std::span<const int32_t>(toks.data() + beg, end - beg), false);
+        for (char& ch : s) if (ch == '\n' || ch == '\r') ch = ' ';
+        if (s.size() > 96) s.resize(96);
+        return s;
     }
 
     void load_m15() {
@@ -488,8 +542,15 @@ private:
 
         const char* pc_env = std::getenv("G2E_M15_PREFIX_CACHE");
         prefix_cache_enabled_ = (!pc_env || std::atoi(pc_env) != 0);
+        swa_ring_bytes_ = m15->local_rings_bytes();
+        if (const char* ck_env = std::getenv("G2E_M15_SWA_CKPTS"); ck_env && *ck_env) {
+            max_swa_ckpts_ = size_t(std::clamp(std::atoi(ck_env), 0, 128));
+        }
         if (prefix_cache_enabled_) {
-            std::fprintf(stderr, "[g2e] muse15 in-HBM LCP prefix reuse enabled (G2E_M15_PREFIX_CACHE=0 disables)\n");
+            std::fprintf(stderr,
+                         "[g2e] muse15 hybrid in-HBM LCP prefix reuse enabled (swa_ckpts=%zu x %.0f MiB = %.2f GiB max, G2E_M15_PREFIX_CACHE=0 disables)\n",
+                         max_swa_ckpts_, double(swa_ring_bytes_) / double(1ull << 20),
+                         double(max_swa_ckpts_ * swa_ring_bytes_) / double(1ull << 30));
         }
         const auto info = dev->info();
         device_free_bytes.store(info.free_bytes, std::memory_order_relaxed);
@@ -542,17 +603,55 @@ private:
         const bool vc_on = (use_spec && df2 && df2->vc_enabled());
         if (vc_on) df2->set_vc_kv_ptrs(m15->active_k_addrs(), m15->active_global_cap());
 
-        // Compute exact lossless LCP against resident HBM KV + local ring + DF2/VC state.
+        // Compute exact lossless LCP against resident HBM KV + local ring (+ HBM SWA checkpoints) + DF2/VC state.
         uint32_t lcp = 0;
+        const char* reuse_src = "miss";
         if (prefix_cache_enabled_ && !resident_tokens_.empty() && T > 1u) {
             size_t max_lcp = std::min<size_t>(resident_tokens_.size(), size_t(T - 1u));
             if (use_spec && df2) max_lcp = std::min<size_t>(max_lcp, size_t(resident_df2_pos_));
             if (vc_on) max_lcp = std::min<size_t>(max_lcp, size_t(df2->vc_cap()));
             while (size_t(lcp) < max_lcp && resident_tokens_[size_t(lcp)] == prompt[size_t(lcp)]) ++lcp;
+            const uint32_t raw_lcp = lcp;
             const uint32_t need_from = (lcp > sw) ? (lcp - sw) : 0u;
             const bool ring_ok = (resident_ring_hi_ <= need_from + ring_cap);
             const bool df2_ok = !use_spec || (df2 && (vc_on || lcp == resident_df2_pos_));
-            if (!(ring_ok && df2_ok)) lcp = 0;
+            if (lcp > 0u && ring_ok && df2_ok) {
+                reuse_src = "live";
+            } else if (raw_lcp >= 2048u && (!use_spec || (df2 && vc_on))) {
+                // Local ring wrapped past raw_lcp: restore nearest in-HBM SWA checkpoint <= raw_lcp (~0.1 ms D2D copy!).
+                int best_ck = -1;
+                for (int i = int(swa_ckpts_.size()) - 1; i >= 0; --i) {
+                    const auto& ck = swa_ckpts_[size_t(i)];
+                    if (ck.pos <= raw_lcp) {
+                        const uint32_t ck_need = (ck.pos > sw) ? (ck.pos - sw) : 0u;
+                        if (ck.ring_hi <= ck_need + ring_cap) {
+                            best_ck = i;
+                            break;
+                        }
+                    }
+                }
+                if (best_ck >= 0) {
+                    const auto& ck = swa_ckpts_[size_t(best_ck)];
+                    m15->load_local_rings_dev(*ck.buf);
+                    lcp = ck.pos;
+                    resident_ring_hi_ = ck.ring_hi;
+                    reuse_src = "swa_ckpt";
+                } else {
+                    lcp = 0;
+                }
+            } else {
+                lcp = 0;
+            }
+            if (lcp == 0u || raw_lcp + 2048u < T) {
+                std::fprintf(stderr,
+                             "[muse15_pc] %s T=%u res=%zu df2=%u ring_hi=%u ckpts=%zu raw_lcp=%u used=%u ring_ok=%d vc=%d diff=(%d vs %d) prev=\"%s\" new=\"%s\"\n",
+                             reuse_src, T, resident_tokens_.size(), resident_df2_pos_, resident_ring_hi_,
+                             swa_ckpts_.size(), raw_lcp, lcp, int(ring_ok), int(vc_on),
+                             (size_t(raw_lcp) < resident_tokens_.size()) ? resident_tokens_[size_t(raw_lcp)] : -1,
+                             (size_t(raw_lcp) < prompt.size()) ? prompt[size_t(raw_lcp)] : -1,
+                             snippet_around(resident_tokens_, raw_lcp).c_str(),
+                             snippet_around(prompt, raw_lcp).c_str());
+            }
         }
         out_reused = lcp;
         if (lcp > 0u) {
@@ -562,6 +661,7 @@ private:
             if (use_spec && df2) df2->rollback_slot(0, lcp);
             resident_tokens_.resize(lcp);
             resident_df2_pos_ = lcp;
+            truncate_swa_ckpts(lcp);
         } else {
             pc_misses_.fetch_add(1, std::memory_order_relaxed);
             m15->reset();
@@ -593,6 +693,13 @@ private:
                 resident_df2_pos_ = off + n;
             }
             off += n;
+            // Save a lightweight 78 MiB HBM SWA ring checkpoint every 4096 aligned tokens (vLLM Hybrid SWA)
+            if ((off % 4096u) == 0u && off >= 4096u && off < head_n) {
+                const uint32_t ck_need = (off > sw) ? (off - sw) : 0u;
+                if (resident_ring_hi_ <= ck_need + ring_cap) {
+                    save_swa_ckpt(off, resident_ring_hi_);
+                }
+            }
         }
         const uint32_t last_pos = head_n;
         const uint64_t tdst = (use_spec && taps_buf) ? taps_buf->address() : 0ull;
@@ -628,6 +735,13 @@ private:
         }
         resident_tokens_.assign(prompt.begin(), prompt.end());
         m15->set_position(T);
+        // Save turn-boundary SWA checkpoint right after prefill so even >2048-token generations can roll back to T!
+        if (T >= 2048u && (swa_ckpts_.empty() || T >= swa_ckpts_.back().pos + 512u)) {
+            const uint32_t ck_need = (T > sw) ? (T - sw) : 0u;
+            if (resident_ring_hi_ <= ck_need + ring_cap) {
+                save_swa_ckpt(T, resident_ring_hi_);
+            }
+        }
         live_prefill_tokens.fetch_add(T - lcp, std::memory_order_relaxed);
         return first_tok;
     }
@@ -757,6 +871,14 @@ private:
                     }
                     vc_last_acc = int32_t(acc);
                     m15->set_position(pos + step);
+                    // Periodic decode SWA checkpoint every 2048 tokens for long outputs (when DF2 is caught up)
+                    if (cont && pos + step >= 2048u && (swa_ckpts_.empty() || pos + step >= swa_ckpts_.back().pos + 2048u)) {
+                        const uint32_t dpos = pos + step;
+                        const uint32_t dneed = (dpos > m15->config().sliding_window) ? (dpos - m15->config().sliding_window) : 0u;
+                        if (resident_ring_hi_ <= dneed + Muse15Direct::kLocalRingCap) {
+                            save_swa_ckpt(dpos, resident_ring_hi_);
+                        }
+                    }
                     r.rounds++;
                     r.drafts_offered += 15u;
                     r.drafts_accepted += acc;

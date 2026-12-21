@@ -305,6 +305,12 @@ public:
     void save_state_host(uint8_t* dst) const;
     void load_state_host(const uint8_t* src, uint32_t pos);
 
+    // Fast in-HBM D2D checkpoint of the 39 sliding-window local KV rings (78 MiB in FP8)
+    // for lossless hybrid SWA + Full-Attention prefix reuse across >2048-token rollbacks.
+    uint64_t local_rings_bytes() const;
+    void save_local_rings_dev(DeviceBuffer& dst) const;
+    void load_local_rings_dev(const DeviceBuffer& src);
+
     // Set 0-based DFlash2 tap layers (default none)
     void set_tap_layers(std::array<int, 5> layers);
 
