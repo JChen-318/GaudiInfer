@@ -115,6 +115,8 @@ void main(tensor qkvg, tensor kv_in, tensor x_sc, tensor w_sc, tensor cs_t, tens
             r2 = r2 * (1.5f - hx2 * (r2 * r2)); r3 = r3 * (1.5f - hx3 * (r3 * r3));
             r0 = r0 * (1.5f - hx0 * (r0 * r0)); r1 = r1 * (1.5f - hx1 * (r1 * r1));
             r2 = r2 * (1.5f - hx2 * (r2 * r2)); r3 = r3 * (1.5f - hx3 * (r3 * r3));
+            r0 = r0 * (1.5f - hx0 * (r0 * r0)); r1 = r1 * (1.5f - hx1 * (r1 * r1));
+            r2 = r2 * (1.5f - hx2 * (r2 * r2)); r3 = r3 * (1.5f - hx3 * (r3 * r3));
             r0 *= q_scale; r1 *= q_scale; r2 *= q_scale; r3 *= q_scale;
             qf0.v1 *= r0; qf0.v2 *= r0; qf1.v1 *= r1; qf1.v2 *= r1;
             qf2.v1 *= r2; qf2.v2 *= r2; qf3.v1 *= r3; qf3.v2 *= r3;
@@ -206,6 +208,9 @@ void main(tensor qkvg, tensor kv_in, tensor x_sc, tensor w_sc, tensor cs_t, tens
         }
 
         // KV commit (only heads 0 and 1)
+        // Global layers: padded rows (pos0 + t >= cap) must never write k_cache/v_cache out of bounds.
+        // q_out and g_sig above are already populated so downstream kernels never read uninitialized HBM.
+        if (dst_p < 0 || dst_p >= cap) continue;
         for (int kh = start[0]; kh < end[0] && kh < 2; ++kh) {
             float64_pair_t kf, vf;
             if (split_kv) {

@@ -23,6 +23,7 @@ static inline float64 m15_qf_rsqrt_qs(float64 ssq, float eps, float q_scale) {
     const float64 hx = x * 0.5f;
     r = r * (1.5f - hx * (r * r));
     r = r * (1.5f - hx * (r * r));
+    r = r * (1.5f - hx * (r * r));
     return r * q_scale;
 }
 
@@ -113,6 +114,7 @@ static inline float64 m15_qf_rsqrt_qs(float64 ssq, float eps, float q_scale) {
             v_bf16_st_tnsr((int5){(h + 2) << 7, t, 0, 0, 0}, g_sig, gs2); \
             v_bf16_st_tnsr((int5){(h + 3) << 7, t, 0, 0, 0}, g_sig, gs3); \
         } \
+        if (dst_p < 0 || dst_p >= cap) continue; \
         const bfloat128 four_b = v_convert_f32_to_bf16_all_b((float64_pair_t){4.0f, 4.0f}); \
         for (int kh = 0; kh < 2; ++kh) { \
             const bfloat128 kb = (v_bf16_ld_tnsr_b((int5){4096 + (kh << 7), t, 0, 0, 0}, qkvg, SW_L0CS) * xsb) * m15_qf_wsc[32 + kh]; \

@@ -2,6 +2,7 @@
 // Muse-Glimmer-1.5-30B 0-Synapse Direct-SCAL Engine (Prefill + Decode + Verify-16).
 // 100% isolated module: zero Synapse graphs, zero cross-model coupling.
 #include "g2e/muse15.hpp"
+#include "g2e/muse15_mme_templates.hpp"
 #include "g2e/graph.hpp"
 #include "perf_lib_layer_params.h"
 
@@ -13,6 +14,8 @@
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace g2e {
@@ -118,10 +121,12 @@ Muse15Direct::Muse15Direct(const Device& dev, const Stream& stream, const M15Mod
     : dev_(dev), stream_(stream), mv_(mv) {
     const char* td = std::getenv("G2E_TPC_OBJ_DIR");
     const std::string tpc_dir = (td && *td) ? std::string(td) : std::string(G2E_TPC_OBJ_DIR);
-    mme_dir_ = std::string(G2E_SOURCE_DIR) + "/tools/mme_descs_m15";
+    const char* md = std::getenv("G2E_M15_MME_DIR");
+    mme_dir_ = (md && *md) ? std::string(md) : (std::string(G2E_SOURCE_DIR) + "/tools/mme_descs_m15");
 
     static const char* kKernels[] = {
         "m15_embed_norm_q8_gaudi2",
+        "m15_embed_norm_q8_mm_gaudi2",
         "m15_post_add_norm_q8_gaudi2",
         "m15_qkv_prep_commit_gaudi2",
         "m15_attn_sm_tile_gaudi2",
@@ -138,8 +143,9 @@ Muse15Direct::Muse15Direct(const Device& dev, const Stream& stream, const M15Mod
             return;
         }
     }
-    if (!std::filesystem::exists(mme_dir_ + "/d1_qkvg_f8")) {
-        std::fprintf(stderr, "[muse15_direct] missing MME templates under %s\n", mme_dir_.c_str());
+    if (!muse15_has_mme_template("d1_qkvg_f8", mme_dir_)) {
+        std::fprintf(stderr, "[muse15_direct] missing MME templates under %s (no on-disk override, not in embedded bundle)\n",
+                     mme_dir_.c_str());
         return;
     }
 
@@ -176,6 +182,13 @@ Muse15Direct::Muse15Direct(const Device& dev, const Stream& stream, const M15Mod
     };
     fp8_kv_ = use_fp8_proj_ && env_flag("G2E_M15_FP8_KV", true);
     use_gu_bf16_sc_ = use_fp8_proj_ && env_flag("G2E_M15_GU_BF16_SC", true);
+    prefill_swiglu_exact_ = env_flag("G2E_M15_PREFILL_SWIGLU_EXACT", true);
+    force_step_path_ = env_flag("G2E_M15_STEP", false);
+    {
+        const char* pcm = std::getenv("G2E_M15_PF_CACHE_MAX");
+        const int v = pcm ? std::atoi(pcm) : 3;
+        prefill_cache_max_ = size_t(v > 0 ? v : 1);
+    }
     const std::string smg_path = tpc_dir + "/m15_sdpa_merge_gate_q8_gaudi2.o";
     if (std::filesystem::exists(smg_path)) {
         isa_["m15_sdpa_merge_gate_q8_gaudi2"] = rt_->load_tpc_elf(smg_path);
@@ -233,20 +246,32 @@ Muse15Direct::Muse15Direct(const Device& dev, const Stream& stream, const M15Mod
                    isa_.count("m15_sdpa_merge_gate_q8_gaudi2") != 0;
     if (use_sdpa_pf_) std::fprintf(stderr, "[muse15_direct] Hybrid Synapse sdpa_recomp_fwd_hf8 prefill enabled\n");
     if (use_gu_bf16_sc_ && env_flag("G2E_M15_GU_SRAM", true)) {
-        const uint64_t sram_off = 40ull << 20;
         const uint64_t stride = al256(2ull * mv_.cfg.intermediate * 2ull);
-        const uint64_t sram_base = 0x1000fffffd000000ull + sram_off;
-        for (uint32_t L = 0; L < mv_.cfg.layers; ++L) {
-            if (!mv_.layers[L].gu.s_bf16) continue;
-            const uint64_t bytes = 2ull * mv_.cfg.intermediate * 2ull;
-            HostBuffer hb(dev_, bytes);
-            rt_->pdma_d2h_sync(mv_.layers[L].gu.s_bf16, hb.data(), bytes);
-            const uint64_t dst = sram_base + uint64_t(L) * stride;
-            rt_->pdma_h2d_sync(hb.data(), dst, bytes);
-            mv_.layers[L].gu.s_bf16 = dst;
+        const uint64_t gu_total = uint64_t(mv_.cfg.layers) * stride;
+        if (gu_total <= rt_->sram_usable()) {
+            const uint64_t gu_off = (rt_->sram_usable() - gu_total) & ~255ull;
+            gu_sram_base_ = rt_->sram_base() + gu_off;
+            gu_sram_reserved_ = rt_->sram_usable() - gu_off;
+            gu_sram_mirror_.assign(size_t(gu_total), 0);
+            for (uint32_t L = 0; L < mv_.cfg.layers; ++L) {
+                if (!mv_.layers[L].gu.s_bf16) continue;
+                const uint64_t bytes = 2ull * mv_.cfg.intermediate * 2ull;
+                HostBuffer hb(dev_, bytes);
+                rt_->pdma_d2h_sync(mv_.layers[L].gu.s_bf16, hb.data(), bytes);
+                std::memcpy(gu_sram_mirror_.data() + size_t(L) * size_t(stride), hb.data(), size_t(bytes));
+                const uint64_t dst = gu_sram_base_ + uint64_t(L) * stride;
+                rt_->pdma_h2d_sync(hb.data(), dst, bytes);
+                mv_.layers[L].gu.s_bf16 = dst;
+            }
+            std::fprintf(stderr, "[muse15_direct] cached %uL BF16 gu.s_int in SRAM @0x%llx (%llu B reserved, %.2f MiB)\n",
+                         mv_.cfg.layers,
+                         (unsigned long long)gu_sram_base_,
+                         (unsigned long long)gu_sram_reserved_,
+                         double(mv_.cfg.layers) * double(stride) / double(1ull << 20));
+        } else {
+            std::fprintf(stderr, "[muse15_direct] gu.s_int SRAM skipped: need %llu B > usable %llu B\n",
+                         (unsigned long long)gu_total, (unsigned long long)rt_->sram_usable());
         }
-        std::fprintf(stderr, "[muse15_direct] cached %uL BF16 gu.s_int in SRAM (%.2f MiB)\n",
-                     mv_.cfg.layers, double(mv_.cfg.layers) * double(stride) / double(1ull << 20));
     }
     if (fp8_kv_) std::fprintf(stderr, "[muse15_direct] FP8 KV cache + _f8bf attention enabled (s_q=32, s_k=16, s_v=4)\n");
 
@@ -256,6 +281,70 @@ Muse15Direct::Muse15Direct(const Device& dev, const Stream& stream, const M15Mod
 }
 
 Muse15Direct::~Muse15Direct() = default;
+
+void Muse15Direct::restore_sram_cache() {
+    if (gu_sram_base_ && !gu_sram_mirror_.empty()) {
+        rt_->pdma_h2d_sync(gu_sram_mirror_.data(), gu_sram_base_, gu_sram_mirror_.size());
+    }
+}
+
+void Muse15Direct::zero_new_target_kv(uint32_t global_cap, uint32_t pos0,
+                                      std::span<const uint64_t> k_caches,
+                                      std::span<const uint64_t> v_caches) {
+    const uint32_t layers = uint32_t(std::min<size_t>(mv_.cfg.layers, std::min(k_caches.size(), v_caches.size())));
+    if (!layers) return;
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    const uint64_t row_bytes = uint64_t(mv_.cfg.head_dim) * eb;
+    bool any = false;
+    // Per-(layer, width) tracker: bounded to the current live KV buffer set and immune to stale-address reuse
+    // after a capacity growth or cache pointer change (an entry is only trusted for the same slot and address).
+    zeroed_kv_bufs_.resize(size_t(layers) * 2u);
+    auto mark = [&](uint32_t layer, int width, uint64_t addr, uint64_t bytes) -> bool {
+        auto& e = zeroed_kv_bufs_[size_t(layer) * 2u + size_t(width)];
+        if (e.first == addr && e.second == bytes) return false;
+        e = {addr, bytes};
+        return true;
+    };
+    auto zero_range = [&](uint64_t addr, uint64_t bytes) {
+        if (!bytes || (addr & 3ull) != 0 || (bytes & 3ull) != 0) return;
+        constexpr uint64_t kMaxChunkBytes = 1ull << 30;  // 1 GiB per memset (always fits uint32_t dword count)
+        uint64_t off = 0;
+        while (off < bytes) {
+            const uint64_t chunk = std::min<uint64_t>(kMaxChunkBytes, bytes - off);
+            check(synMemsetD32Async(addr + off, 0, uint32_t(chunk / 4ull), stream_.handle()),
+                  "muse15_direct zero kv cache");
+            off += chunk;
+        }
+        any = true;
+    };
+    for (uint32_t L = 0; L < layers; ++L) {
+        const uint32_t cap = mv_.cfg.is_sliding[L] ? kLocalRingCap : global_cap;
+        if (!cap) continue;
+        const uint64_t bytes = uint64_t(mv_.cfg.kv_heads) * uint64_t(cap) * row_bytes;
+        const uint64_t addrs[2] = {k_caches[L], v_caches[L]};
+        bool fresh[2] = {false, false};
+        for (int w = 0; w < 2; ++w) {
+            if (addrs[w]) fresh[w] = mark(L, w, addrs[w], bytes);
+        }
+        if (!fresh[0] && !fresh[1]) continue;
+        // After set_capacity() grew the KV cache, rows [0, pos0) were copied from the old allocation; zero only the
+        // unwritten tail per KV head. A fresh engine (pos0 == 0) zeroes the whole buffer.
+        const uint32_t start_row = std::min<uint32_t>(pos0, cap);
+        for (int w = 0; w < 2; ++w) {
+            if (!fresh[w]) continue;
+            if (start_row == 0u) {
+                zero_range(addrs[w], bytes);
+            } else {
+                for (uint32_t h = 0; h < mv_.cfg.kv_heads; ++h) {
+                    const uint64_t head_base = addrs[w] + uint64_t(h) * uint64_t(cap) * row_bytes;
+                    zero_range(head_base + uint64_t(start_row) * row_bytes,
+                               uint64_t(cap - start_row) * row_bytes);
+                }
+            }
+        }
+    }
+    if (any) stream_.synchronize();
+}
 
 void Muse15Direct::enable_vc_capture(bool on) {
     if (vc_enabled_ == on) return;
@@ -270,6 +359,8 @@ void Muse15Direct::enable_vc_capture(bool on) {
         }
         if (!vc_q_buf_.size()) {
             vc_q_buf_ = DeviceBuffer(dev_, al256(3ull * 2ull * 256ull * 128ull));  // 192 KiB
+            stream_.zero(vc_q_buf_, 0, vc_q_buf_.size());
+            stream_.synchronize();
         }
         std::fprintf(stderr, "[muse15_direct] VeriCompact Q capture enabled on global NoPE layers [%d,%d,%d]\n",
                      vc_layers_[0], vc_layers_[1], vc_layers_[2]);
@@ -293,17 +384,224 @@ void Muse15Direct::set_fp8_lm_head(uint64_t q_addr, uint64_t s_lin_addr) {
     }
 }
 
+void Muse15Direct::set_embed_spans(std::vector<MuseEmbedSpan> spans) {
+    const uint64_t row_bytes = uint64_t(mv_.cfg.hidden) * 2ull;
+    for (const auto& sp : spans) {
+        if (!sp.feats) throw std::out_of_range("Muse15Direct::set_embed_spans: null features buffer");
+        const uint64_t nbytes = uint64_t(sp.tok_len) * row_bytes;
+        if (sp.byte_offset > sp.feats->size() || nbytes > sp.feats->size() - sp.byte_offset)
+            throw std::out_of_range("Muse15Direct::set_embed_spans: span out of bounds");
+    }
+    embed_spans_ = std::move(spans);
+}
+
+bool Muse15Direct::prepare_mm_embed(uint32_t pos0, uint32_t T, uint32_t Tb, uint64_t& out_ext_addr) {
+    out_ext_addr = 0;
+    if (embed_spans_.empty() || T == 0) return false;
+    const uint32_t chunk_end = pos0 + T;
+    struct Hit {
+        const MuseEmbedSpan* sp;
+        uint32_t a0, a1;
+    };
+    std::vector<Hit> hits;
+    for (const auto& sp : embed_spans_) {
+        if (!sp.feats || sp.tok_len == 0) continue;
+        const uint32_t a0 = std::max(pos0, sp.tok_start);
+        const uint32_t a1 = std::min(chunk_end, sp.tok_start + sp.tok_len);
+        if (a0 < a1) hits.push_back({&sp, a0, a1});
+    }
+    if (hits.empty()) return false;
+
+    int32_t* ext_map = reinterpret_cast<int32_t*>(h2d_pack_.data() + ctrl_ext_map_off_);
+    for (uint32_t i = 0; i < Tb; ++i) ext_map[i] = -1;
+
+    const uint64_t row_bytes = uint64_t(mv_.cfg.hidden) * 2ull;
+    const DeviceBuffer* single_buf = hits[0].sp->feats;
+    uint64_t min_off = UINT64_MAX;
+    uint64_t max_end_off = 0;
+    bool can_zero_copy = true;
+    for (const auto& h : hits) {
+        if (h.sp->feats != single_buf) { can_zero_copy = false; break; }
+        const uint64_t s_off = h.sp->byte_offset + uint64_t(h.a0 - h.sp->tok_start) * row_bytes;
+        const uint64_t e_off = s_off + uint64_t(h.a1 - h.a0) * row_bytes;
+        min_off = std::min(min_off, s_off);
+        max_end_off = std::max(max_end_off, e_off);
+    }
+    if (can_zero_copy) {
+        if ((min_off & 255ull) != 0 || ((max_end_off - min_off) / row_bytes) > 262144ull) {
+            can_zero_copy = false;
+        } else {
+            for (const auto& h : hits) {
+                const uint64_t s_off = h.sp->byte_offset + uint64_t(h.a0 - h.sp->tok_start) * row_bytes;
+                if (((s_off - min_off) % row_bytes) != 0) { can_zero_copy = false; break; }
+            }
+        }
+    }
+
+    if (can_zero_copy) {
+        out_ext_addr = single_buf->address() + min_off;
+        for (const auto& h : hits) {
+            const uint64_t s_off = h.sp->byte_offset + uint64_t(h.a0 - h.sp->tok_start) * row_bytes;
+            const int32_t base_row = int32_t((s_off - min_off) / row_bytes);
+            for (uint32_t p = h.a0; p < h.a1; ++p) {
+                ext_map[p - pos0] = base_row + int32_t(p - h.a0);
+            }
+        }
+        return true;
+    }
+
+    // Multi-buffer fallback (e.g., separate DeviceBuffers in unit tests): pack overlapping rows into mm_ext_buf_.
+    uint32_t total_rows = 0;
+    for (const auto& h : hits) total_rows += (h.a1 - h.a0);
+    const uint64_t need_bytes = al256(uint64_t(total_rows) * row_bytes);
+    if (mm_ext_buf_.size() < need_bytes) mm_ext_buf_ = DeviceBuffer(dev_, need_bytes);
+    uint32_t dst_row = 0;
+    for (const auto& h : hits) {
+        const uint32_t cnt = h.a1 - h.a0;
+        const uint64_t src_off = h.sp->byte_offset + uint64_t(h.a0 - h.sp->tok_start) * row_bytes;
+        const uint64_t dst_off = uint64_t(dst_row) * row_bytes;
+        stream_.copy(*h.sp->feats, src_off, mm_ext_buf_, dst_off, uint64_t(cnt) * row_bytes);
+        for (uint32_t k = 0; k < cnt; ++k) ext_map[(h.a0 - pos0) + k] = int32_t(dst_row + k);
+        dst_row += cnt;
+    }
+    stream_.synchronize();
+    out_ext_addr = mm_ext_buf_.address();
+    return true;
+}
+
+DirectPlan* Muse15Direct::ensure_emb_mm(std::unique_ptr<DirectPlan>& slot, uint32_t Tb, bool tpc_lean, uint64_t ext_addr) {
+    if (!slot) {
+        const uint32_t H = mv_.cfg.hidden;
+        const uint32_t V = mv_.cfg.vocab;
+        const uint64_t ctrl_ids_addr = ctrl_pack_.address() + ctrl_ids_off_;
+        const uint64_t ctrl_ext_map_addr = ctrl_pack_.address() + ctrl_ext_map_off_;
+        const uint32_t rms_eps_b = f32_bits(mv_.cfg.rms_norm_eps);
+        const uint64_t isa_emb_mm = isa_.at("m15_embed_norm_q8_mm_gaudi2");
+        slot = std::make_unique<DirectPlan>(*rt_);
+        if (tpc_lean) slot->set_tpc_lean(true);
+        PB b(*slot);
+        DirectTpcTensor ts[] = {
+            dt(ctrl_ids_addr,         DType::I32,  {Tb}),
+            dt(mv_.embed,             DType::BF16, {H, V}),
+            dt(mv_.layers[0].in_norm, DType::BF16, {H}),
+            dt(ext_addr,              DType::BF16, {H, 262144u}),
+            dt(ctrl_ext_map_addr,     DType::I32,  {Tb}),
+            dt(h_buf_.address(),      DType::BF16, {H, Tb}),
+            dt(x_bf16_.address(),     DType::BF16, {H, Tb}),
+            dt(x_f8_.address(),       DType::F8,   {H, Tb}),
+            dt(x_sc_.address(),       DType::F32,  {64, Tb}),
+        };
+        const int ttags[9] = {-1, -1, -1, 1, -1, -1, -1, -1, -1};
+        uint32_t srfs[] = {rms_eps_b, use_fp8_proj_ ? 1u : 2u};
+        b.tpc(isa_emb_mm, ts, srfs, {Tb, 1, 1, 1, 1}, 0, std::min<uint32_t>(Tb, 24u), -1, -1, 0x2, ttags);
+        slot->prepare();
+    } else {
+        slot->patch_addr(1, ext_addr);
+    }
+    return slot.get();
+}
+
+int32_t Muse15Direct::run_forward_embeds(const DeviceBuffer& embeds_bf16, uint64_t byte_offset, uint32_t T,
+                                         uint32_t pos0, std::span<const uint64_t> k_caches,
+                                         std::span<const uint64_t> v_caches, uint32_t global_cap,
+                                         bool want_logits, bool want_argmax,
+                                         float* logits_out, uint64_t taps_dst, uint32_t taps_stride_rows) {
+    if (T == 0) return -1;
+    auto saved_spans = std::move(embed_spans_);
+    struct RestoreSpans {
+        std::vector<MuseEmbedSpan>& dst;
+        std::vector<MuseEmbedSpan> saved;
+        ~RestoreSpans() { dst = std::move(saved); }
+    } guard{embed_spans_, std::move(saved_spans)};
+    set_embed_spans({MuseEmbedSpan{&embeds_bf16, byte_offset, pos0, T}});
+    std::vector<int32_t> dummy_toks(T, mv_.cfg.pad_token_id);
+    return run_forward(dummy_toks, pos0, k_caches, v_caches, global_cap, want_logits, want_argmax,
+                       logits_out, taps_dst, taps_stride_rows);
+}
+
+std::vector<float> Muse15Direct::debug_embed_normed(std::span<const int32_t> tokens, uint32_t pos0) {
+    const uint32_t T_total = uint32_t(tokens.size());
+    const uint32_t H = mv_.cfg.hidden;
+    std::vector<float> out(size_t(T_total) * H);
+    if (T_total == 0) return out;
+    const uint32_t kMaxChunk = 2048u;
+    for (uint32_t off = 0; off < T_total; off += kMaxChunk) {
+        const uint32_t T = std::min<uint32_t>(kMaxChunk, T_total - off);
+        uint32_t Tb = 2048u;
+        for (uint32_t b : {1u, 4u, 8u, 16u, 32u, 64u, 128u, 256u, 512u, 1024u, 2048u}) {
+            if (T <= b) { Tb = b; break; }
+        }
+        ensure_scratch(Tb);
+        int32_t* ids_p = reinterpret_cast<int32_t*>(h2d_pack_.data() + ctrl_ids_off_);
+        for (uint32_t i = 0; i < T; ++i) ids_p[i] = tokens[off + i];
+        for (uint32_t i = T; i < Tb; ++i) ids_p[i] = mv_.cfg.pad_token_id;
+        *reinterpret_cast<int32_t*>(h2d_pack_.data() + ctrl_pos_off_) = int32_t(pos0 + off);
+        uint64_t ext_addr = 0;
+        const bool has_mm = prepare_mm_embed(pos0 + off, T, Tb, ext_addr);
+        const size_t pack_bytes = size_t(ctrl_cs_off_);
+        std::unique_ptr<DirectPlan> pl;
+        DirectPlan* p = nullptr;
+        if (has_mm) {
+            p = ensure_emb_mm(pl, Tb, false, ext_addr);
+        } else {
+            pl = std::make_unique<DirectPlan>(*rt_);
+            PB b(*pl);
+            const uint32_t V = mv_.cfg.vocab;
+            DirectTpcTensor ts[] = {
+                dt(ctrl_pack_.address() + ctrl_ids_off_, DType::I32,  {Tb}),
+                dt(mv_.embed,                            DType::BF16, {H, V}),
+                dt(mv_.layers[0].in_norm,                DType::BF16, {H}),
+                dt(h_buf_.address(),                     DType::BF16, {H, Tb}),
+                dt(x_bf16_.address(),                    DType::BF16, {H, Tb}),
+                dt(x_f8_.address(),                      DType::F8,   {H, Tb}),
+                dt(x_sc_.address(),                      DType::F32,  {64, Tb}),
+            };
+            uint32_t srfs[] = {f32_bits(mv_.cfg.rms_norm_eps), use_fp8_proj_ ? 1u : 2u};
+            b.tpc(isa_.at("m15_embed_norm_q8_gaudi2"), ts, srfs, {Tb, 1, 1, 1, 1}, 0, std::min<uint32_t>(Tb, 24u), -1, -1);
+            pl->prepare();
+            p = pl.get();
+        }
+        DirectPlan* chain[] = {p};
+        rt_->run_chain_io(chain, h2d_pack_.data(), ctrl_pack_.address(), pack_bytes, 0, nullptr, 0);
+        const uint64_t bytes = uint64_t(T) * H * 2ull;
+        std::vector<uint16_t> raw(size_t(T) * H);
+        rt_->pdma_d2h_sync(h_buf_.address(), raw.data(), bytes);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            const uint32_t u = uint32_t(raw[i]) << 16;
+            float v = 0.0f;
+            std::memcpy(&v, &u, 4);
+            out[size_t(off) * H + i] = v;
+        }
+    }
+    return out;
+}
+
 const MmeTemplate& Muse15Direct::tmpl(const std::string& name) {
     auto it = mme_.find(name);
     if (it != mme_.end()) return it->second;
-    const std::string dir = mme_dir_ + "/" + name;
-    MmeTemplate t = MmeTemplate::load_dir(dir);
+    MmeTemplate t = muse15_load_mme_template(name, mme_dir_);
     return mme_.emplace(name, std::move(t)).first->second;
 }
 
 void Muse15Direct::invalidate_buckets() {
+    ++invalidate_buckets_count_;
     buckets_.clear();
     prefill_cache_.clear();
+    prefill_lru_.clear();
+}
+
+void Muse15Direct::maybe_evict_prefills(uint32_t keep_tb, uint64_t high_water_bytes) {
+    if (!rt_) return;
+    while (rt_->code_pool_bytes() > high_water_bytes && !prefill_lru_.empty()) {
+        auto it = prefill_lru_.end();
+        for (auto p = prefill_lru_.begin(); p != prefill_lru_.end(); ++p) {
+            if (*p != keep_tb) { it = p; break; }
+        }
+        if (it == prefill_lru_.end()) break;
+        const uint32_t victim = *it;
+        prefill_lru_.erase(it);
+        prefill_cache_.erase(victim);
+    }
 }
 
 void Muse15Direct::ensure_scratch(uint32_t T) {
@@ -319,7 +617,8 @@ void Muse15Direct::ensure_scratch(uint32_t T) {
 
     ctrl_ids_off_ = 0;
     ctrl_pos_off_ = al256(uint64_t(max_T_) * 4);
-    ctrl_cs_off_  = ctrl_pos_off_ + 256;
+    ctrl_ext_map_off_ = ctrl_pos_off_ + 256;
+    ctrl_cs_off_  = ctrl_ext_map_off_ + al256(uint64_t(max_T_) * 4);
     const uint64_t pack_bytes = ctrl_cs_off_ + al256(uint64_t(max_T_) * 4 * 64 * 4);
     ctrl_pack_  = DeviceBuffer(dev_, pack_bytes);
     h2d_pack_.assign(size_t(pack_bytes), 0);
@@ -366,14 +665,25 @@ void Muse15Direct::ensure_attn_scratch(uint32_t QT, uint32_t S_tile) {
     o_acc_ = DeviceBuffer(dev_, al256(2ull * max_Mq_ * 128ull * 4ull));
     const uint64_t o_sz  = al256(2ull * max_Mq_ * 128ull * 4ull);
     const uint64_t pv_sz = al256(2ull * max_Mq_ * 128ull * 2ull);
-    if (use_attn_sram_ && (o_sz + 2ull * pv_sz) <= rt_->sram_usable()) {
-        o_acc_addr_ = rt_->sram_base();
+    const uint64_t attn_budget = (rt_->sram_usable() > gu_sram_reserved_)
+                                     ? (rt_->sram_usable() - gu_sram_reserved_) : 0ull;
+    const uint64_t sram_o = rt_->sram_base();
+    bool place_sram = use_attn_sram_ && (o_sz + 2ull * pv_sz) <= attn_budget;
+    if (place_sram) {
+        const uint64_t pv0_c = sram_o + o_sz;
+        const uint64_t pv1_c = pv0_c + pv_sz;
+        place_sram = (gu_sram_reserved_ == 0) || (pv1_c + pv_sz <= gu_sram_base_);
+    }
+    if (place_sram) {
+        o_acc_addr_ = sram_o;
         pv_addr_[0] = o_acc_addr_ + o_sz;
         pv_addr_[1] = pv_addr_[0] + pv_sz;
+        attn_in_sram_ = true;
     } else {
         o_acc_addr_ = o_acc_.address();
         pv_addr_[0] = pv_buf_[0].address();
         pv_addr_[1] = pv_buf_[1].address();
+        attn_in_sram_ = false;
     }
 }
 
@@ -676,6 +986,7 @@ std::unique_ptr<DirectPlan> Muse15Direct::build_loc3_wrp_plan(
     const uint64_t isa_sm  = allow_wrp ? isa_.at("m15_attn_sm_wrp_f8_gaudi2")
                                        : isa_.at(fp8_kv_ ? "m15_attn_sm_tile_f8_gaudi2" : "m15_attn_sm_tile_gaudi2");
     const uint64_t isa_acc = isa_.at(fp8_kv_ ? "m15_attn_acc_gate_f8_gaudi2" : "m15_attn_acc_gate_q8_gaudi2");
+    const bool use_f8_lm = (lm_f8_q_ != 0 && lm_f8_s_ != 0 && (Tb == 1u || Tb == 4u || Tb == 8u || Tb == 16u));
     const MmeTemplate& t_qk = tmpl(ap + "qk_" + std::to_string(S_tile) + suf);
     const MmeTemplate& t_pv = tmpl(ap + "pv_" + std::to_string(S_tile) + suf);
     static const bool tpc_lean = std::getenv("G2E_M15_TPC_LEAN") && std::atoi(std::getenv("G2E_M15_TPC_LEAN")) != 0;
@@ -815,7 +1126,8 @@ std::unique_ptr<DirectPlan> Muse15Direct::build_loc3_wrp_plan(
         const bool is_final = (L + 1u == nL);
         const uint64_t next_nw = is_final ? mv_.final_norm : mv_.layers[L + 1u].in_norm;
         const uint32_t f2 = (use_fp8_proj_ ? 1u : 0u) | (is_final ? 0u : (1u << 2)) |
-                            (is_final ? (1u << 3) : (use_fp8_proj_ ? (1u << 4) : (1u << 3)));
+                            (is_final ? (use_f8_lm ? (1u << 4) : (1u << 3))
+                                      : (use_fp8_proj_ ? (1u << 4) : (1u << 3)));
         DirectTpcTensor p2ts[] = {
             dt(h_buf_.address(),   DType::BF16, {H, Tb}),
             dt(raw_buf_.address(), DType::BF16, {H, Tb}),
@@ -870,11 +1182,11 @@ std::unique_ptr<DirectPlan> Muse15Direct::build_loc_prefill_plan(
 
     auto plan = std::make_unique<DirectPlan>(*rt_);
     PB b(*plan);
-    std::vector<int> sq(QN), ss(QN), sp(QN), sa(QN);
-    for (uint32_t q = 0; q < QN; ++q) { sq[q] = b.sob(); ss[q] = b.sob(); sp[q] = b.sob(); sa[q] = b.sob(); }
 
     auto q_st = [&](uint32_t q) -> uint32_t {
-        if (S_tile != kTileK) return S_tile;
+        // Triangular shrinking is valid ONLY when pos0 == 0 (guaranteed when S_tile == kTileK && Tb == kTileK);
+        // for Tb < kTileK with S_tile == kTileK, pos0 > 0 (e.g. prefix-cache resume) so keys extend up to S_tile!
+        if (S_tile != kTileK || Tb != kTileK) return S_tile;
         const uint32_t e = (q + 1u) * QT;
         for (uint32_t c : {512u, 1024u, 2048u}) {
             if (e <= c) return c;
@@ -956,21 +1268,25 @@ std::unique_ptr<DirectPlan> Muse15Direct::build_loc_prefill_plan(
     };
 
     if (use_attn_overlap_ && QN >= 2u) {
-        emit_qk(0, -1, sq[0]);
-        emit_qk(1, -1, sq[1]);
-        emit_sm(0, sq[0], ss[0]);
-        emit_pv(0, ss[0], sp[0]);
-        for (uint32_t q = 2u; q < QN; ++q) {
-            emit_qk(q, ss[q - 2u], sq[q]);
-            emit_sm(q - 1u, sq[q - 1u], ss[q - 1u]);
-            emit_pv(q - 1u, ss[q - 1u], sp[q - 1u]);
-            emit_acc(q - 2u, sp[q - 2u], sa[q - 2u]);
+        // Combined-SOB race-free MME||TPC overlap DAG: sr[q] aggregates {qk(q), sm(q-1), acc(q-2)}
+        // so cross-TPC / MME-vs-TPC ping-pong buffer reuses (scores, probs, alpha, pv, l_buf) never race.
+        std::vector<int> sr(QN + 1u), sp(QN);
+        for (uint32_t q = 0; q <= QN; ++q) sr[q] = b.sob();
+        for (uint32_t q = 0; q < QN; ++q) sp[q] = b.sob();
+        emit_qk(0, -1, sr[0]);
+        emit_qk(1, -1, sr[1]);
+        emit_sm(0, sr[0], sr[1]);
+        emit_pv(0, sr[1], sp[0]);
+        for (uint32_t q = 1u; q < QN; ++q) {
+            if (q + 1u < QN) emit_qk(q + 1u, sr[q], sr[q + 1u]);
+            emit_sm(q, sr[q], sr[q + 1u]);
+            emit_acc(q - 1u, sp[q - 1u], sr[q + 1u]);
+            emit_pv(q, sr[q + 1u], sp[q]);
         }
-        emit_sm(QN - 1u, sq[QN - 1u], ss[QN - 1u]);
-        emit_pv(QN - 1u, ss[QN - 1u], sp[QN - 1u]);
-        emit_acc(QN - 2u, sp[QN - 2u], sa[QN - 2u]);
         emit_acc(QN - 1u, sp[QN - 1u], -1);
     } else {
+        std::vector<int> sq(QN), ss(QN), sp(QN), sa(QN);
+        for (uint32_t q = 0; q < QN; ++q) { sq[q] = b.sob(); ss[q] = b.sob(); sp[q] = b.sob(); sa[q] = b.sob(); }
         int prev = -1;
         for (uint32_t q = 0; q < QN; ++q) {
             emit_qk(q, prev, sq[q]);
@@ -1008,8 +1324,6 @@ std::unique_ptr<DirectPlan> Muse15Direct::build_glob_reuse_plan(
     const uint64_t dummy_kv = scores_buf_[0].address();
     auto plan = std::make_unique<DirectPlan>(*rt_);
     PB b(*plan);
-    std::vector<int> sq(nt), ss(nt), sp(nt), sa(nt);
-    for (uint32_t k = 0; k < nt; ++k) { sq[k] = b.sob(); ss[k] = b.sob(); sp[k] = b.sob(); sa[k] = b.sob(); }
 
     auto emit_qk = [&](uint32_t k, int w_sob, int s_sob) {
         const int slot = int(k & 1u);
@@ -1093,21 +1407,26 @@ std::unique_ptr<DirectPlan> Muse15Direct::build_glob_reuse_plan(
     };
 
     if (use_attn_overlap_ && nt >= 2u) {
-        emit_qk(0, -1, sq[0]);
-        emit_qk(1, -1, sq[1]);
-        emit_sm(0, sq[0], ss[0]);
-        emit_pv(0, ss[0], sp[0]);
-        for (uint32_t k = 2u; k < nt; ++k) {
-            emit_qk(k, ss[k - 2u], sq[k]);
-            emit_sm(k - 1u, sq[k - 1u], ss[k - 1u]);
-            emit_pv(k - 1u, ss[k - 1u], sp[k - 1u]);
-            emit_acc(k - 2u, sp[k - 2u], sa[k - 2u]);
+        // Combined-SOB race-free MME||TPC overlap DAG: sr[k] aggregates {qk(k), sm(k-1), acc(k-2)}
+        // so cross-TPC transitions (unm->sm_tile on m_buf/l_buf, acc(nt-2)->acc(nt-1) on o_acc)
+        // and MME-vs-TPC ping-pong buffer reuses (scores, probs, alpha, pv) never race.
+        std::vector<int> sr(nt + 1u), sp(nt);
+        for (uint32_t k = 0; k <= nt; ++k) sr[k] = b.sob();
+        for (uint32_t k = 0; k < nt; ++k) sp[k] = b.sob();
+        emit_qk(0, -1, sr[0]);
+        emit_qk(1, -1, sr[1]);
+        emit_sm(0, sr[0], sr[1]);
+        emit_pv(0, sr[1], sp[0]);
+        for (uint32_t k = 1u; k < nt; ++k) {
+            if (k + 1u < nt) emit_qk(k + 1u, sr[k], sr[k + 1u]);
+            emit_sm(k, sr[k], sr[k + 1u]);
+            emit_acc(k - 1u, sp[k - 1u], sr[k + 1u]);
+            emit_pv(k, sr[k + 1u], sp[k]);
         }
-        emit_sm(nt - 1u, sq[nt - 1u], ss[nt - 1u]);
-        emit_pv(nt - 1u, ss[nt - 1u], sp[nt - 1u]);
-        emit_acc(nt - 2u, sp[nt - 2u], sa[nt - 2u]);
         emit_acc(nt - 1u, sp[nt - 1u], -1);
     } else {
+        std::vector<int> sq(nt), ss(nt), sp(nt), sa(nt);
+        for (uint32_t k = 0; k < nt; ++k) { sq[k] = b.sob(); ss[k] = b.sob(); sp[k] = b.sob(); sa[k] = b.sob(); }
         int prev = -1;
         for (uint32_t k = 0; k < nt; ++k) {
             emit_qk(k, prev, sq[k]);
@@ -1135,6 +1454,8 @@ Muse15Direct::CachedBucket& Muse15Direct::get_bucket(
         if (ok) return cb;
         buckets_.erase(it);
     }
+    maybe_evict_prefills(2048u, 88ull << 20);
+    maybe_evict_prefills(0u, 102ull << 20);
     auto ucb = std::make_unique<CachedBucket>();
     auto& cb = *ucb;
     cb.Tb = Tb;
@@ -1254,15 +1575,8 @@ Muse15Direct::CachedBucket& Muse15Direct::get_bucket(
             cb.qkv[L]->prepare();
         }
 
-        // 2. Sliding attention: 1-tile S_tile bucket (<=2048) OR single 4096-col ring wrap (Tb==16 uses a16_4096!)
-        if (lv.is_sliding) {
-            cb.loc_attn_s[4][L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, 2048u, 2048u);
-            if (Tb == 16u) {
-                cb.loc_attn_4k[L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kTile4K, kTile4K);
-            } else {
-                cb.loc_attn_4k[L] = build_attn_group(Tb, L, 0u, 2u, 2u, k_caches, v_caches, global_cap, 2048u, 2048u);
-            }
-        }
+        // 2. Sliding attention plans (loc_attn_s[0..4], loc_attn_4k, loc_attn_4k_wrp) are built lazily on demand
+        //    in run_forward_impl() to keep SCAL hbm_shared code-pool footprint minimal at 64K/128K+.
 
         // 3. o_proj + p1 + gate_up + sw0 + sw1 + dn + p2 (tap_addr & f2 patchable on tap layers!)
         {
@@ -1309,19 +1623,10 @@ Muse15Direct::CachedBucket& Muse15Direct::get_bucket(
                 b.tpc(isa_swi, swts, sw2, {Tb, 1, 1, 1, 1}, 0, std::min<uint32_t>(Tb, 24u), s_gu, s_sw1);
             } else {
                 const int s_sw0 = b.sob();
-                uint32_t sw0[] = {0u, use_fp8_proj_ ? 1u : 0u};
-                DirectTpcTensor swts0[] = {
-                    dt(raw_buf_.address(),  DType::BF16, {2 * F, Tb}),
-                    dt(x_sc_.address(),     DType::F32,  {64, Tb}),
-                    dt(lv.gu.s_int,         DType::F32,  {2 * F}),
-                    dt(y_bf16_.address(),   DType::BF16, {F, Tb}),
-                    dt(cmax_buf_.address(), DType::F32,  {64, 24, Tb}),
-                    dt(y_f8_.address(),     DType::F8,   {F, Tb}),
-                    dt(y_sc_.address(),     DType::F32,  {64, Tb}),
-                };
-                b.tpc(isa_swi, swts0, sw0, {24u, Tb, 1, 1, 1}, 0, 24u, s_gu, s_sw0);
-                uint32_t sw1[] = {1u, use_fp8_proj_ ? 1u : 0u};
-                b.tpc(isa_swi, swts0, sw1, {24u, Tb, 1, 1, 1}, 0, 24u, s_sw0, s_sw1);
+                uint32_t sw0[] = {0u, use_fp8_proj_ ? (gu_b16 ? 2u : 1u) : 0u};
+                b.tpc(isa_swi, swts, sw0, {24u, Tb, 1, 1, 1}, 0, 24u, s_gu, s_sw0);
+                uint32_t sw1[] = {1u, use_fp8_proj_ ? (gu_b16 ? 2u : 1u) : 0u};
+                b.tpc(isa_swi, swts, sw1, {24u, Tb, 1, 1, 1}, 0, 24u, s_sw0, s_sw1);
             }
 
             const int s_dn = b.sob();
@@ -1406,7 +1711,7 @@ Muse15Direct::CachedBucket& Muse15Direct::get_bucket(
         b.tpc(isa_lm, lts, sr1, {1u, 1, 1, 1, 1}, 0, 1u, s_a0, -1);
         cb.lm_argmax->prepare();
     }
-    if (mv_.cfg.final_logit_softcapping > 0.0f || use_f8_lm) {
+    {
         cb.lm_logits = std::make_unique<DirectPlan>(*rt_);
         if (tpc_lean) cb.lm_logits->set_tpc_lean(true);
         PB b(*cb.lm_logits);
@@ -1416,21 +1721,23 @@ Muse15Direct::CachedBucket& Muse15Direct::get_bucket(
         } else {
             b.mme(tmpl(tp + "lmhead_bf16"), x_bf16_.address(), mv_.lm_head, logits_buf_.address(), -1, s_lm);
         }
-        DirectTpcTensor lts[] = {
-            dt(logits_buf_.address(), DType::F32, {V, Tb}),
-            dt(use_f8_lm ? lm_f8_s_ : mv_.final_norm, DType::F32, {V}),
-            dt(x_sc_.address(),       DType::F32, {64, Tb}),
-            dt(part_val_.address(),   DType::F32, {64, 24, Tb}),
-            dt(part_idx_.address(),   DType::I32, {64, 24, Tb}),
-            dt(part_meta_.address(),  DType::F32, {64, 6, Tb}),
-            dt(out_val_.address(),    DType::F32, {64, Tb}),
-            dt(out_argmax_.address(), DType::I32, {64, Tb}),
-        };
-        uint32_t sr2[] = {2u, 1u, use_f8_lm ? 1u : 0u, mv_.cfg.final_logit_softcapping > 0.0f ? 1u : 0u, mdc_b, cap_b};
-        b.tpc(isa_lm, lts, sr2, {24u, 1, 1, 1, 1}, 0, 24u, s_lm, -1);
+        if (use_f8_lm || mv_.cfg.final_logit_softcapping > 0.0f) {
+            DirectTpcTensor lts[] = {
+                dt(logits_buf_.address(), DType::F32, {V, Tb}),
+                dt(use_f8_lm ? lm_f8_s_ : mv_.final_norm, DType::F32, {V}),
+                dt(x_sc_.address(),       DType::F32, {64, Tb}),
+                dt(part_val_.address(),   DType::F32, {64, 24, Tb}),
+                dt(part_idx_.address(),   DType::I32, {64, 24, Tb}),
+                dt(part_meta_.address(),  DType::F32, {64, 6, Tb}),
+                dt(out_val_.address(),    DType::F32, {64, Tb}),
+                dt(out_argmax_.address(), DType::I32, {64, Tb}),
+            };
+            uint32_t sr2[] = {2u, 1u, use_f8_lm ? 1u : 0u, mv_.cfg.final_logit_softcapping > 0.0f ? 1u : 0u, mdc_b, cap_b};
+            b.tpc(isa_lm, lts, sr2, {24u, 1, 1, 1, 1}, 0, 24u, s_lm, -1);
+        }
         cb.lm_logits->prepare();
     }
-    if (mv_.cfg.final_logit_softcapping > 0.0f || use_f8_lm) {
+    if (Tb == 1u || Tb == 4u || Tb == 8u || Tb == 16u) {
         cb.lm_topk = std::make_unique<DirectPlan>(*rt_);
         if (tpc_lean) cb.lm_topk->set_tpc_lean(true);
         PB b(*cb.lm_topk);
@@ -1472,10 +1779,27 @@ Muse15Direct::CachedPrefill& Muse15Direct::get_prefill(
         for (size_t i = 0; ok && i < mv_.cfg.layers; ++i) {
             ok = (cp.k_addrs[i] == k_caches[i] && cp.v_addrs[i] == v_caches[i]);
         }
-        if (ok) return cp;
+        if (ok) {
+            auto lit = std::find(prefill_lru_.begin(), prefill_lru_.end(), Tb);
+            if (lit != prefill_lru_.end()) prefill_lru_.erase(lit);
+            prefill_lru_.push_back(Tb);
+            return cp;
+        }
         prefill_cache_.erase(it);
+        auto lit = std::find(prefill_lru_.begin(), prefill_lru_.end(), Tb);
+        if (lit != prefill_lru_.end()) prefill_lru_.erase(lit);
     }
-    prefill_cache_.clear();  // keep at most 1 prefill Tb resident inside the shared 128 MiB SCAL code pool
+    // Bounded LRU: keep all hot prefill buckets ({32, 64, 512, 1024, 2048}) resident in the
+    // shared 256 MiB SCAL hbm_shared pool without evicting earlier warm buckets.
+    while (prefill_cache_.size() >= prefill_cache_max_ && !prefill_lru_.empty()) {
+        const uint32_t victim = prefill_lru_.front();
+        prefill_lru_.erase(prefill_lru_.begin());
+        prefill_cache_.erase(victim);
+    }
+    while (prefill_cache_.size() >= prefill_cache_max_ && !prefill_cache_.empty()) {
+        prefill_cache_.erase(prefill_cache_.begin());
+    }
+    maybe_evict_prefills(Tb, 80ull << 20);
     auto ucp = std::make_unique<CachedPrefill>();
     auto& cp = *ucp;
     cp.Tb = Tb;
@@ -1628,7 +1952,7 @@ Muse15Direct::CachedPrefill& Muse15Direct::get_prefill(
 
             const int s_sw1 = b.sob();
             const bool gu_b16 = use_gu_bf16_sc_ && lv.gu.s_bf16 != 0;
-            if (gu_b16 && Tb >= 48u && F == 19968u && isa_.count("m15_swiglu_2tok_gaudi2")) {
+            if (!prefill_swiglu_exact_ && gu_b16 && Tb >= 48u && F == 19968u && isa_.count("m15_swiglu_2tok_gaudi2")) {
                 DirectTpcTensor swts[] = {
                     dt(raw_buf_.address(),  DType::BF16, {2 * F, Tb}),
                     dt(x_sc_.address(),     DType::F32,  {64, Tb}),
@@ -1705,6 +2029,7 @@ Muse15Direct::CachedPrefill& Muse15Direct::get_prefill(
     }
 
     auto [ins, _] = prefill_cache_.emplace(Tb, std::move(ucp));
+    prefill_lru_.push_back(Tb);
     return *ins->second;
 }
 
@@ -1748,6 +2073,7 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                                        int32_t* argmax_all_out, bool all_rows_logits, Topk256Row* topk_out) {
     const uint32_t T = uint32_t(tokens.size());
     if (T == 0) return -1;
+    zero_new_target_kv(global_cap, pos0, k_caches, v_caches);
     static const uint32_t kMaxChunk = [](){
         const char* e = std::getenv("G2E_M15_PF_CHUNK");
         const uint32_t v = e ? uint32_t(std::atoi(e)) : 2048u;
@@ -1780,11 +2106,13 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
     ensure_scratch(Tb);
     const auto t0 = std::chrono::steady_clock::now();
 
-    // Pack IDs, pos0, and exact FP64-derived RoPE cos/sin into ONE contiguous H2D buffer
+    // Pack IDs, pos0, optional multimodal ext_row_map, and exact FP64-derived RoPE cos/sin into ONE contiguous H2D buffer
     int32_t* ids_p = reinterpret_cast<int32_t*>(h2d_pack_.data() + ctrl_ids_off_);
     for (uint32_t i = 0; i < T; ++i) ids_p[i] = tokens[i];
     for (uint32_t i = T; i < Tb; ++i) ids_p[i] = mv_.cfg.pad_token_id;
     *reinterpret_cast<int32_t*>(h2d_pack_.data() + ctrl_pos_off_) = int32_t(pos0);
+    uint64_t mm_ext_addr = 0;
+    const bool has_mm = prepare_mm_embed(pos0, T, Tb, mm_ext_addr);
     fill_rope_host(pos0, Tb, reinterpret_cast<float*>(h2d_pack_.data() + ctrl_cs_off_));
     const size_t pack_bytes = size_t(ctrl_cs_off_) + size_t(Tb) * 256ull * 4ull;
 
@@ -1793,18 +2121,20 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
     const uint32_t V = mv_.cfg.vocab;
     const uint64_t ctrl_ids_addr = ctrl_pack_.address() + ctrl_ids_off_;
     const uint64_t ctrl_pos_addr = ctrl_pack_.address() + ctrl_pos_off_;
+    const uint64_t ctrl_ext_map_addr = ctrl_pack_.address() + ctrl_ext_map_off_;
     const uint64_t ctrl_cs_addr  = ctrl_pack_.address() + ctrl_cs_off_;
 
     // Fast persistent-plan path for decode & verify-16 (Tb <= 16): ZERO rebuilds, ONE run_chain_io!
-    static const bool m15_step = std::getenv("G2E_M15_STEP") && std::atoi(std::getenv("G2E_M15_STEP")) != 0;
+    const bool m15_step = force_step_path_;
     if (Tb <= 16u && !m15_step) {
+        static const bool tpc_lean = std::getenv("G2E_M15_TPC_LEAN") && std::atoi(std::getenv("G2E_M15_TPC_LEAN")) != 0;
         CachedBucket& cb = get_bucket(Tb, k_caches, v_caches, global_cap);
         const uint32_t nL = mv_.cfg.layers;
         const bool is_final_base = true;
         (void)is_final_base;
         std::vector<DirectPlan*> chain;
         chain.reserve(2u + nL * 4u);
-        chain.push_back(cb.emb.get());
+        chain.push_back(has_mm ? ensure_emb_mm(cb.emb_mm, Tb, tpc_lean, mm_ext_addr) : cb.emb.get());
 
         static constexpr uint32_t kSTiles[5] = {128u, 256u, 512u, 1024u, 2048u};
         static const bool no_sbkt = std::getenv("G2E_M15_NO_SBKT") && std::atoi(std::getenv("G2E_M15_NO_SBKT")) != 0;
@@ -1814,13 +2144,14 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                 if (end_p <= kSTiles[k]) { s_bkt = k; break; }
             }
         }
-        const uint32_t tile_step = (Tb == 16u && (global_cap % kTile4K) == 0u) ? kTile4K : kTileK;
+        const uint32_t tile_step = ((global_cap % kTile4K) == 0u) ? kTile4K : kTileK;
         const uint32_t ng = (pos0 + Tb + tile_step - 1u) / tile_step;
         const uint32_t n_unm = pos0 / tile_step;
         constexpr uint32_t kFullGrp = 8u;  // even; 17 SOBs << 120; O(1) pooled plans across ANY context length (262K/1M+)!
         const uint32_t nfull = n_unm / kFullGrp;
         const uint32_t tail_tb = nfull * kFullGrp;
         const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+        const bool use_f8_lm = (lm_f8_q_ != 0 && lm_f8_s_ != 0 && (Tb == 1u || Tb == 4u || Tb == 8u || Tb == 16u));
         const uint64_t glob_head_bytes = uint64_t(global_cap) * 128ull * eb;
         bool h2d_sent = false;
         auto flush_chain = [&]() {
@@ -1839,6 +2170,8 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
             if (use_loc3_merge_ && Tb == 16u && end_p > kLocalRingCap && L + 2u < nL &&
                 lv.is_sliding && mv_.layers[L + 1u].is_sliding && mv_.layers[L + 2u].is_sliding) {
                 if (!cb.loc3_wrp[L]) {
+                    maybe_evict_prefills(2048u, 92ull << 20);
+                    maybe_evict_prefills(0u, 106ull << 20);
                     cb.loc3_wrp[L] = build_loc3_wrp_plan(Tb, L, k_caches, v_caches, global_cap);
                 }
                 for (uint32_t j = 0; j < 3u; ++j) {
@@ -1850,7 +2183,8 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                         const uint32_t f2 = (use_fp8_proj_ ? 1u : 0u) |
                                             (taps_dst ? ((1u << 1) | (uint32_t(tap_idx & 7) << 8)) : 0u) |
                                             (is_final ? 0u : (1u << 2)) |
-                                            (is_final ? (1u << 3) : (use_fp8_proj_ ? (1u << 4) : (1u << 3)));
+                                            (is_final ? (use_f8_lm ? (1u << 4) : (1u << 3))
+                                                      : (use_fp8_proj_ ? (1u << 4) : (1u << 3)));
                         cb.loc3_wrp[L]->patch_addr(int(10u + j * 2u), taps_dst ? taps_dst : dummy_taps_.address());
                         cb.loc3_wrp[L]->patch_srf(int(11u + j * 2u), f2);
                     }
@@ -1863,24 +2197,37 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
             if (lv.is_sliding) {
                 if (n_local_tiles == 1u) {
                     if (!cb.loc_attn_s[s_bkt][L]) {
+                        maybe_evict_prefills(2048u, 92ull << 20);
+                        maybe_evict_prefills(0u, 106ull << 20);
                         cb.loc_attn_s[s_bkt][L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kSTiles[s_bkt], kTileK);
                     }
                     chain.push_back(cb.loc_attn_s[s_bkt][L].get());
-                } else if (Tb != 16u || end_p <= kLocalRingCap) {
+                } else if (end_p <= kLocalRingCap) {
+                    if (!cb.loc_attn_4k[L]) {
+                        maybe_evict_prefills(2048u, 92ull << 20);
+                        maybe_evict_prefills(0u, 106ull << 20);
+                        cb.loc_attn_4k[L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kTile4K, kTile4K);
+                    }
                     chain.push_back(cb.loc_attn_4k[L].get());
                 } else {
                     if (!cb.loc_attn_4k_wrp[L]) {
+                        maybe_evict_prefills(2048u, 92ull << 20);
+                        maybe_evict_prefills(0u, 106ull << 20);
                         cb.loc_attn_4k_wrp[L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kTile4K, kTile4K, true, 0u);
                     }
                     chain.push_back(cb.loc_attn_4k_wrp[L].get());
                 }
             } else if (end_p <= kTileK) {
                 if (!cb.glob_1t[s_bkt][L]) {
+                    maybe_evict_prefills(2048u, 92ull << 20);
+                    maybe_evict_prefills(0u, 106ull << 20);
                     cb.glob_1t[s_bkt][L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kSTiles[s_bkt], kTileK);
                 }
                 chain.push_back(cb.glob_1t[s_bkt][L].get());
             } else if (ng == 1u) {
                 if (!cb.glob_tail[L] || cb.glob_tail_ng[L] != 1u || cb.glob_tail_unm[L] != 0u) {
+                    maybe_evict_prefills(2048u, 92ull << 20);
+                    maybe_evict_prefills(0u, 106ull << 20);
                     cb.glob_tail[L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, tile_step, tile_step, false, 0u);
                     cb.glob_tail_ng[L] = 1u;
                     cb.glob_tail_unm[L] = 0u;
@@ -1889,7 +2236,7 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
             } else {
                 for (uint32_t g = 0; g < nfull; ++g) {
                     const uint32_t pidx = (g == 0u) ? 0u : 1u;
-                    const size_t max_pool = (pidx == 0u) ? 13u : 16u;
+                    const size_t max_pool = (Tb == 16u) ? 13u : 4u;
                     auto& pool = cb.glob_unm_pool[pidx];
                     DirectPlan* gp = nullptr;
                     for (auto& up : pool) {
@@ -1904,6 +2251,8 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                             flush_chain();
                             gp = pool[0].get();
                         } else {
+                            maybe_evict_prefills(2048u, 92ull << 20);
+                            maybe_evict_prefills(0u, 106ull << 20);
                             const uint32_t tb_tmpl = (pidx == 0u) ? 0u : kFullGrp;
                             auto np = build_attn_group(Tb, L, tb_tmpl, tb_tmpl + kFullGrp, tb_tmpl + kFullGrp + 2u,
                                                        k_caches, v_caches, global_cap, tile_step, tile_step,
@@ -1924,6 +2273,8 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                     chain.push_back(gp);
                 }
                 if (!cb.glob_tail[L] || cb.glob_tail_ng[L] != ng || cb.glob_tail_unm[L] != n_unm) {
+                    maybe_evict_prefills(2048u, 92ull << 20);
+                    maybe_evict_prefills(0u, 106ull << 20);
                     cb.glob_tail[L] = build_attn_group(Tb, L, tail_tb, ng, ng, k_caches, v_caches, global_cap, tile_step, tile_step, false, n_unm);
                     cb.glob_tail_ng[L] = ng;
                     cb.glob_tail_unm[L] = n_unm;
@@ -1940,7 +2291,8 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                 const uint32_t f2 = (use_fp8_proj_ ? 1u : 0u) |
                                     (taps_dst ? ((1u << 1) | (uint32_t(tap_idx & 7) << 8)) : 0u) |
                                     (is_final ? 0u : (1u << 2)) |
-                                    (is_final ? (1u << 3) : (use_fp8_proj_ ? (1u << 4) : (1u << 3)));
+                                    (is_final ? (use_f8_lm ? (1u << 4) : (1u << 3))
+                                              : (use_fp8_proj_ ? (1u << 4) : (1u << 3)));
                 cb.ffn[L]->patch_addr(1, taps_dst ? taps_dst : dummy_taps_.address());
                 cb.ffn[L]->patch_srf(2, f2);
             }
@@ -1953,7 +2305,7 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                 if (!cb.lm_topk) throw std::runtime_error("muse15_direct: lm_topk plan not initialized");
                 chain.push_back(cb.lm_topk.get());
             } else if (want_argmax && !want_logits) chain.push_back(cb.lm_argmax.get());
-            else if (mv_.cfg.final_logit_softcapping > 0.0f && cb.lm_logits) chain.push_back(cb.lm_logits.get());
+            else if (cb.lm_logits) chain.push_back(cb.lm_logits.get());
         }
 
         if (do_lm && topk_out != nullptr) {
@@ -2101,7 +2453,7 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
 
         // Pre-upload + emb + L0.qkv (+ optional L0 gather)
         std::vector<DirectPlan*> pre;
-        pre.push_back(cp.emb.get());
+        pre.push_back(has_mm ? ensure_emb_mm(cp.emb_mm, Tb, false, mm_ext_addr) : cp.emb.get());
         pre.push_back(cp.qkv[0].get());
         const bool l0_wrap = mv_.layers[0].is_sliding && (pos0 > 0u);
         if (l0_wrap) pre.push_back(get_gather(0u, (pos0 - (mv_.cfg.sliding_window - 1u)) & (kLocalRingCap - 1u)));
@@ -2217,7 +2569,7 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
 
         std::vector<DirectPlan*> chain;
         chain.reserve(1u + nL * 4u);
-        chain.push_back(cp.emb.get());
+        chain.push_back(has_mm ? ensure_emb_mm(cp.emb_mm, Tb, false, mm_ext_addr) : cp.emb.get());
         bool h2d_sent = false;
         auto flush_chain_io = [&]() {
             if (chain.empty()) return;
@@ -2240,6 +2592,7 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                 const bool is_wrp = (loc_st == kTile4K) && (end_p > kLocalRingCap);
                 auto& lvec = is_wrp ? cp.loc_attn_wrp : cp.loc_attn;
                 if (!lvec[L]) {
+                    maybe_evict_prefills(Tb, 92ull << 20);
                     lvec[L] = build_loc_prefill_plan(Tb, QT, loc_st, L, k_caches, v_caches, is_wrp);
                 }
                 lvec[L]->patch_srf(2, end_p);
@@ -2283,6 +2636,7 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                                 gp = pool.empty() ? nullptr : pool[0].plan.get();
                             }
                             if (!gp) {
+                                maybe_evict_prefills(Tb, 92ull << 20);
                                 GlobReusePlan np;
                                 np.plan = build_glob_reuse_plan(QT, g_st, nt, ti_gt_0, is_end, cap, lv.is_sliding, unm_mask);
                                 np.nt = nt;
@@ -2336,6 +2690,7 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
     }
 
     // Dynamic path (prefill Tb > 16 or G2E_M15_STEP=1)
+    ++step_path_calls_;
     rt_->pdma_h2d_sync(h2d_pack_.data(), ctrl_pack_.address(), pack_bytes);
 
     const uint32_t H = mv_.cfg.hidden;
@@ -2343,6 +2698,9 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
     const uint32_t Q = mv_.cfg.q_dim();
     const uint32_t QKVG = mv_.cfg.qkvg_dim();
     const uint32_t M = Tb * mv_.cfg.g_ratio();
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    const std::string suf = fp8_kv_ ? "_f8bf" : "";
+    const bool use_f8_lm = (lm_f8_q_ != 0 && lm_f8_s_ != 0 && (Tb == 1u || Tb == 4u || Tb == 8u || Tb == 16u));
     const std::string tp = m15_t_prefix(Tb);
     const uint32_t qt_env = std::getenv("G2E_M15_QT") ? uint32_t(std::atoi(std::getenv("G2E_M15_QT"))) : 0u;
     const uint32_t QT = (qt_env == 16u || qt_env == 32u || qt_env == 64u)
@@ -2352,15 +2710,15 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
 
     const uint32_t rms_eps_b = f32_bits(mv_.cfg.rms_norm_eps);
     const uint32_t post_eps_b = f32_bits(mv_.cfg.post_norm_eps);
-    const uint32_t q_scale_b = f32_bits(mv_.cfg.q_attn_scale());
+    const uint32_t q_scale_b = f32_bits(mv_.cfg.q_attn_scale() * (fp8_kv_ ? 32.0f : 1.0f));
     const uint32_t mdc_b = f32_bits(mv_.cfg.mult_div_cap());
     const uint32_t cap_b = f32_bits(mv_.cfg.final_logit_softcapping);
 
     const uint64_t isa_emb  = isa_.at("m15_embed_norm_q8_gaudi2");
     const uint64_t isa_pan  = isa_.at("m15_post_add_norm_q8_gaudi2");
     const uint64_t isa_qkv  = isa_.at("m15_qkv_prep_commit_gaudi2");
-    const uint64_t isa_sm   = isa_.at("m15_attn_sm_tile_gaudi2");
-    const uint64_t isa_acc  = isa_.at("m15_attn_acc_gate_q8_gaudi2");
+    const uint64_t isa_sm   = isa_.at(fp8_kv_ ? "m15_attn_sm_tile_f8_gaudi2" : "m15_attn_sm_tile_gaudi2");
+    const uint64_t isa_acc  = isa_.at(fp8_kv_ ? "m15_attn_acc_gate_f8_gaudi2" : "m15_attn_acc_gate_q8_gaudi2");
     const uint64_t isa_swi  = isa_.at("m15_swiglu_q8_gaudi2");
     const uint64_t isa_lm   = isa_.at("m15_lm_softcap_topk_gaudi2");
 
@@ -2373,20 +2731,35 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
         return *p;
     };
 
-    // 0. Embedding + weightless RMSNorm + L0.in_norm + FP8 quant
+    // 0. Embedding + weightless RMSNorm (+ optional multimodal span overwrite) + L0.in_norm + FP8 quant
     {
         PB b(new_plan());
-        DirectTpcTensor ts[] = {
-            dt(ctrl_ids_addr, DType::I32,  {Tb}),
-            dt(mv_.embed,           DType::BF16, {H, V}),
-            dt(mv_.layers[0].in_norm, DType::BF16, {H}),
-            dt(h_buf_.address(),    DType::BF16, {H, Tb}),
-            dt(x_bf16_.address(),   DType::BF16, {H, Tb}),
-            dt(x_f8_.address(),     DType::F8,   {H, Tb}),
-            dt(x_sc_.address(),     DType::F32,  {64, Tb}),
-        };
         uint32_t srfs[] = {rms_eps_b, use_fp8_proj_ ? 1u : 2u};
-        b.tpc(isa_emb, ts, srfs, {Tb, 1, 1, 1, 1}, 0, std::min<uint32_t>(Tb, 24u), -1, -1);
+        if (has_mm) {
+            DirectTpcTensor ts[] = {
+                dt(ctrl_ids_addr,         DType::I32,  {Tb}),
+                dt(mv_.embed,             DType::BF16, {H, V}),
+                dt(mv_.layers[0].in_norm, DType::BF16, {H}),
+                dt(mm_ext_addr,           DType::BF16, {H, 262144u}),
+                dt(ctrl_ext_map_addr,     DType::I32,  {Tb}),
+                dt(h_buf_.address(),      DType::BF16, {H, Tb}),
+                dt(x_bf16_.address(),     DType::BF16, {H, Tb}),
+                dt(x_f8_.address(),       DType::F8,   {H, Tb}),
+                dt(x_sc_.address(),       DType::F32,  {64, Tb}),
+            };
+            b.tpc(isa_.at("m15_embed_norm_q8_mm_gaudi2"), ts, srfs, {Tb, 1, 1, 1, 1}, 0, std::min<uint32_t>(Tb, 24u), -1, -1);
+        } else {
+            DirectTpcTensor ts[] = {
+                dt(ctrl_ids_addr,         DType::I32,  {Tb}),
+                dt(mv_.embed,             DType::BF16, {H, V}),
+                dt(mv_.layers[0].in_norm, DType::BF16, {H}),
+                dt(h_buf_.address(),      DType::BF16, {H, Tb}),
+                dt(x_bf16_.address(),     DType::BF16, {H, Tb}),
+                dt(x_f8_.address(),       DType::F8,   {H, Tb}),
+                dt(x_sc_.address(),       DType::F32,  {64, Tb}),
+            };
+            b.tpc(isa_emb, ts, srfs, {Tb, 1, 1, 1, 1}, 0, std::min<uint32_t>(Tb, 24u), -1, -1);
+        }
     }
 
     for (uint32_t L = 0; L < mv_.cfg.layers; ++L) {
@@ -2407,7 +2780,8 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
             const uint32_t flags = (use_fp8_proj_ ? 1u : 0u) |
                                    (lv.use_rope ? 2u : 0u) |
                                    (lv.is_sliding ? 4u : 0u) |
-                                   (lv.kv_bf16 ? 8u : 0u);
+                                   (lv.kv_bf16 ? 8u : 0u) |
+                                   (fp8_kv_ ? 16u : 0u);
             DirectTpcTensor qts[] = {
                 dt(raw_buf_.address(),    DType::BF16, {qk_n, Tb}),
                 dt(kv_bf16_buf_.address(),DType::BF16, {512, Tb}),
@@ -2415,23 +2789,23 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                 dt(lv.qkvg.s_int,         DType::F32,  {qk_n}),
                 dt(ctrl_cs_addr,          DType::F32,  {64, 4, Tb}),
                 dt(ctrl_pos_addr,         DType::I32,  {1}),
-                dt(q_buf_.address(),      DType::BF16, {128, M, 2}),
+                dt(q_buf_.address(),      fp8_kv_ ? DType::F8 : DType::BF16, {128, M, 2}),
                 dt(g_sig_.address(),      DType::BF16, {Q, Tb}),
-                dt(k_caches[L],           DType::BF16, {128, cap, 2}),
-                dt(v_caches[L],           DType::BF16, {128, cap, 2}),
+                dt(k_caches[L],           fp8_kv_ ? DType::F8 : DType::BF16, {128, cap, 2}),
+                dt(v_caches[L],           fp8_kv_ ? DType::F8 : DType::BF16, {128, cap, 2}),
             };
             uint32_t qsrfs[] = {rms_eps_b, q_scale_b, pos0, flags};
             b.tpc(isa_qkv, qts, qsrfs, {32u, Tb, 1, 1, 1}, (Tb >= 8u) ? 1u : 0u, std::min<uint32_t>((Tb >= 8u) ? Tb : 32u, 24u), s_qkv, -1);
         }
 
         // 2. Tiled online-softmax attention (S_tile = 2048, QT <= 64; batches up to 4 tiles per DirectPlan!)
-        const uint64_t kv_head_bytes = uint64_t(cap) * 128ull * 2ull;
-        const uint64_t q_head_stride = uint64_t(M) * 128ull * 2ull;
+        const uint64_t kv_head_bytes = uint64_t(cap) * 128ull * eb;
+        const uint64_t q_head_stride = uint64_t(M) * 128ull * eb;
         const uint32_t Mq = QT * mv_.cfg.g_ratio();
         for (uint32_t q0 = 0; q0 < Tb; q0 += QT) {
             const uint32_t pos_q = pos0 + q0;
             const uint32_t n_tiles_q = lv.is_sliding ? n_local_tiles : ((pos_q + QT + kTileK - 1u) / kTileK);
-            const uint64_t q0_addr = q_buf_.address() + uint64_t(q0) * mv_.cfg.g_ratio() * 128ull * 2ull;
+            const uint64_t q0_addr = q_buf_.address() + uint64_t(q0) * mv_.cfg.g_ratio() * 128ull * eb;
             const uint64_t q1_addr = q0_addr + q_head_stride;
             const uint64_t g_addr  = g_sig_.address() + uint64_t(q0) * Q * 2ull;
             const uint64_t of_addr = o_f8_.address() + uint64_t(q0) * Q;
@@ -2452,19 +2826,19 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                     }
                     const int mi_i = int(ti & 1u);
                     const int mo_i = int((ti + 1u) & 1u);
-                    const uint64_t k0 = k_caches[L] + uint64_t(k_base) * 128ull * 2ull;
+                    const uint64_t k0 = k_caches[L] + uint64_t(k_base) * 128ull * eb;
                     const uint64_t k1 = k0 + kv_head_bytes;
-                    const uint64_t v0 = v_caches[L] + uint64_t(k_base) * 128ull * 2ull;
+                    const uint64_t v0 = v_caches[L] + uint64_t(k_base) * 128ull * eb;
                     const uint64_t v1 = v0 + kv_head_bytes;
                     const uint64_t sc0 = scores_buf_[0].address();
                     const uint64_t sc1 = sc0 + uint64_t(Mq) * S_tile * 2ull;
                     const uint64_t pr0 = probs_buf_[0].address();
-                    const uint64_t pr1 = pr0 + uint64_t(Mq) * S_tile * 2ull;
+                    const uint64_t pr1 = pr0 + uint64_t(Mq) * S_tile * eb;
 
                     // Dual-MME parallel GQA 16:1 attention: engine 0 = KV head 0, engine 1 = KV head 1 (works for ANY cap up to 1M!)
                     const int s_qk = b.sob();
-                    const MmeTemplate& t_qk = tmpl(ap + "qk_" + std::to_string(S_tile));
-                    const MmeTemplate& t_pv = tmpl(ap + "pv_" + std::to_string(S_tile));
+                    const MmeTemplate& t_qk = tmpl(ap + "qk_" + std::to_string(S_tile) + suf);
+                    const MmeTemplate& t_pv = tmpl(ap + "pv_" + std::to_string(S_tile) + suf);
                     b.mme_heads(t_qk, q0_addr, k0, sc0, q1_addr, k1, sc1, prev_done, s_qk);
 
                     const int s_sm = b.sob();
@@ -2473,37 +2847,64 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                         dt(ctrl_pos_addr,            DType::I32,  {1}),
                         dt(m_buf_[mi_i].address(),   DType::F32,  {64, Mq, 2}),
                         dt(l_buf_[mi_i].address(),   DType::F32,  {64, Mq, 2}),
-                        dt(probs_buf_[0].address(),  DType::BF16, {S_tile, Mq, 2}),
+                        dt(probs_buf_[0].address(),  fp8_kv_ ? DType::F8 : DType::BF16, {S_tile, Mq, 2}),
                         dt(m_buf_[mo_i].address(),   DType::F32,  {64, Mq, 2}),
                         dt(l_buf_[mo_i].address(),   DType::F32,  {64, Mq, 2}),
                         dt(alpha_buf_[0].address(),  DType::F32,  {64, Mq, 2}),
                     };
-                    uint32_t ssrfs[] = {
-                        k_base, ti, is_last ? 1u : 0u,
-                        lv.is_sliding ? mv_.cfg.sliding_window : 0u,
-                        cap, lv.is_sliding ? 1u : 0u, pos_q, end_p
-                    };
-                    b.tpc(isa_sm, sts, ssrfs, {Mq, 2, 1, 1, 1}, 0, std::min<uint32_t>(Mq, 24u), s_qk, s_sm);
+                    if (fp8_kv_) {
+                        uint32_t ssrfs[] = {
+                            k_base, ti, is_last ? 1u : 0u,
+                            lv.is_sliding ? mv_.cfg.sliding_window : 0u,
+                            cap, lv.is_sliding ? 1u : 0u, pos_q, end_p,
+                            f32_bits(1.0f / 512.0f), f32_bits(0.25f)
+                        };
+                        b.tpc(isa_sm, sts, ssrfs, {Mq, 2, 1, 1, 1}, 0, std::min<uint32_t>(Mq, 24u), s_qk, s_sm);
+                    } else {
+                        uint32_t ssrfs[] = {
+                            k_base, ti, is_last ? 1u : 0u,
+                            lv.is_sliding ? mv_.cfg.sliding_window : 0u,
+                            cap, lv.is_sliding ? 1u : 0u, pos_q, end_p
+                        };
+                        b.tpc(isa_sm, sts, ssrfs, {Mq, 2, 1, 1, 1}, 0, std::min<uint32_t>(Mq, 24u), s_qk, s_sm);
+                    }
 
                     const int s_pv = b.sob();
-                    const uint64_t pv1 = sc0 + uint64_t(Mq) * 128ull * 2ull;
-                    b.mme_heads(t_pv, pr0, v0, sc0, pr1, v1, pv1, s_sm, s_pv);
+                    const uint64_t pv0 = pv_buf_[0].address();
+                    const uint64_t pv1 = pv0 + uint64_t(Mq) * 128ull * 2ull;
+                    b.mme_heads(t_pv, pr0, v0, pv0, pr1, v1, pv1, s_sm, s_pv);
 
                     const int s_acc = (ti + 1u == te) ? -1 : b.sob();
-                    DirectTpcTensor ats[] = {
-                        dt(scores_buf_[0].address(), DType::BF16, {128, Mq, 2}),
-                        dt(alpha_buf_[0].address(),  DType::F32,  {64, Mq, 2}),
-                        dt(l_buf_[mo_i].address(),   DType::F32,  {64, Mq, 2}),
-                        dt(o_acc_.address(),         DType::F32,  {128, Mq, 2}),
-                        dt(g_addr,                   DType::BF16, {Q, QT}),
-                        dt(of_addr,                  DType::F8,   {Q, QT}),
-                        dt(os_addr,                  DType::F32,  {64, QT}),
-                    };
                     uint32_t asrfs[] = {ti, is_last ? 1u : 0u};
-                    if (is_last) {
-                        b.tpc(isa_acc, ats, asrfs, {QT, 1, 1, 1, 1}, 0, std::min<uint32_t>(QT, 24u), s_pv, s_acc);
+                    if (fp8_kv_) {
+                        DirectTpcTensor ats[] = {
+                            dt(pv_buf_[0].address(),     DType::BF16, {128, Mq, 2}),
+                            dt(alpha_buf_[0].address(),  DType::F32,  {64, Mq, 2}),
+                            dt(o_acc_.address(),         DType::F32,  {128, Mq, 2}),
+                            dt(g_addr,                   DType::BF16, {Q, QT}),
+                            dt(of_addr,                  DType::F8,   {Q, QT}),
+                            dt(os_addr,                  DType::F32,  {64, QT}),
+                        };
+                        if (is_last) {
+                            b.tpc(isa_acc, ats, asrfs, {QT, 1, 1, 1, 1}, 0, std::min<uint32_t>(QT, 24u), s_pv, s_acc);
+                        } else {
+                            b.tpc(isa_acc, ats, asrfs, {Mq, 2, 1, 1, 1}, 0, std::min<uint32_t>(Mq, 24u), s_pv, s_acc);
+                        }
                     } else {
-                        b.tpc(isa_acc, ats, asrfs, {Mq, 2, 1, 1, 1}, 0, std::min<uint32_t>(Mq, 24u), s_pv, s_acc);
+                        DirectTpcTensor ats[] = {
+                            dt(pv_buf_[0].address(),     DType::BF16, {128, Mq, 2}),
+                            dt(alpha_buf_[0].address(),  DType::F32,  {64, Mq, 2}),
+                            dt(l_buf_[mo_i].address(),   DType::F32,  {64, Mq, 2}),
+                            dt(o_acc_.address(),         DType::F32,  {128, Mq, 2}),
+                            dt(g_addr,                   DType::BF16, {Q, QT}),
+                            dt(of_addr,                  DType::F8,   {Q, QT}),
+                            dt(os_addr,                  DType::F32,  {64, QT}),
+                        };
+                        if (is_last) {
+                            b.tpc(isa_acc, ats, asrfs, {QT, 1, 1, 1, 1}, 0, std::min<uint32_t>(QT, 24u), s_pv, s_acc);
+                        } else {
+                            b.tpc(isa_acc, ats, asrfs, {Mq, 2, 1, 1, 1}, 0, std::min<uint32_t>(Mq, 24u), s_pv, s_acc);
+                        }
                     }
                     prev_done = s_acc;
                 }
@@ -2553,19 +2954,10 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                 b.tpc(isa_swi, swts, sw2, {Tb, 1, 1, 1, 1}, 0, std::min<uint32_t>(Tb, 24u), s_gu, s_sw1);
             } else {
                 const int s_sw0 = b.sob();
-                uint32_t sw0[] = {0u, use_fp8_proj_ ? 1u : 0u};
-                DirectTpcTensor swts0[] = {
-                    dt(raw_buf_.address(),  DType::BF16, {2 * F, Tb}),
-                    dt(x_sc_.address(),     DType::F32,  {64, Tb}),
-                    dt(lv.gu.s_int,         DType::F32,  {2 * F}),
-                    dt(y_bf16_.address(),   DType::BF16, {F, Tb}),
-                    dt(cmax_buf_.address(), DType::F32,  {64, 24, Tb}),
-                    dt(y_f8_.address(),     DType::F8,   {F, Tb}),
-                    dt(y_sc_.address(),     DType::F32,  {64, Tb}),
-                };
-                b.tpc(isa_swi, swts0, sw0, {24u, Tb, 1, 1, 1}, 0, 24u, s_gu, s_sw0);
-                uint32_t sw1[] = {1u, use_fp8_proj_ ? 1u : 0u};
-                b.tpc(isa_swi, swts0, sw1, {24u, Tb, 1, 1, 1}, 0, 24u, s_sw0, s_sw1);
+                uint32_t sw0[] = {0u, use_fp8_proj_ ? (gu_b16 ? 2u : 1u) : 0u};
+                b.tpc(isa_swi, swts, sw0, {24u, Tb, 1, 1, 1}, 0, 24u, s_gu, s_sw0);
+                uint32_t sw1[] = {1u, use_fp8_proj_ ? (gu_b16 ? 2u : 1u) : 0u};
+                b.tpc(isa_swi, swts, sw1, {24u, Tb, 1, 1, 1}, 0, 24u, s_sw0, s_sw1);
             }
 
             const int s_dn = b.sob();
@@ -2583,7 +2975,8 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
             const uint32_t f2 = (use_fp8_proj_ ? 1u : 0u) |
                                 (tap_idx >= 0 ? ((1u << 1) | (uint32_t(tap_idx & 7) << 8)) : 0u) |
                                 (is_final ? 0u : (1u << 2)) |
-                                (is_final ? (1u << 3) : (use_fp8_proj_ ? (1u << 4) : (1u << 3)));
+                                (is_final ? (use_f8_lm ? (1u << 4) : (1u << 3))
+                                          : (use_fp8_proj_ ? (1u << 4) : (1u << 3)));
             DirectTpcTensor p2ts[] = {
                 dt(h_buf_.address(),   DType::BF16, {H, Tb}),
                 dt(raw_buf_.address(), DType::BF16, {H, Tb}),
@@ -2602,40 +2995,36 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
         }
     }
 
-    // 4. LM Head (BF16 exact) + Softcap + Argmax (when requested and Tb <= 16)
+    // 4. LM Head (FP8 fast or BF16 exact) + Softcap + Argmax (when requested and Tb <= 16)
     const bool do_lm = (want_logits || want_argmax) && (Tb <= 16u);
     if (do_lm) {
         PB b(new_plan());
         const int s_lm = b.sob();
-        b.mme(tmpl(tp + "lmhead_bf16"), x_bf16_.address(), mv_.lm_head, logits_buf_.address(), -1, s_lm);
+        if (use_f8_lm) {
+            b.mme(tmpl(tp + "lmhead_f8"), x_f8_.address(), lm_f8_q_, logits_buf_.address(), -1, s_lm);
+        } else {
+            b.mme(tmpl(tp + "lmhead_bf16"), x_bf16_.address(), mv_.lm_head, logits_buf_.address(), -1, s_lm);
+        }
+        DirectTpcTensor lts[] = {
+            dt(logits_buf_.address(), DType::F32, {V, Tb}),
+            dt(use_f8_lm ? lm_f8_s_ : mv_.final_norm, DType::F32, {V}),
+            dt(x_sc_.address(),       DType::F32, {64, Tb}),
+            dt(part_val_.address(),   DType::F32, {64, 24, Tb}),
+            dt(part_idx_.address(),   DType::I32, {64, 24, Tb}),
+            dt(part_meta_.address(),  DType::F32, {64, 6, Tb}),
+            dt(out_val_.address(),    DType::F32, {64, Tb}),
+            dt(out_argmax_.address(), DType::I32, {64, Tb}),
+        };
         if (want_argmax && !want_logits) {
             const int s_a0 = b.sob();
-            DirectTpcTensor lts[] = {
-                dt(logits_buf_.address(), DType::F32, {V, Tb}),
-                dt(mv_.final_norm,        DType::F32, {V}),
-                dt(x_sc_.address(),       DType::F32, {64, Tb}),
-                dt(part_val_.address(),   DType::F32, {64, 24, Tb}),
-                dt(part_idx_.address(),   DType::I32, {64, 24, Tb}),
-                dt(part_meta_.address(),  DType::F32, {64, 6, Tb}),
-                dt(out_val_.address(),    DType::F32, {64, Tb}),
-                dt(out_argmax_.address(), DType::I32, {64, Tb}),
-            };
-            uint32_t sr0[] = {0u, 1u, 0u, mv_.cfg.final_logit_softcapping > 0.0f ? 1u : 0u, mdc_b, cap_b};
+            uint32_t sr0[] = {0u, 1u, use_f8_lm ? 1u : 0u,
+                              mv_.cfg.final_logit_softcapping > 0.0f ? 1u : 0u, mdc_b, cap_b};
             b.tpc(isa_lm, lts, sr0, {24u, 1, 1, 1, 1}, 0, 24u, s_lm, s_a0);
             uint32_t sr1[] = {1u, 1u, 0u, 0u, mdc_b, cap_b};
             b.tpc(isa_lm, lts, sr1, {1u, 1, 1, 1, 1}, 0, 1u, s_a0, -1);
-        } else if (mv_.cfg.final_logit_softcapping > 0.0f) {
-            DirectTpcTensor lts[] = {
-                dt(logits_buf_.address(), DType::F32, {V, Tb}),
-                dt(mv_.final_norm,        DType::F32, {V}),
-                dt(x_sc_.address(),       DType::F32, {64, Tb}),
-                dt(part_val_.address(),   DType::F32, {64, 24, Tb}),
-                dt(part_idx_.address(),   DType::I32, {64, 24, Tb}),
-                dt(part_meta_.address(),  DType::F32, {64, 6, Tb}),
-                dt(out_val_.address(),    DType::F32, {64, Tb}),
-                dt(out_argmax_.address(), DType::I32, {64, Tb}),
-            };
-            uint32_t sr2[] = {2u, 1u, 0u, 1u, mdc_b, cap_b};
+        } else if (mv_.cfg.final_logit_softcapping > 0.0f || use_f8_lm) {
+            uint32_t sr2[] = {2u, 1u, use_f8_lm ? 1u : 0u,
+                              mv_.cfg.final_logit_softcapping > 0.0f ? 1u : 0u, mdc_b, cap_b};
             b.tpc(isa_lm, lts, sr2, {24u, 1, 1, 1, 1}, 0, 24u, s_lm, -1);
         }
     }
@@ -2662,14 +3051,23 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
     }
     int32_t argmax_id = -1;
     if (do_lm && want_logits && logits_out) {
-        stream_.download(logits_buf_, uint64_t(T - 1u) * V * 4ull, *logits_host_, 0, uint64_t(V) * 4ull);
-        stream_.synchronize();
-        std::memcpy(logits_out, logits_host_->data(), size_t(V) * 4);
+        const float* argmax_row = logits_out;
+        if (all_rows_logits) {
+            HostBuffer all_host(dev_, al256(uint64_t(T) * V * 4ull));
+            stream_.download(logits_buf_, 0, all_host, 0, uint64_t(T) * V * 4ull);
+            stream_.synchronize();
+            std::memcpy(logits_out, all_host.data(), size_t(T) * V * 4ull);
+            argmax_row = logits_out + size_t(T - 1u) * V;
+        } else {
+            stream_.download(logits_buf_, uint64_t(T - 1u) * V * 4ull, *logits_host_, 0, uint64_t(V) * 4ull);
+            stream_.synchronize();
+            std::memcpy(logits_out, logits_host_->data(), size_t(V) * 4);
+        }
         if (want_argmax) {
             int32_t bi = 0;
-            float bv = logits_out[0];
+            float bv = argmax_row[0];
             for (uint32_t i = 1; i < V; ++i) {
-                if (logits_out[i] > bv) { bv = logits_out[i]; bi = int32_t(i); }
+                if (argmax_row[i] > bv) { bv = argmax_row[i]; bi = int32_t(i); }
             }
             argmax_id = bi;
         }

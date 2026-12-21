@@ -32,12 +32,12 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-REPO_DIR = pathlib.Path(os.environ.get("G2E_REPO_DIR", "/home/a/gaudi2-engine"))
+REPO_DIR = pathlib.Path(os.environ.get("G2E_REPO_DIR", str(pathlib.Path(__file__).resolve().parent.parent)))
 BUILD_DIR = REPO_DIR / "build"
-DATA_DIR = pathlib.Path(os.environ.get("G2E_DATA_DIR", "/home/a/g2e-data"))
-PACKS_DIR = pathlib.Path(os.environ.get("G2E_PACKS_DIR", "/mnt/sas/g2e"))
-MODELS_DIR = pathlib.Path(os.environ.get("G2E_MODELS_DIR", "/mnt/sas/models"))
-GALLERY_DIR = pathlib.Path(os.environ.get("G2E_STUDIO_OUTPUT_DIR", "/mnt/sas/outputs/g2e_studio"))
+DATA_DIR = pathlib.Path(os.environ.get("G2E_DATA_DIR", str(REPO_DIR / "data") if not pathlib.Path("/home/a/g2e-data").exists() else "/home/a/g2e-data"))
+PACKS_DIR = pathlib.Path(os.environ.get("G2E_PACKS_DIR", str(REPO_DIR / "packs") if (REPO_DIR / "packs").is_dir() else "/mnt/sas/g2e"))
+MODELS_DIR = pathlib.Path(os.environ.get("G2E_MODELS_DIR", str(pathlib.Path.home() / "models") if (pathlib.Path.home() / "models").is_dir() else "/mnt/sas/models"))
+GALLERY_DIR = pathlib.Path(os.environ.get("G2E_STUDIO_OUTPUT_DIR", str(DATA_DIR / "gallery") if not pathlib.Path("/mnt/sas/outputs").exists() else "/mnt/sas/outputs/g2e_studio"))
 LOG_DIR = pathlib.Path(os.environ.get("G2E_STUDIO_LOG_DIR", "/tmp/g2e_studio_logs"))
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 SETTINGS_FILE = DATA_DIR / "studio_settings.json"
@@ -146,12 +146,12 @@ ENGINE_SPECS = {
         "id": "muse15",
         "name": "Muse-Glimmer-1.5-30B",
         "short": "Muse-1.5",
-        "subtitle": "FP8 + DFlash2-b16 + VeriCompact (3L NoPE) · 256K 上下文",
+        "subtitle": "FP8 + DFlash2-b16 + VeriCompact · 256K · Vision + Video",
         "kind": "chat",
         "port": int(os.environ.get("G2E_M15_PORT", "8007")),
         "binary": "g2e_muse15_server",
-        "hbm_est": "~34 GiB 权重 + 5 GiB VC 全长 KV + 动态 KV",
-        "speed_hint": "Direct-SCAL · 长上下文 ~150–650 tok/s (VC 默认开启)",
+        "hbm_est": "~37.5 GiB 权重(含 Vision) + 5 GiB VC KV + 动态 KV",
+        "speed_hint": "Direct-SCAL · 看图 + 看视频 · ~150–650 tok/s",
     },
     "qwen21": {
         "id": "qwen21",
@@ -405,18 +405,26 @@ def build_engine_command(engine_id: str):
             env["G2E_M15_VC"] = os.environ["G2E_M15_VC"]
         shm = pathlib.Path("/dev/shm/g2e")
         pack = lambda env_name, *names: os.environ.get(env_name) or pick_existing(
-            *[d / n for n in names for d in (shm, PACKS_DIR)])
+            *[d / n for n in names for d in (shm, PACKS_DIR, REPO_DIR / "packs")])
+        spec_mode = os.environ.get("G2E_M15_SPEC_MODE", "dflash2")
         cmd = [
             bin_path,
             "--model-dir", os.environ.get("G2E_M15_MODEL_DIR", str(MODELS_DIR / "Muse-Glimmer-1.5-30B")),
             "--target-pack", pack("G2E_M15_TARGET_PACK", "muse15-30b-fp8.g2w"),
-            "--draft-pack", pack("G2E_M15_DRAFT_PACK", "muse15-30b-dflash2-fp8.g2w"),
             "--served-model-name", "Muse-Glimmer-1.5-30B",
             "--host", "0.0.0.0",
             "--port", port,
             "--max-model-len", os.environ.get("G2E_M15_MAX_MODEL_LEN", "262144"),
-            "--spec-mode", os.environ.get("G2E_M15_SPEC_MODE", "dflash2"),
+            "--spec-mode", spec_mode,
         ]
+        if spec_mode != "off":
+            dpath = pack("G2E_M15_DRAFT_PACK", "muse15-30b-dflash2-fp8.g2w")
+            if os.path.exists(dpath):
+                cmd.extend(["--draft-pack", dpath])
+        vpath = pack("G2E_M15_VISION_PACK", "muse-glimmer-1.5-30b-vision.g2w",
+                     "muse_glimmer/muse-glimmer-1.5-30b-vision.g2w")
+        if os.path.exists(vpath):
+            cmd.extend(["--vision-pack", vpath])
     elif engine_id == "qwen21":
         cmd = [
             bin_path,
@@ -1625,7 +1633,7 @@ def stream_chat_events(messages: list, max_tokens: int, temperature: float, enab
     payload = {
         "model": model_names.get(eid, "Qwen3.8-27B"),
         "messages": messages,
-        "max_tokens": max(1, min(int(max_tokens), 8192)),
+        "max_tokens": max(1, min(int(max_tokens), 32768)),
         "temperature": max(0.0, min(float(temperature), 2.0)),
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -1636,11 +1644,16 @@ def stream_chat_events(messages: list, max_tokens: int, temperature: float, enab
             payload["reasoning_effort"] = "none"
     elif eid == "mistral5":
         payload["reasoning_effort"] = "high" if enable_thinking else "low"
+    elif eid == "muse15":
+        payload["reasoning_effort"] = "high" if enable_thinking else "low"
+        if payload["temperature"] > 0.0:
+            payload["top_p"] = 0.95
+            payload["top_k"] = 64
     else:
         payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
         if payload["temperature"] > 0.0:
             payload["top_p"] = 0.95
-            payload["top_k"] = 64 if eid == "muse15" else 20
+            payload["top_k"] = 20
     req = urllib.request.Request(
         f"{llm_url}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -1783,7 +1796,7 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
 
-    def _read_json(self, limit: int = 128 * 1024 * 1024):
+    def _read_json(self, limit: int = 256 * 1024 * 1024):
         length = int(self.headers.get("Content-Length", "0"))
         if length > limit:
             raise ValueError(f"Request body too large ({length} > {limit})")
@@ -1927,6 +1940,10 @@ class Handler(BaseHTTPRequestHandler):
                                 _, mime, raw = decode_image_item({"gallery_id": part["gallery_id"]})
                                 url = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
                                 parts.append({"type": "image_url", "image_url": {"url": url}})
+                            elif isinstance(part, dict) and part.get("type") == "gallery_video" and part.get("gallery_id"):
+                                _, mime, raw = decode_image_item({"gallery_id": part["gallery_id"]})
+                                url = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+                                parts.append({"type": "video_url", "video_url": {"url": url}})
                             else:
                                 parts.append(part)
                         messages.append({"role": role, "content": parts})

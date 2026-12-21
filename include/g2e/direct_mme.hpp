@@ -119,6 +119,7 @@ public:
     uint64_t sram_size() const;
     // sram_size() less what SCAL keeps for itself at the end (the TPC barrier kernel, when the config puts it in SRAM)
     uint64_t sram_usable() const;
+    uint64_t code_pool_bytes() const;
     uint32_t sob_base() const;
     uint32_t sob_count() const;
     uint32_t monitor_base() const;

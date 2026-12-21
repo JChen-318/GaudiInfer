@@ -81,7 +81,7 @@
         </div>
         <div class="row2">
           <div class="fld"><label data-i18n="chat_temp">温度 Temp</label><input class="inp" id="chatTemp" type="number" value="0.7" min="0" max="2" step="0.1"></div>
-          <div class="fld"><label data-i18n="chat_max">最大输出</label><input class="inp" id="chatMax" type="number" value="2048" min="64" max="8192" step="128"></div>
+          <div class="fld"><label data-i18n="chat_max">最大输出</label><input class="inp" id="chatMax" type="number" value="4096" min="64" max="32768" step="128"></div>
         </div>
         <div class="fld">
           <label data-i18n="chat_sys">系统提示词 (可选)</label>
@@ -99,8 +99,10 @@
           <div class="thumbs" id="chatThumbs" style="margin:0 0 8px"></div>
           <div class="chat-input-row">
             <input type="file" id="chatFile" accept="image/*" multiple hidden>
-            <button class="btn" id="chatAddImg" data-i18n="chat_add_img" data-i18n-title="chat_add_img_tip" title="上传图片给 27B 分析">📎 图片</button>
-            <textarea id="chatInput" rows="2" data-i18n-ph="chat_in_ph" placeholder="输入消息…（Enter 发送，Shift+Enter 换行，支持 Ctrl+V 粘贴图片）"></textarea>
+            <input type="file" id="chatVidFile" accept="video/*" multiple hidden>
+            <button class="btn" id="chatAddImg" data-i18n="chat_add_img" data-i18n-title="chat_add_img_tip" title="上传图片给多模态模型分析">📎 图片</button>
+            <button class="btn" id="chatAddVid" data-i18n="chat_add_vid" data-i18n-title="chat_add_vid_tip" title="上传视频给 Muse-1.5 分析">🎬 视频</button>
+            <textarea id="chatInput" rows="2" data-i18n-ph="chat_in_ph" placeholder="输入消息…（Enter 发送，Shift+Enter 换行，支持 Ctrl+V 粘贴图片或上传视频）"></textarea>
             <button class="btn primary lg" id="chatSend" data-i18n="send">发送</button>
           </div>
         </div>

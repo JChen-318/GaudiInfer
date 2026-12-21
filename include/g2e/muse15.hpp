@@ -11,12 +11,14 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace g2e {
@@ -42,6 +44,8 @@ struct Muse15Config {
     int32_t bos_token_id = 200000;
     std::vector<int32_t> eos_token_ids = {200001, 200008};
     int32_t pad_token_id = 200018;
+    int32_t image_token_id = 200092;
+    int32_t video_token_id = 200091;
     std::vector<bool> is_sliding;  // length == layers
     std::vector<bool> use_rope;    // length == layers
 
@@ -54,6 +58,15 @@ struct Muse15Config {
     float mult_div_cap() const {
         return final_logit_softcapping > 0.0f ? (output_multiplier / final_logit_softcapping) : output_multiplier;
     }
+};
+
+// Already-normed BF16 vision/video embedding rows that overwrite embed_norm output rows
+// directly inside m15_embed_norm_q8_mm_gaudi2 (zero extra D2D copies for single-buffer spans).
+struct MuseEmbedSpan {
+    const DeviceBuffer* feats = nullptr;  // BF16 [rows, hidden], base buffer
+    uint64_t byte_offset = 0;             // byte offset of row 0 in *feats
+    uint32_t tok_start = 0;               // absolute sequence position of row 0
+    uint32_t tok_len = 0;                 // number of rows in this span
 };
 
 struct M15LinView {
@@ -97,7 +110,16 @@ public:
     bool ready() const { return ready_; }
     bool fp8_kv() const { return fp8_kv_; }
     bool sdpa_prefill() const { return use_sdpa_pf_; }
+    bool supports_topk_cert() const { return ready_; }
     uint32_t kv_elem_bytes() const { return fp8_kv_ ? 1u : 2u; }
+    uint64_t gu_sram_base() const { return gu_sram_base_; }
+    uint64_t gu_sram_reserved() const { return gu_sram_reserved_; }
+    // Re-upload cached 52L BF16 gu.s_int into SRAM after any external Synapse graph (e.g. MuseVision ViT)
+    // that uses on-chip SRAM as scratchpad. Takes ~0.2 ms via PDMA; no-op if gu_sram_base_ == 0.
+    void restore_sram_cache();
+    uint64_t o_acc_addr() const { return o_acc_addr_; }
+    uint64_t pv_addr(int idx) const { return (idx >= 0 && idx < 2) ? pv_addr_[size_t(idx)] : 0ull; }
+    bool attn_in_sram() const { return attn_in_sram_; }
     void set_active_kv_bufs(const std::vector<DeviceBuffer>* k_bufs, const std::vector<DeviceBuffer>* v_bufs) {
         kv_k_bufs_ = k_bufs;
         kv_v_bufs_ = v_bufs;
@@ -121,7 +143,7 @@ public:
                         float* logits_out = nullptr, uint64_t taps_dst = 0, uint32_t taps_stride_rows = 0,
                         int32_t* argmax_all_out = nullptr, bool all_rows_logits = false);
 
-    // Exact 1-pass streaming Top-4/lane certificate (mode==3, P=3 -> 768 candidates/row) for Tb in {1, 16}.
+    // Exact 1-pass streaming Top-4/lane certificate (mode==3, P=3 -> 768 candidates/row) for Tb in {1, 4, 8, 16}.
     // Downloads ~108 KiB total instead of 12.93 MiB for T=16. Call download_logits_row_rescaled on fallback.
     void run_forward_topk(std::span<const int32_t> tokens, uint32_t pos0,
                           std::span<const uint64_t> k_caches, std::span<const uint64_t> v_caches,
@@ -131,6 +153,20 @@ public:
     // Optional BF16-to-FP8 head pointer for fast DFlash2 shortlist (0 = disabled).
     void set_fp8_lm_head(uint64_t q_addr, uint64_t s_lin_addr);
     bool has_fp8_lm_head() const { return lm_f8_q_ != 0 && lm_f8_s_ != 0; }
+
+    // Multimodal vision/video embedding span hooks (zero-copy via m15_embed_norm_q8_mm_gaudi2).
+    void set_embed_spans(std::vector<MuseEmbedSpan> spans);
+    void clear_embed_spans() { embed_spans_.clear(); }
+    int32_t run_forward_embeds(const DeviceBuffer& embeds_bf16, uint64_t byte_offset, uint32_t T,
+                               uint32_t pos0, std::span<const uint64_t> k_caches,
+                               std::span<const uint64_t> v_caches, uint32_t global_cap,
+                               bool want_logits, bool want_argmax,
+                               float* logits_out = nullptr, uint64_t taps_dst = 0,
+                               uint32_t taps_stride_rows = 0);
+    // Test/diagnostic helper: runs ONLY the embedding + multimodal overwrite step for [pos0, pos0+T)
+    // and returns F32 [T * hidden] post-embed-norm rows (matching h_out entering layer 0).
+    std::vector<float> debug_embed_normed(std::span<const int32_t> tokens, uint32_t pos0);
+
     void set_tap_layers(std::array<int, 5> layers) {
         if (mv_.tap_layers != layers) {
             mv_.tap_layers = layers;
@@ -144,6 +180,17 @@ public:
     void invalidate_buckets();
 
     double last_ms() const { return last_ms_; }
+
+    // Persistent-plan and scratch diagnostics (warm-retention & step-path verification).
+    size_t prefill_cache_size() const { return prefill_cache_.size(); }
+    size_t bucket_cache_size() const { return buckets_.size(); }
+    uint64_t invalidate_buckets_count() const { return invalidate_buckets_count_; }
+    uint32_t scratch_max_T() const { return max_T_; }
+    uint32_t scratch_max_Mq() const { return max_Mq_; }
+    uint32_t scratch_max_St() const { return max_St_; }
+    bool force_step_path() const { return force_step_path_; }
+    uint64_t step_path_calls() const { return step_path_calls_; }
+    void reset_step_path_calls() { step_path_calls_ = 0; }
 
 private:
     const Device& dev_;
@@ -160,6 +207,14 @@ private:
     bool use_attn_overlap_ = false;
     bool use_attn_sram_ = false;
     bool use_loc3_merge_ = false;
+    bool prefill_swiglu_exact_ = false;
+    bool force_step_path_ = false;
+    uint64_t step_path_calls_ = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> zeroed_kv_bufs_;
+    uint64_t gu_sram_base_ = 0;
+    uint64_t gu_sram_reserved_ = 0;
+    std::vector<uint8_t> gu_sram_mirror_;
+    bool attn_in_sram_ = false;
     bool vc_enabled_ = false;
     std::array<int, 3> vc_layers_ = {23, 31, 39};  // NoPE global layers (~44%/60%/75% depth)
     DeviceBuffer vc_q_buf_;                        // FP8 [128, 256, 2, 3] = 192 KiB
@@ -170,6 +225,7 @@ private:
     std::vector<float> tk_pv_host_, tk_pm_host_;
     std::vector<int32_t> tk_pi_host_;
     double last_ms_ = 0.0;
+    uint64_t invalidate_buckets_count_ = 0;
 
     std::string mme_dir_;
     std::unordered_map<std::string, uint64_t> isa_;
@@ -180,9 +236,10 @@ private:
     uint32_t sdpa_max_T_ = 0;
 
     // Device scratch & control buffers
-    DeviceBuffer ctrl_pack_, dummy_taps_;
-    uint64_t ctrl_ids_off_ = 0, ctrl_pos_off_ = 0, ctrl_cs_off_ = 0;
+    DeviceBuffer ctrl_pack_, dummy_taps_, mm_ext_buf_;
+    uint64_t ctrl_ids_off_ = 0, ctrl_pos_off_ = 0, ctrl_ext_map_off_ = 0, ctrl_cs_off_ = 0;
     std::vector<uint8_t> h2d_pack_;
+    std::vector<MuseEmbedSpan> embed_spans_;
     DeviceBuffer h_buf_, raw_buf_, x_bf16_, x_f8_, x_sc_, q_buf_, g_sig_;
     DeviceBuffer scores_buf_[2], probs_buf_[2], pv_buf_[2], m_buf_[2], l_buf_[2], alpha_buf_[2], o_acc_;
     uint64_t pv_addr_[2] = {0, 0};
@@ -202,6 +259,7 @@ private:
         std::array<int, 5> tap_layers = {-1, -1, -1, -1, -1};
         bool sdpa_q = false;
         std::unique_ptr<DirectPlan> emb;
+        std::unique_ptr<DirectPlan> emb_mm;
         std::vector<std::unique_ptr<DirectPlan>> qkv;
         std::vector<std::unique_ptr<DirectPlan>> ffn;
         std::vector<std::unique_ptr<DirectPlan>> loc_attn_s[5];  // S_tile in {128, 256, 512, 1024, 2048} for 1-tile
@@ -232,6 +290,7 @@ private:
         std::array<int, 5> tap_layers = {-1, -1, -1, -1, -1};
         bool sdpa_q = false;
         std::unique_ptr<DirectPlan> emb;
+        std::unique_ptr<DirectPlan> emb_mm;
         std::vector<std::unique_ptr<DirectPlan>> qkv;
         std::vector<std::unique_ptr<DirectPlan>> ffn;
         uint32_t loc_s_tile = 0;
@@ -243,10 +302,17 @@ private:
         std::unordered_map<uint32_t, std::unique_ptr<DirectPlan>> sdpa_merge;  // cached merge plans keyed by ns
     };
     std::unordered_map<uint32_t, std::unique_ptr<CachedPrefill>> prefill_cache_;
+    std::vector<uint32_t> prefill_lru_;
+    size_t prefill_cache_max_ = 3;
 
     void ensure_scratch(uint32_t T);
+    bool prepare_mm_embed(uint32_t pos0, uint32_t T, uint32_t Tb, uint64_t& out_ext_addr);
+    DirectPlan* ensure_emb_mm(std::unique_ptr<DirectPlan>& slot, uint32_t Tb, bool tpc_lean, uint64_t ext_addr);
     void ensure_attn_scratch(uint32_t QT, uint32_t S_tile);
     void ensure_sdpa_scratch(uint32_t Tb, uint32_t n_splits);
+    void maybe_evict_prefills(uint32_t keep_tb, uint64_t high_water_bytes);
+    void zero_new_target_kv(uint32_t global_cap, uint32_t pos0,
+                            std::span<const uint64_t> k_caches, std::span<const uint64_t> v_caches);
     Recipe& get_sdpa_recipe(uint32_t Q, uint32_t K, bool causal, bool swa, bool stats);
     void fill_rope_host(uint32_t pos0, uint32_t T, float* dst);
     const MmeTemplate& tmpl(const std::string& name);
@@ -294,10 +360,19 @@ public:
     void set_capacity(uint32_t cap);
     uint32_t add_slot(uint32_t cap = 0);
     void select_slot(uint32_t slot);
+    void set_on_capacity_change(std::function<void(std::span<const uint64_t>, uint32_t)> cb) {
+        on_capacity_change_ = std::move(cb);
+    }
     uint64_t kv_total() const;
+
+    // Multimodal embedding span hooks (delegated to Muse15Direct).
+    void set_embed_spans(std::vector<MuseEmbedSpan> spans);
+    void clear_embed_spans();
 
     // Prefill / decode tokens; returns logits [V] of last token (if want_logits) or empty.
     std::vector<float> forward(std::span<const int32_t> tokens, bool want_logits = true);
+    std::vector<float> forward_embeds(const DeviceBuffer& embeds_bf16, uint64_t byte_offset, uint32_t T,
+                                      bool want_logits = true);
     int32_t forward_argmax(std::span<const int32_t> tokens);
 
     // Host prefix-cache snapshot (13 global KV + 39 local ring KV)
@@ -322,10 +397,15 @@ public:
     uint32_t active_global_cap() const { return global_cap_; }
     void set_position(uint32_t p) { pos_ = p; seqs_[active_slot_].pos = p; }
     void ensure_capacity(uint32_t needed) {
+        if (needed > max_ctx_) needed = max_ctx_;
         if (needed > global_cap_) {
             uint32_t nc = global_cap_;
-            while (nc < needed) nc = std::min(max_ctx_, nc * 2u);
-            set_capacity(nc);
+            while (nc < needed && nc < max_ctx_) {
+                const uint32_t next = std::min(max_ctx_, nc ? nc * 2u : 2048u);
+                if (next == nc) break;
+                nc = next;
+            }
+            if (nc > global_cap_) set_capacity(nc);
         }
     }
 
@@ -351,6 +431,7 @@ private:
     std::vector<Seq> seqs_;
     std::vector<DeviceBuffer> s_int_bufs_;  // interleaved F32 scale buffers per projection
     std::unique_ptr<Muse15Direct> direct_;
+    std::function<void(std::span<const uint64_t>, uint32_t)> on_capacity_change_;
 
     void alloc_seq(Seq& s, uint32_t gcap);
     void sync_addrs(Seq& s);

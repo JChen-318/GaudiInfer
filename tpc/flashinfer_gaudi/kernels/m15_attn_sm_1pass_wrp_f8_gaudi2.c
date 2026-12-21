@@ -123,8 +123,9 @@ void main(tensor scores, tensor pos0_d, tensor m_in, tensor l_in,
     const int ep_m = end_p & mask_c;
     const float qk_scale = as_float(qk_scale_bits);
     const float64 inv_sv_v = (float64)as_float(inv_sv_bits);
-    const float margin_s = 0.6f / qk_scale;
-    const float lo_rng_s = 3.5f / qk_scale;
+    const float inv_qk = ink_srecip(qk_scale);
+    const float margin_s = 0.6f * inv_qk;
+    const float lo_rng_s = 3.5f * inv_qk;
     const float kl_f     = qk_scale * 11.541560327111707f;
     const bfloat128 kl_b = v_convert_f32_to_bf16_all_b((float64_pair_t){(float64)kl_f, (float64)kl_f});
     const bfloat128 c119_b = v_convert_f32_to_bf16_all_b((float64_pair_t){(float64)118.9057f, (float64)118.9057f});

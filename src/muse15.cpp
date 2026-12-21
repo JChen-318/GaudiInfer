@@ -10,6 +10,19 @@
 #include <vector>
 
 namespace g2e {
+namespace {
+
+uint64_t m15_padded_bucket_span(uint32_t n) {
+    const uint64_t full = (uint64_t(n) / 2048ull) * 2048ull;
+    const uint32_t rem = n % 2048u;
+    if (rem == 0u) return full;
+    for (uint32_t b : {1u, 4u, 8u, 16u, 32u, 64u, 128u, 256u, 512u, 1024u, 2048u}) {
+        if (rem <= b) return full + b;
+    }
+    return full + 2048ull;
+}
+
+}  // namespace
 
 Muse15Config Muse15Config::from_pack(const WeightPack& pack) {
     const auto j = nlohmann::json::parse(pack.header_json());
@@ -180,7 +193,10 @@ void Muse15::reset() {
 
 void Muse15::set_capacity(uint32_t cap) {
     cap = std::min(std::max(cap, 2048u), max_ctx_);
-    if (cap == global_cap_) return;
+    if (cap == global_cap_) {
+        if (on_capacity_change_) on_capacity_change_(active_k_addrs(), global_cap_);
+        return;
+    }
     auto& s = seqs_[active_slot_];
     const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
     for (uint32_t i = 0; i < cfg_.layers; ++i) {
@@ -204,6 +220,7 @@ void Muse15::set_capacity(uint32_t cap) {
     s.global_cap = cap;
     sync_addrs(s);
     if (direct_) direct_->invalidate_buckets();
+    if (on_capacity_change_) on_capacity_change_(active_k_addrs(), global_cap_);
 }
 
 uint32_t Muse15::add_slot(uint32_t cap) {
@@ -220,6 +237,7 @@ void Muse15::select_slot(uint32_t slot) {
     pos_ = seqs_[active_slot_].pos;
     global_cap_ = seqs_[active_slot_].global_cap;
     if (direct_) direct_->set_active_kv_bufs(&seqs_[active_slot_].k_cache, &seqs_[active_slot_].v_cache);
+    if (on_capacity_change_) on_capacity_change_(active_k_addrs(), global_cap_);
 }
 
 uint64_t Muse15::kv_total() const {
@@ -235,30 +253,50 @@ void Muse15::set_tap_layers(std::array<int, 5> layers) {
     if (direct_) direct_->set_tap_layers(layers);
 }
 
+void Muse15::set_embed_spans(std::vector<MuseEmbedSpan> spans) {
+    if (direct_) direct_->set_embed_spans(std::move(spans));
+}
+
+void Muse15::clear_embed_spans() {
+    if (direct_) direct_->clear_embed_spans();
+}
+
 std::vector<float> Muse15::forward(std::span<const int32_t> tokens, bool want_logits) {
-    if (pos_ + uint32_t(tokens.size()) > global_cap_) {
-        uint32_t nc = global_cap_;
-        while (nc < pos_ + uint32_t(tokens.size())) nc = std::min(max_ctx_, nc * 2u);
-        set_capacity(nc);
-    }
+    const uint32_t T = uint32_t(tokens.size());
+    const uint64_t padded_end = uint64_t(pos_) + m15_padded_bucket_span(T);
+    const uint32_t need = uint32_t(std::min<uint64_t>(padded_end, uint64_t(max_ctx_)));
+    ensure_capacity(need);
     std::vector<float> out(want_logits ? cfg_.vocab : 0u);
     auto& s = seqs_[active_slot_];
     direct_->run_forward(tokens, pos_, s.k_addr, s.v_addr, global_cap_,
                          want_logits, false, want_logits ? out.data() : nullptr);
-    pos_ += uint32_t(tokens.size());
+    pos_ += T;
+    s.pos = pos_;
+    return out;
+}
+
+std::vector<float> Muse15::forward_embeds(const DeviceBuffer& embeds_bf16, uint64_t byte_offset, uint32_t T,
+                                          bool want_logits) {
+    const uint64_t padded_end = uint64_t(pos_) + m15_padded_bucket_span(T);
+    const uint32_t need = uint32_t(std::min<uint64_t>(padded_end, uint64_t(max_ctx_)));
+    ensure_capacity(need);
+    std::vector<float> out(want_logits ? cfg_.vocab : 0u);
+    auto& s = seqs_[active_slot_];
+    direct_->run_forward_embeds(embeds_bf16, byte_offset, T, pos_, s.k_addr, s.v_addr, global_cap_,
+                                want_logits, false, want_logits ? out.data() : nullptr);
+    pos_ += T;
     s.pos = pos_;
     return out;
 }
 
 int32_t Muse15::forward_argmax(std::span<const int32_t> tokens) {
-    if (pos_ + uint32_t(tokens.size()) > global_cap_) {
-        uint32_t nc = global_cap_;
-        while (nc < pos_ + uint32_t(tokens.size())) nc = std::min(max_ctx_, nc * 2u);
-        set_capacity(nc);
-    }
+    const uint32_t T = uint32_t(tokens.size());
+    const uint64_t padded_end = uint64_t(pos_) + m15_padded_bucket_span(T);
+    const uint32_t need = uint32_t(std::min<uint64_t>(padded_end, uint64_t(max_ctx_)));
+    ensure_capacity(need);
     auto& s = seqs_[active_slot_];
     int32_t id = direct_->run_forward(tokens, pos_, s.k_addr, s.v_addr, global_cap_, false, true);
-    pos_ += uint32_t(tokens.size());
+    pos_ += T;
     s.pos = pos_;
     return id;
 }

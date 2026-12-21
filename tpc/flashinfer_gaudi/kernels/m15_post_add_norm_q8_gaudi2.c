@@ -62,9 +62,9 @@ void main(tensor prev_h, tensor raw, tensor prev_xsc, tensor prev_wsc, tensor po
         }
     }
 
-    // Ultra-fast 2-token interleaved path (covers 99/104 PAN calls in prefill with ZERO accuracy loss!)
+    // Ultra-fast 2-token interleaved path (covers ALL prefill PAN calls including tap layers -> 100% bit-identical to m15_pan_2tok!)
     int t_start = start[0];
-    if (!skip_prev && !write_tap && !emit_bf16 && emit_q8 && use_fp8 && n128 == 52) {
+    if (!skip_prev && !emit_bf16 && emit_q8 && use_fp8 && n128 == 52) {
         const float inv_h = ink_srecip((float)H);
         for (; t_start + 1 < end[0]; t_start += 2) {
             const float64 xf0 = v_f32_ld_tnsr_b((int5){0, t_start + 0, 0, 0, 0}, prev_xsc);
@@ -104,6 +104,12 @@ void main(tensor prev_h, tensor raw, tensor prev_xsc, tensor prev_wsc, tensor po
                 v_bf16_st_tnsr((int5){d + 128, t_start + 0, 0, 0, 0}, h_out, h01);
                 v_bf16_st_tnsr((int5){d,       t_start + 1, 0, 0, 0}, h_out, h10);
                 v_bf16_st_tnsr((int5){d + 128, t_start + 1, 0, 0, 0}, h_out, h11);
+                if (write_tap) {
+                    v_bf16_st_tnsr((int5){tap_col + d,       t_start + 0, 0, 0, 0}, tap_out, h00);
+                    v_bf16_st_tnsr((int5){tap_col + d + 128, t_start + 0, 0, 0, 0}, tap_out, h01);
+                    v_bf16_st_tnsr((int5){tap_col + d,       t_start + 1, 0, 0, 0}, tap_out, h10);
+                    v_bf16_st_tnsr((int5){tap_col + d + 128, t_start + 1, 0, 0, 0}, tap_out, h11);
+                }
                 s00 = v_bf16_mac_acc32_b(h00, h00, s00, 0); s01 = v_bf16_mac_acc32_b(h01, h01, s01, 0);
                 s10 = v_bf16_mac_acc32_b(h10, h10, s10, 0); s11 = v_bf16_mac_acc32_b(h11, h11, s11, 0);
                 const bfloat128 z00 = h00 * n0, z01 = h01 * n1, z10 = h10 * n0, z11 = h11 * n1;

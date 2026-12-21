@@ -241,6 +241,7 @@ foreach(KERNEL
         m5_mtp_add_norm_f8_gaudi2
         m5_mtp_in_batch_f8_gaudi2
         m15_embed_norm_q8_gaudi2
+        m15_embed_norm_q8_mm_gaudi2
         m15_post_add_norm_q8_gaudi2
         m15_qkv_prep_commit_gaudi2
         m15_attn_sm_tile_gaudi2
@@ -671,7 +672,9 @@ foreach(KERNEL
     if(KERNEL MATCHES "^m15_")
         list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/m15_math_gaudi2.h"
              "${CMAKE_CURRENT_SOURCE_DIR}/kernels/m5_math_gaudi2.h"
-             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/norm_math_gaudi2.h")
+             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/norm_math_gaudi2.h"
+             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/bf16_sig_lut_gaudi2.h"
+             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ink_math_gaudi2.h")
     endif()
     add_custom_command(
         OUTPUT "${TPC_OBJECT}"
@@ -997,6 +1000,7 @@ g2e_add_tpc_module(g2e_tpc_mistral5 G2E_TPC_MOD_MISTRAL5
         m5_gdp_recur_batch_f32_gaudi2
         m5_mtp_in_batch_f8_gaudi2
         m15_embed_norm_q8_gaudi2
+        m15_embed_norm_q8_mm_gaudi2
         m15_post_add_norm_q8_gaudi2
         m15_qkv_prep_commit_gaudi2
         m15_attn_sm_tile_gaudi2

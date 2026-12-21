@@ -34,25 +34,24 @@ void main(tensor prev_h, tensor raw, tensor prev_xsc, tensor prev_wsc, tensor po
     for (; t + 1 < end[0]; t += 2) {
         const float64 xf0 = v_f32_ld_tnsr_b((int5){0, t + 0, 0, 0, 0}, prev_xsc, SW_L0CS);
         const float64 xf1 = v_f32_ld_tnsr_b((int5){0, t + 1, 0, 0, 0}, prev_xsc, SW_L0CS);
-        // Exact identity: factor positive per-token prev_xsc out of Pass 1 and scale post_eps by 1/prev_xsc^2!
-        const float64 pe0 = post_eps * m15_recip_fast64(v_f32_max_b(xf0 * xf0, (float64)1.0e-20f));
-        const float64 pe1 = post_eps * m15_recip_fast64(v_f32_max_b(xf1 * xf1, (float64)1.0e-20f));
+        const bfloat128 xb0 = v_convert_f32_to_bf16_all_b((float64_pair_t){xf0, xf0});
+        const bfloat128 xb1 = v_convert_f32_to_bf16_all_b((float64_pair_t){xf1, xf1});
         float128 s00 = {0}, s01 = {0}, s10 = {0}, s11 = {0};
         #pragma loop_unroll(2)
         for (int g = 0; g < 52; g += 2) {
             const int d = g << 7;
             const bfloat128 w0 = m15_p2_wsc[g + 0], w1 = m15_p2_wsc[g + 1];
-            const bfloat128 y00 = v_bf16_ld_tnsr_b((int5){d,       t + 0, 0, 0, 0}, raw, SW_L0CS) * w0;
-            const bfloat128 y01 = v_bf16_ld_tnsr_b((int5){d + 128, t + 0, 0, 0, 0}, raw, SW_L0CS) * w1;
-            const bfloat128 y10 = v_bf16_ld_tnsr_b((int5){d,       t + 1, 0, 0, 0}, raw, SW_L0CS) * w0;
-            const bfloat128 y11 = v_bf16_ld_tnsr_b((int5){d + 128, t + 1, 0, 0, 0}, raw, SW_L0CS) * w1;
+            const bfloat128 y00 = (v_bf16_ld_tnsr_b((int5){d,       t + 0, 0, 0, 0}, raw, SW_L0CS) * xb0) * w0;
+            const bfloat128 y01 = (v_bf16_ld_tnsr_b((int5){d + 128, t + 0, 0, 0, 0}, raw, SW_L0CS) * xb0) * w1;
+            const bfloat128 y10 = (v_bf16_ld_tnsr_b((int5){d,       t + 1, 0, 0, 0}, raw, SW_L0CS) * xb1) * w0;
+            const bfloat128 y11 = (v_bf16_ld_tnsr_b((int5){d + 128, t + 1, 0, 0, 0}, raw, SW_L0CS) * xb1) * w1;
             m15_p2_buf[g + 0] = y00;      m15_p2_buf[g + 1] = y01;
             m15_p2_buf[52 + g + 0] = y10; m15_p2_buf[52 + g + 1] = y11;
             s00 = v_bf16_mac_acc32_b(y00, y00, s00, 0); s01 = v_bf16_mac_acc32_b(y01, y01, s01, 0);
             s10 = v_bf16_mac_acc32_b(y10, y10, s10, 0); s11 = v_bf16_mac_acc32_b(y11, y11, s11, 0);
         }
-        const float64 ip0f = m5_rsqrt64(m5_r_sum64((s00.v1 + s00.v2) + (s01.v1 + s01.v2)) * inv_h + pe0);
-        const float64 ip1f = m5_rsqrt64(m5_r_sum64((s10.v1 + s10.v2) + (s11.v1 + s11.v2)) * inv_h + pe1);
+        const float64 ip0f = m5_rsqrt64(m5_r_sum64((s00.v1 + s00.v2) + (s01.v1 + s01.v2)) * inv_h + post_eps);
+        const float64 ip1f = m5_rsqrt64(m5_r_sum64((s10.v1 + s10.v2) + (s11.v1 + s11.v2)) * inv_h + post_eps);
         const bfloat128 ip0 = v_convert_f32_to_bf16_all_b((float64_pair_t){ip0f, ip0f});
         const bfloat128 ip1 = v_convert_f32_to_bf16_all_b((float64_pair_t){ip1f, ip1f});
         s00 = (float128){0}; s01 = (float128){0}; s10 = (float128){0}; s11 = (float128){0};
@@ -119,30 +118,49 @@ void main(tensor prev_h, tensor raw, tensor prev_xsc, tensor prev_wsc, tensor po
     if (t < end[0]) {
         const float64 xf0 = v_f32_ld_tnsr_b((int5){0, t, 0, 0, 0}, prev_xsc);
         const bfloat128 xb0 = v_convert_f32_to_bf16_all_b((float64_pair_t){xf0, xf0});
-        float128 s00 = {0}, s01 = {0};
-        for (int g = 0; g < 52; g += 2) {
+        float128 s0 = {0}, s1 = {0}, s2 = {0}, s3 = {0};
+        #pragma loop_unroll(1)
+        for (int g = 0; g < 52; g += 4) {
             const int d = g << 7;
-            const bfloat128 y0 = (v_bf16_ld_tnsr_b((int5){d,       t, 0, 0, 0}, raw) * xb0) * m15_p2_wsc[g + 0];
-            const bfloat128 y1 = (v_bf16_ld_tnsr_b((int5){d + 128, t, 0, 0, 0}, raw) * xb0) * m15_p2_wsc[g + 1];
+            const bfloat128 y0 = (v_bf16_ld_tnsr_b((int5){d,       t, 0, 0, 0}, raw, SW_L0CS) * xb0) * m15_p2_wsc[g + 0];
+            const bfloat128 y1 = (v_bf16_ld_tnsr_b((int5){d + 128, t, 0, 0, 0}, raw, SW_L0CS) * xb0) * m15_p2_wsc[g + 1];
+            const bfloat128 y2 = (v_bf16_ld_tnsr_b((int5){d + 256, t, 0, 0, 0}, raw, SW_L0CS) * xb0) * m15_p2_wsc[g + 2];
+            const bfloat128 y3 = (v_bf16_ld_tnsr_b((int5){d + 384, t, 0, 0, 0}, raw, SW_L0CS) * xb0) * m15_p2_wsc[g + 3];
             m15_p2_buf[g + 0] = y0; m15_p2_buf[g + 1] = y1;
-            s00 = v_bf16_mac_acc32_b(y0, y0, s00, 0); s01 = v_bf16_mac_acc32_b(y1, y1, s01, 0);
+            m15_p2_buf[g + 2] = y2; m15_p2_buf[g + 3] = y3;
+            s0 = v_bf16_mac_acc32_b(y0, y0, s0, 0); s1 = v_bf16_mac_acc32_b(y1, y1, s1, 0);
+            s2 = v_bf16_mac_acc32_b(y2, y2, s2, 0); s3 = v_bf16_mac_acc32_b(y3, y3, s3, 0);
         }
-        const float64 ip0f = m5_rsqrt64(m5_r_sum64((s00.v1 + s00.v2) + (s01.v1 + s01.v2)) * inv_h + post_eps);
+        s0.v1 += s2.v1; s0.v2 += s2.v2;
+        s1.v1 += s3.v1; s1.v2 += s3.v2;
+        const float64 ip0f = m5_rsqrt64(m5_r_sum64((s0.v1 + s0.v2) + (s1.v1 + s1.v2)) * inv_h + post_eps);
         const bfloat128 ip0 = v_convert_f32_to_bf16_all_b((float64_pair_t){ip0f, ip0f});
-        s00 = (float128){0}; s01 = (float128){0}; bfloat128 mx0 = 0;
-        for (int g = 0; g < 52; g += 2) {
+        s0 = (float128){0}; s1 = (float128){0}; s2 = (float128){0}; s3 = (float128){0};
+        bfloat128 mx0 = 0, mx1 = 0;
+        #pragma loop_unroll(1)
+        for (int g = 0; g < 52; g += 4) {
             const int d = g << 7;
-            const bfloat128 h0 = v_bf16_ld_tnsr_b((int5){d,       t, 0, 0, 0}, prev_h) + (m15_p2_buf[g + 0] * ip0) * m15_p2_pw1[g + 0];
-            const bfloat128 h1 = v_bf16_ld_tnsr_b((int5){d + 128, t, 0, 0, 0}, prev_h) + (m15_p2_buf[g + 1] * ip0) * m15_p2_pw1[g + 1];
+            const bfloat128 h0 = v_bf16_ld_tnsr_b((int5){d,       t, 0, 0, 0}, prev_h, SW_L0CS) + ((m15_p2_buf[g + 0] * ip0) * m15_p2_pw1[g + 0]);
+            const bfloat128 h1 = v_bf16_ld_tnsr_b((int5){d + 128, t, 0, 0, 0}, prev_h, SW_L0CS) + ((m15_p2_buf[g + 1] * ip0) * m15_p2_pw1[g + 1]);
+            const bfloat128 h2 = v_bf16_ld_tnsr_b((int5){d + 256, t, 0, 0, 0}, prev_h, SW_L0CS) + ((m15_p2_buf[g + 2] * ip0) * m15_p2_pw1[g + 2]);
+            const bfloat128 h3 = v_bf16_ld_tnsr_b((int5){d + 384, t, 0, 0, 0}, prev_h, SW_L0CS) + ((m15_p2_buf[g + 3] * ip0) * m15_p2_pw1[g + 3]);
             v_bf16_st_tnsr((int5){d,       t, 0, 0, 0}, h_out, h0);
             v_bf16_st_tnsr((int5){d + 128, t, 0, 0, 0}, h_out, h1);
-            s00 = v_bf16_mac_acc32_b(h0, h0, s00, 0); s01 = v_bf16_mac_acc32_b(h1, h1, s01, 0);
+            v_bf16_st_tnsr((int5){d + 256, t, 0, 0, 0}, h_out, h2);
+            v_bf16_st_tnsr((int5){d + 384, t, 0, 0, 0}, h_out, h3);
+            s0 = v_bf16_mac_acc32_b(h0, h0, s0, 0); s1 = v_bf16_mac_acc32_b(h1, h1, s1, 0);
+            s2 = v_bf16_mac_acc32_b(h2, h2, s2, 0); s3 = v_bf16_mac_acc32_b(h3, h3, s3, 0);
             const bfloat128 z0 = h0 * m15_p2_nw[g + 0], z1 = h1 * m15_p2_nw[g + 1];
+            const bfloat128 z2 = h2 * m15_p2_nw[g + 2], z3 = h3 * m15_p2_nw[g + 3];
             m15_p2_buf[g + 0] = z0; m15_p2_buf[g + 1] = z1;
+            m15_p2_buf[g + 2] = z2; m15_p2_buf[g + 3] = z3;
             mx0 = v_bf16_max_b(mx0, v_bf16_max_b(v_bf16_abs_b(z0), v_bf16_abs_b(z1)));
+            mx1 = v_bf16_max_b(mx1, v_bf16_max_b(v_bf16_abs_b(z2), v_bf16_abs_b(z3)));
         }
-        const float64 j0 = m5_rsqrt64(m5_r_sum64((s00.v1 + s00.v2) + (s01.v1 + s01.v2)) * inv_h + rms_eps);
-        const float64_pair_t f0 = v_convert_bf16_to_f32_all_b(mx0);
+        s0.v1 += s2.v1; s0.v2 += s2.v2;
+        s1.v1 += s3.v1; s1.v2 += s3.v2;
+        const float64 j0 = m5_rsqrt64(m5_r_sum64((s0.v1 + s0.v2) + (s1.v1 + s1.v2)) * inv_h + rms_eps);
+        const float64_pair_t f0 = v_convert_bf16_to_f32_all_b(v_bf16_max_b(mx0, mx1));
         const float64 sc0 = (m5_r_max64(v_f32_max_b(f0.v1, f0.v2)) * j0 + 1.0e-8f) * (1.0f / 240.0f);
         const float64 q0 = j0 * m15_recip_fast64(sc0);
         const bfloat128 qb0 = v_convert_f32_to_bf16_all_b((float64_pair_t){q0, q0});

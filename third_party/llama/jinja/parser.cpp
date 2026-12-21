@@ -429,8 +429,25 @@ private:
             bool negate = false;
             if (is_identifier("not")) { ++current; negate = true; }
             auto test_id = parse_primary_expression();
-            // FIXME: tests can also be expressed like this: if x is eq 3
-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
+            if (is(token::open_paren)) {
+                test_id = parse_call_expression(std::move(test_id));
+            } else if (is_type<identifier>(test_id)) {
+                // Tests can also be expressed with a single unparenthesized argument:
+                // `if x is eq 3`, `x is [not] sameas false`. This operates on parsed tokens, so
+                // string literals and identifiers are never rewritten.
+                const identifier * id = dynamic_cast<const identifier *>(test_id.get());
+                static const char * const binary_tests[] = {
+                    "sameas", "eq", "equalto", "ne", "lt", "lessthan", "le",
+                    "gt", "greaterthan", "ge", "divisibleby", "in",
+                };
+                const bool is_binary_test = id != nullptr &&
+                    std::find(std::begin(binary_tests), std::end(binary_tests), id->val) != std::end(binary_tests);
+                if (is_binary_test) {
+                    statements args;
+                    args.push_back(parse_filter_expression());
+                    test_id = mk_stmt<call_expression>(start_pos, std::move(test_id), std::move(args));
+                }
+            }
             operand = mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }
         return operand;

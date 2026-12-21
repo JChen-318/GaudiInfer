@@ -234,7 +234,6 @@ void main(tensor o_all, tensor m_all, tensor l_all, tensor g_sig, tensor o_f8, t
                         mx1 = v_bf16_max_b(mx1, v_bf16_abs_b(y1));
                     }
                     const bfloat128 mxs[2] = {mx0, mx1};
-                    #pragma loop_unroll(2)
                     for (int r = 0; r < 2; ++r) {
                         const float64_pair_t mf = v_convert_bf16_to_f32_all_b(mxs[r]);
                         const float64 sc_v = (m5_r_max64(v_f32_max_b(mf.v1, mf.v2)) + 1.0e-8f) * (1.0f / 240.0f);
@@ -340,7 +339,6 @@ void main(tensor o_all, tensor m_all, tensor l_all, tensor g_sig, tensor o_f8, t
                     mx1 = v_bf16_max_b(mx1, v_bf16_abs_b(y1));
                 }
                 const bfloat128 mxs[2] = {mx0, mx1};
-                #pragma loop_unroll(2)
                 for (int r = 0; r < 2; ++r) {
                     const float64_pair_t mf = v_convert_bf16_to_f32_all_b(mxs[r]);
                     const float64 sc_v = (m5_r_max64(v_f32_max_b(mf.v1, mf.v2)) + 1.0e-8f) * (1.0f / 240.0f);

@@ -148,10 +148,11 @@ Tokenizer::Tokenizer(const std::string& path) {
         const auto content = a.at("content").get<std::string>();
         bytes_[size_t(id)] = content;
         bool is_sp = a.value("special", false);
-        // Keep structural reasoning/tool tags visible when skip_special_tokens=true so Qwen3Parser splits
-        // reasoning_content / content / tool_calls on Qwen4 (which marks these 4 tags special=true, unlike Qwen3.8).
+        // Keep structural reasoning/tool tags visible when skip_special_tokens=true so Qwen3Parser / MuseParser split
+        // reasoning_content / content / tool_calls on Qwen4 and Muse (which mark these tags special=true).
         if (content == "<think>" || content == "</think>" ||
-            content == "<tool_call>" || content == "</tool_call>")
+            content == "<tool_call>" || content == "</tool_call>" ||
+            content == "<|start|>" || content == "<|message|>" || content == "<|eom|>")
             is_sp = false;
         special_[size_t(id)] = is_sp;
         added_.push_back({content, id});
