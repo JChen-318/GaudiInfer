@@ -293,11 +293,16 @@ public:
                 std::string tname = m.value("name", "");
                 if (tname.empty() && m.contains("tool_call_id") && m["tool_call_id"].is_string()) {
                     const std::string tcid = m["tool_call_id"].get<std::string>();
-                    for (const auto& pm : msgs) {
+                    // Search backwards from preceding messages only: a tool output at index i can only
+                    // belong to an earlier assistant tool_call, never a future turn (prevents prefix
+                    // invalidation if historical messages contain duplicate tool_call_ids like "call_1").
+                    for (size_t j = i; j-- > 0 && tname.empty();) {
+                        const auto& pm = msgs[j];
                         if (pm.contains("tool_calls") && pm["tool_calls"].is_array()) {
                             for (const auto& tc : pm["tool_calls"]) {
                                 if (tc.value("id", "") == tcid && tc.contains("function")) {
                                     tname = tc["function"].value("name", "");
+                                    if (!tname.empty()) break;
                                 }
                             }
                         }

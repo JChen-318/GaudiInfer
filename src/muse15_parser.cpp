@@ -219,7 +219,8 @@ void Muse15Parser::flush_tool_body(ParserDelta& d) {
             ppos = (pe == std::string::npos) ? inner.size() : (pe + p_close.size());
         }
         ToolCallOut tc;
-        tc.id = "call_" + std::to_string(++calls_);
+        ++calls_;
+        tc.id = random_id("call_");
         tc.name = fn_name;
         tc.arguments = args.dump();
         d.tool_calls.push_back(std::move(tc));
