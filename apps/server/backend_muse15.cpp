@@ -22,12 +22,14 @@
 #include <filesystem>
 #include <initializer_list>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace g2e::server {
@@ -65,6 +67,78 @@ struct ClearEmbedSpansGuard {
         if (direct) direct->clear_embed_spans();
     }
 };
+
+using MuseChunkKey = std::array<uint8_t, 32>;
+
+struct MuseChunkKeyHash {
+    size_t operator()(const MuseChunkKey& k) const noexcept {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < 32; i += 8) {
+            uint64_t w = 0;
+            std::memcpy(&w, k.data() + i, sizeof(w));
+            h ^= w;
+            h *= 0x100000001b3ull;
+        }
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+        return size_t(h);
+    }
+};
+
+static constexpr uint32_t kMusePcChunk = 2048u;
+
+std::vector<MuseChunkKey> compute_muse_chunk_keys(const std::vector<int32_t>& tokens,
+                                                  const std::vector<MuseMediaSpanKey>& media,
+                                                  uint32_t n_chunks) {
+    std::vector<MuseChunkKey> keys;
+    keys.reserve(n_chunks);
+    MuseChunkKey prev{};
+    std::vector<uint8_t> buf;
+    buf.reserve(32u + 4u + size_t(kMusePcChunk) * 4u + 256u);
+    auto append_u32 = [&](uint32_t v) {
+        buf.push_back(uint8_t(v & 0xffu));
+        buf.push_back(uint8_t((v >> 8) & 0xffu));
+        buf.push_back(uint8_t((v >> 16) & 0xffu));
+        buf.push_back(uint8_t((v >> 24) & 0xffu));
+    };
+    for (uint32_t c = 0; c < n_chunks; ++c) {
+        const uint64_t c_beg = uint64_t(c) * kMusePcChunk;
+        const uint64_t c_end = c_beg + kMusePcChunk;
+        buf.clear();
+        if (c == 0) {
+            static constexpr uint8_t kTag[8] = {'M', '1', '5', 'P', 'C', 'V', '1', 0};
+            buf.insert(buf.end(), kTag, kTag + sizeof(kTag));
+        } else {
+            buf.insert(buf.end(), prev.begin(), prev.end());
+        }
+        append_u32(c);
+        for (uint32_t i = 0; i < kMusePcChunk; ++i) {
+            append_u32(uint32_t(tokens[size_t(c_beg) + i]));
+        }
+        // Commit every media span intersecting [c_beg, c_end) with its exact SHA-256 digest.
+        uint32_t n_ov = 0;
+        const size_t cnt_off = buf.size();
+        append_u32(0u);
+        for (const auto& sp : media) {
+            const uint64_t sp_beg = uint64_t(sp.tok_start);
+            const uint64_t sp_end = sp_beg + uint64_t(sp.tok_len);
+            if (sp_beg < c_end && sp_end > c_beg) {
+                ++n_ov;
+                append_u32(sp.tok_start);
+                append_u32(sp.tok_len);
+                buf.insert(buf.end(), sp.sha256.begin(), sp.sha256.end());
+            }
+        }
+        buf[cnt_off + 0] = uint8_t(n_ov & 0xffu);
+        buf[cnt_off + 1] = uint8_t((n_ov >> 8) & 0xffu);
+        buf[cnt_off + 2] = uint8_t((n_ov >> 16) & 0xffu);
+        buf[cnt_off + 3] = uint8_t((n_ov >> 24) & 0xffu);
+        prev = sha256_bytes(buf.data(), buf.size());
+        keys.push_back(prev);
+    }
+    return keys;
+}
 
 class Muse15Backend final : public ServerBackend {
 public:
@@ -262,23 +336,24 @@ public:
             {"hits", muse_vf_hits_.load(std::memory_order_relaxed)},
             {"misses", muse_vf_misses_.load(std::memory_order_relaxed)}};
 
-        j["prefix_cache"] = {{"host_gib", 0.0},
-                             {"host_budget_gib", pc_reported_budget_gib_.load(std::memory_order_relaxed)},
+        j["prefix_cache"] = {{"host_gib", double(pc_host_bytes_.load(std::memory_order_relaxed)) / double(1ull << 30)},
+                             {"host_budget_gib", double(pc_host_budget_.load(std::memory_order_relaxed)) / double(1ull << 30)},
                              {"disk_gib", 0.0},
-                             {"spare_pinned_gib", 0.0},
-                             {"chunks", swa_ckpts_.size()},
-                             {"snapshots", resident_tokens_.empty() ? 0 : 1},
+                             {"spare_pinned_gib", double(pc_spare_pinned_bytes_.load(std::memory_order_relaxed)) / double(1ull << 30)},
+                             {"chunks", pc_chunks_.load(std::memory_order_relaxed)},
+                             {"snapshots", pc_snapshots_.load(std::memory_order_relaxed)},
                              {"hits", pc_hits_.load(std::memory_order_relaxed)},
                              {"misses", pc_misses_.load(std::memory_order_relaxed)},
                              {"restored_tokens", pc_restored_tokens_.load(std::memory_order_relaxed)}};
     }
 
-    ojson prefix_budget_response(double requested_gb) override {
-        const double clamped = std::clamp(requested_gb, 0.0, 512.0);
-        pc_reported_budget_gib_.store(clamped, std::memory_order_relaxed);
-        return {{"ok", true}, {"host_budget_gib", clamped}, {"host_gib", 0.0},
-                {"spare_pinned_gib", 0.0}, {"chunks", swa_ckpts_.size()},
-                {"snapshots", resident_tokens_.empty() ? 0 : 1}};
+    ojson prefix_budget_response(double /*requested_gb*/) override {
+        return {{"ok", true},
+                {"host_budget_gib", double(pc_host_budget_.load(std::memory_order_relaxed)) / double(1ull << 30)},
+                {"host_gib", double(pc_host_bytes_.load(std::memory_order_relaxed)) / double(1ull << 30)},
+                {"spare_pinned_gib", double(pc_spare_pinned_bytes_.load(std::memory_order_relaxed)) / double(1ull << 30)},
+                {"chunks", pc_chunks_.load(std::memory_order_relaxed)},
+                {"snapshots", pc_snapshots_.load(std::memory_order_relaxed)}};
     }
 
     std::string banner_suffix() const override {
@@ -326,13 +401,428 @@ private:
     size_t max_swa_ckpts_ = 48;
     uint64_t swa_ring_bytes_ = 0;
 
-    std::atomic<double> pc_reported_budget_gib_{0.0};
+    // Multi-Session 2048-Chunk Global KV + SWA/DFlash-2 Host RAM PrefixCache
+    struct LruNode {
+        bool is_snap = false;
+        uint64_t snap_id = 0;
+        MuseChunkKey chunk_key{};
+    };
+    struct HostChunk {
+        MuseChunkKey key{};
+        uint32_t chunk_idx = 0;
+        bool has_vc = false;
+        uint64_t global_bytes = 0;
+        uint64_t vc_bytes = 0;
+        uint64_t bytes = 0;
+        std::unique_ptr<uint8_t[], FreeDeleter> buf;
+        std::list<LruNode>::iterator lru_it;
+    };
+    struct HostSnap {
+        uint64_t id = 0;
+        uint32_t pos = 0;
+        uint32_t ring_hi = 0;
+        uint32_t ring_rows = 0;
+        uint32_t tail_rows = 0;
+        bool has_df2_vc = false;
+        bool has_df2_ring = false;
+        uint32_t df2_ring_rows = 0;
+        uint32_t df2_swa_lo = 0;
+        uint32_t df2_swa_hi = 0;
+        std::vector<int32_t> tokens;
+        std::vector<MuseMediaSpanKey> media;
+        std::vector<MuseChunkKey> chunk_keys;
+        uint64_t ring_bytes = 0;
+        uint64_t tail_global_bytes = 0;
+        uint64_t tail_vc_bytes = 0;
+        uint64_t df2_ring_bytes = 0;
+        uint64_t bytes = 0;
+        std::unique_ptr<uint8_t[], FreeDeleter> buf;
+        std::list<LruNode>::iterator lru_it;
+    };
+    static constexpr uint64_t kPcStageBytes = 80ull << 20;  // 80 MiB pinned staging (fits 78 MiB 39L rings in 1 sync)
+    std::unique_ptr<HostBuffer> pc_stage_;
+    std::unordered_map<MuseChunkKey, HostChunk, MuseChunkKeyHash> host_chunks_;
+    std::unordered_map<uint64_t, HostSnap> host_snaps_;
+    std::list<LruNode> host_lru_;  // front = MRU, back = LRU
+    uint64_t host_bytes_ = 0;
+    uint64_t host_budget_ = 0;
+    uint64_t next_snap_id_ = 1;
+
+    std::atomic<uint64_t> pc_host_bytes_{0}, pc_host_budget_{0}, pc_spare_pinned_bytes_{0};
+    std::atomic<size_t> pc_chunks_{0}, pc_snapshots_{0};
     std::atomic<uint64_t> pc_hits_{0}, pc_misses_{0}, pc_restored_tokens_{0};
     std::atomic<uint64_t> spec_draft_calls_{0}, spec_draft_tokens_{0}, spec_accepted_tokens_{0};
     std::atomic<uint64_t> spec_draft_us_{0}, spec_verify_us_{0};
     std::atomic<uint64_t> muse_vision_encodes_{0}, muse_video_encodes_{0}, muse_video_groups_encoded_{0};
     std::atomic<size_t> muse_vf_entries_{0};
     std::atomic<uint64_t> muse_vf_used_bytes_{0}, muse_vf_budget_live_{0}, muse_vf_hits_{0}, muse_vf_misses_{0};
+
+    void publish_pc_stats() {
+        pc_host_bytes_.store(host_bytes_, std::memory_order_relaxed);
+        pc_host_budget_.store(host_budget_, std::memory_order_relaxed);
+        pc_spare_pinned_bytes_.store(pc_stage_ ? pc_stage_->size() : 0ull, std::memory_order_relaxed);
+        pc_chunks_.store(host_chunks_.size(), std::memory_order_relaxed);
+        pc_snapshots_.store(host_snaps_.size(), std::memory_order_relaxed);
+    }
+
+    HostBuffer& ensure_pc_stage() {
+        if (!pc_stage_) {
+            pc_stage_ = std::make_unique<HostBuffer>(*dev, kPcStageBytes);
+            publish_pc_stats();
+        }
+        return *pc_stage_;
+    }
+
+    void host_pc_touch_chunk(const MuseChunkKey& key) {
+        auto it = host_chunks_.find(key);
+        if (it == host_chunks_.end()) return;
+        host_lru_.splice(host_lru_.begin(), host_lru_, it->second.lru_it);
+    }
+
+    void host_pc_touch_snap(HostSnap& sn) {
+        host_lru_.splice(host_lru_.begin(), host_lru_, sn.lru_it);
+    }
+
+    void host_pc_drop_snap(uint64_t snap_id) {
+        auto it = host_snaps_.find(snap_id);
+        if (it == host_snaps_.end()) return;
+        host_bytes_ -= it->second.bytes;
+        host_lru_.erase(it->second.lru_it);
+        host_snaps_.erase(it);
+    }
+
+    void host_pc_drop_chunk(const MuseChunkKey& key) {
+        auto it = host_chunks_.find(key);
+        if (it == host_chunks_.end()) return;
+        host_bytes_ -= it->second.bytes;
+        host_lru_.erase(it->second.lru_it);
+        host_chunks_.erase(it);
+        // Prune any snapshot referencing this evicted chunk so dead snapshots never waste RAM.
+        std::vector<uint64_t> dead;
+        for (const auto& [sid, sn] : host_snaps_) {
+            for (const auto& ck : sn.chunk_keys) {
+                if (ck == key) { dead.push_back(sid); break; }
+            }
+        }
+        for (uint64_t sid : dead) host_pc_drop_snap(sid);
+    }
+
+    void host_pc_clear() {
+        host_snaps_.clear();
+        host_chunks_.clear();
+        host_lru_.clear();
+        host_bytes_ = 0;
+        publish_pc_stats();
+    }
+
+    bool host_pc_make_room(uint64_t need_bytes, const std::vector<MuseChunkKey>* pinned_chunks = nullptr) {
+        if (need_bytes > host_budget_) return false;
+        auto is_pinned = [&](const MuseChunkKey& ck) {
+            if (!pinned_chunks) return false;
+            for (const auto& pk : *pinned_chunks) {
+                if (pk == ck) return true;
+            }
+            return false;
+        };
+        auto rit = host_lru_.end();
+        while (host_bytes_ + need_bytes > host_budget_ && !host_lru_.empty()) {
+            if (rit == host_lru_.begin()) break;
+            --rit;
+            const LruNode node = *rit;
+            if (!node.is_snap && is_pinned(node.chunk_key)) continue;
+            // Drop the entry and restart scan from LRU tail (drop_chunk may erase dependent snaps).
+            if (node.is_snap) host_pc_drop_snap(node.snap_id);
+            else host_pc_drop_chunk(node.chunk_key);
+            rit = host_lru_.end();
+        }
+        publish_pc_stats();
+        return (host_bytes_ + need_bytes <= host_budget_);
+    }
+
+    void apply_pending_prefix_budget() {
+        uint64_t req = 0;
+        {
+            std::lock_guard lk(cfg_mu);
+            if (!prefix_budget_pending) return;
+            req = prefix_budget_req;
+        }
+        host_budget_ = prefix_cache_enabled_ ? req : 0ull;
+        if (host_budget_ == 0ull) {
+            host_pc_clear();
+            pc_stage_.reset();
+        } else {
+            host_pc_make_room(0ull);
+        }
+        publish_pc_stats();
+        std::fprintf(stderr,
+                     "[g2e] muse15 host-RAM prefix cache budget updated: %.2f GiB (resident %.2f GiB, %zu chunks, %zu snaps)\n",
+                     double(host_budget_) / double(1ull << 30),
+                     double(host_bytes_) / double(1ull << 30),
+                     host_chunks_.size(), host_snaps_.size());
+        {
+            std::lock_guard lk(cfg_mu);
+            prefix_budget_pending = false;
+        }
+        cfg_cv.notify_all();
+    }
+
+    void host_pc_save(uint32_t slot, const std::vector<int32_t>& tokens, uint32_t pos,
+                      uint32_t ring_hi, const std::vector<MuseMediaSpanKey>& media) {
+        if (!prefix_cache_enabled_ || host_budget_ == 0ull || !m15) return;
+        const uint32_t min_len = media.empty() ? 64u : 16u;
+        if (pos < min_len || pos > tokens.size()) return;
+        if (m15->slot_position(slot) != pos) return;
+        if (muse_cuts_any_media(media, pos)) return;
+
+        const bool save_df2 = (use_spec && df2 != nullptr);
+        const bool save_vc = save_df2 && df2->vc_enabled() && (pos <= df2->vc_cap());
+        const bool save_df2_ring = save_df2 && !save_vc;
+        if (save_df2 && df2->ctx_pos(slot) != pos) return;
+
+        const uint32_t whole = pos / kMusePcChunk;
+        const uint32_t tail = pos % kMusePcChunk;
+        const auto pref_media = muse_media_in_prefix(media, pos);
+        const auto chunk_keys = compute_muse_chunk_keys(tokens, pref_media, whole);
+
+        const uint64_t g_row_b = m15->global_kv_row_bytes();
+        const uint64_t vc_row_b = save_vc ? df2->vc_raw_row_bytes() : 0ull;
+        const uint64_t chunk_g_b = uint64_t(kMusePcChunk) * g_row_b;
+        const uint64_t chunk_vc_b = uint64_t(kMusePcChunk) * vc_row_b;
+        const uint64_t chunk_tot_b = chunk_g_b + chunk_vc_b;
+
+        try {
+            // 1. Save any missing 2048-token chunks (Target Global KV + optional DFlash2 VC raw KV).
+            for (uint32_t c = 0; c < whole; ++c) {
+                const auto& ck = chunk_keys[c];
+                auto it = host_chunks_.find(ck);
+                if (it != host_chunks_.end()) {
+                    if (!save_vc || it->second.has_vc) {
+                        host_pc_touch_chunk(ck);
+                        continue;
+                    }
+                    host_pc_drop_chunk(ck);
+                }
+                if (!host_pc_make_room(chunk_tot_b, &chunk_keys)) {
+                    publish_pc_stats();
+                    return;
+                }
+                HostBuffer& stage = ensure_pc_stage();
+                HostChunk item;
+                item.key = ck;
+                item.chunk_idx = c;
+                item.has_vc = save_vc;
+                item.global_bytes = chunk_g_b;
+                item.vc_bytes = chunk_vc_b;
+                item.bytes = chunk_tot_b;
+                item.buf = alloc_snap_host(chunk_tot_b);
+                m15->save_global_kv_host(slot, c * kMusePcChunk, kMusePcChunk, item.buf.get(), stage);
+                if (save_vc) {
+                    df2->save_vc_raw_host(slot, c * kMusePcChunk, kMusePcChunk, item.buf.get() + chunk_g_b, stage);
+                }
+                host_lru_.push_front(LruNode{false, 0, ck});
+                item.lru_it = host_lru_.begin();
+                host_bytes_ += item.bytes;
+                host_chunks_.emplace(ck, std::move(item));
+            }
+
+            // 2. Deduplicate exact existing snapshot.
+            for (auto& [sid, sn] : host_snaps_) {
+                (void)sid;
+                if (sn.pos == pos && sn.ring_hi == ring_hi &&
+                    sn.has_df2_vc == save_vc && sn.has_df2_ring == save_df2_ring &&
+                    sn.media == pref_media &&
+                    sn.tokens.size() == pos &&
+                    std::equal(sn.tokens.begin(), sn.tokens.end(), tokens.begin())) {
+                    host_pc_touch_snap(sn);
+                    for (const auto& ck : sn.chunk_keys) host_pc_touch_chunk(ck);
+                    publish_pc_stats();
+                    return;
+                }
+            }
+
+            // 3. Save snapshot (39L SWA rings + open tail global KV + optional VC raw tail / DFlash2 ring).
+            const uint32_t ring_rows = std::min<uint32_t>(std::max(ring_hi, pos), Muse15Direct::kLocalRingCap);
+            const uint64_t ring_b = m15->local_rings_bytes_for(ring_rows);
+            const uint64_t tail_g_b = uint64_t(tail) * g_row_b;
+            const uint64_t tail_vc_b = save_vc ? (uint64_t(tail) * vc_row_b) : 0ull;
+            const uint32_t df2_ring_rows = save_df2_ring ? std::min<uint32_t>(pos, df2->config().sliding_window) : 0u;
+            const uint64_t df2_ring_b = save_df2_ring ? (uint64_t(df2_ring_rows) * df2->ring_row_bytes()) : 0ull;
+            const uint64_t snap_tot_b = ring_b + tail_g_b + tail_vc_b + df2_ring_b;
+
+            if (snap_tot_b == 0ull || !host_pc_make_room(snap_tot_b, &chunk_keys)) {
+                publish_pc_stats();
+                return;
+            }
+            HostBuffer& stage = ensure_pc_stage();
+            HostSnap sn;
+            sn.id = next_snap_id_++;
+            sn.pos = pos;
+            sn.ring_hi = std::max(ring_hi, pos);
+            sn.ring_rows = ring_rows;
+            sn.tail_rows = tail;
+            sn.has_df2_vc = save_vc;
+            sn.has_df2_ring = save_df2_ring;
+            sn.df2_ring_rows = df2_ring_rows;
+            if (save_df2_ring) {
+                sn.df2_swa_lo = df2->swa_valid_lo(slot);
+                sn.df2_swa_hi = df2->swa_valid_hi(slot);
+            }
+            sn.tokens.assign(tokens.begin(), tokens.begin() + long(pos));
+            sn.media = pref_media;
+            sn.chunk_keys = chunk_keys;
+            sn.ring_bytes = ring_b;
+            sn.tail_global_bytes = tail_g_b;
+            sn.tail_vc_bytes = tail_vc_b;
+            sn.df2_ring_bytes = df2_ring_b;
+            sn.bytes = snap_tot_b;
+            sn.buf = alloc_snap_host(snap_tot_b);
+
+            uint64_t off = 0;
+            if (ring_b > 0) {
+                m15->save_local_rings_host(slot, ring_rows, sn.buf.get() + off, stage);
+                off += ring_b;
+            }
+            if (tail > 0) {
+                m15->save_global_kv_host(slot, whole * kMusePcChunk, tail, sn.buf.get() + off, stage);
+                off += tail_g_b;
+                if (save_vc) {
+                    df2->save_vc_raw_host(slot, whole * kMusePcChunk, tail, sn.buf.get() + off, stage);
+                    off += tail_vc_b;
+                }
+            }
+            if (save_df2_ring && df2_ring_rows > 0) {
+                df2->save_ring_host(slot, df2_ring_rows, sn.buf.get() + off, stage);
+                off += df2_ring_b;
+            }
+
+            host_lru_.push_front(LruNode{true, sn.id, {}});
+            sn.lru_it = host_lru_.begin();
+            host_bytes_ += sn.bytes;
+            const uint64_t sid = sn.id;
+            host_snaps_.emplace(sid, std::move(sn));
+            // Touch chunks AFTER snapshot so shared base chunks stay MRU above individual snapshots.
+            for (const auto& ck : chunk_keys) host_pc_touch_chunk(ck);
+            publish_pc_stats();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[g2e] muse15 host prefix cache save skipped: %s\n", e.what());
+            publish_pc_stats();
+        }
+    }
+
+    uint64_t host_pc_find_best(const std::vector<int32_t>& prompt,
+                               const std::vector<MuseMediaSpanKey>& req_media,
+                               uint32_t& out_lcp) const {
+        out_lcp = 0;
+        if (!prefix_cache_enabled_ || host_budget_ == 0ull || host_snaps_.empty() || prompt.size() <= 1u)
+            return 0ull;
+        const uint32_t T = uint32_t(prompt.size());
+        const uint32_t sw = m15->config().sliding_window;
+        const uint32_t ring_cap = Muse15Direct::kLocalRingCap;
+        const bool need_df2 = (use_spec && df2 != nullptr);
+        const bool vc_on = (need_df2 && df2->vc_enabled());
+
+        uint64_t best_id = 0;
+        uint32_t best_lcp = 0;
+        for (const auto& [sid, sn] : host_snaps_) {
+            if (need_df2) {
+                if (vc_on) {
+                    if (!sn.has_df2_vc && !sn.has_df2_ring) continue;
+                } else {
+                    if (!sn.has_df2_ring) continue;
+                }
+            }
+            size_t max_lcp = std::min<size_t>(sn.pos, size_t(T - 1u));
+            if (need_df2 && sn.has_df2_vc) {
+                max_lcp = std::min<size_t>(max_lcp, size_t(df2->vc_cap()));
+            }
+            if (max_lcp <= best_lcp) continue;
+            const uint32_t L = muse_longest_valid_prefix(sn.tokens, sn.media, prompt, req_media, max_lcp);
+            if (L <= best_lcp) continue;
+            if (need_df2 && sn.has_df2_ring && sn.pos > df2->config().sliding_window && L != sn.pos) continue;
+            const uint32_t need_from = (L > sw) ? (L - sw) : 0u;
+            if (sn.ring_hi > need_from + ring_cap) continue;
+
+            const uint32_t whole_L = L / kMusePcChunk;
+            const uint32_t tail_L = L % kMusePcChunk;
+            const uint32_t chunks_need = whole_L + ((tail_L > 0u && whole_L < sn.chunk_keys.size()) ? 1u : 0u);
+            if (chunks_need > sn.chunk_keys.size()) continue;
+            bool all_ok = true;
+            for (uint32_t c = 0; c < chunks_need; ++c) {
+                auto it = host_chunks_.find(sn.chunk_keys[c]);
+                if (it == host_chunks_.end() || (need_df2 && sn.has_df2_vc && !it->second.has_vc)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (!all_ok) continue;
+            best_id = sid;
+            best_lcp = L;
+        }
+        out_lcp = best_lcp;
+        return best_id;
+    }
+
+    void host_pc_restore(uint32_t slot, uint64_t snap_id, uint32_t lcp, uint32_t& out_ring_hi) {
+        auto sit = host_snaps_.find(snap_id);
+        if (sit == host_snaps_.end()) throw std::runtime_error("muse15_pc: snapshot missing on restore");
+        HostSnap& sn = sit->second;
+        HostBuffer& stage = ensure_pc_stage();
+        const uint32_t whole_L = lcp / kMusePcChunk;
+        const uint32_t tail_L = lcp % kMusePcChunk;
+        const bool need_df2 = (use_spec && df2 != nullptr);
+
+        // 1. Restore whole 2048-token chunks (Global KV + optional DFlash2 VC raw KV).
+        for (uint32_t c = 0; c < whole_L; ++c) {
+            const HostChunk& ck = host_chunks_.at(sn.chunk_keys[c]);
+            m15->load_global_kv_host(slot, c * kMusePcChunk, kMusePcChunk, ck.buf.get(), stage);
+            if (need_df2 && sn.has_df2_vc) {
+                df2->load_vc_raw_host(slot, c * kMusePcChunk, kMusePcChunk, ck.buf.get() + ck.global_bytes, stage);
+            }
+        }
+        // 2. Restore tail rows [whole_L * 2048, lcp) either from next whole chunk or from snapshot tail.
+        if (tail_L > 0u) {
+            if (whole_L < sn.chunk_keys.size()) {
+                const HostChunk& ck = host_chunks_.at(sn.chunk_keys[whole_L]);
+                m15->load_global_kv_host(slot, whole_L * kMusePcChunk, tail_L, ck.buf.get(), stage, kMusePcChunk);
+                if (need_df2 && sn.has_df2_vc) {
+                    df2->load_vc_raw_host(slot, whole_L * kMusePcChunk, tail_L,
+                                          ck.buf.get() + ck.global_bytes, stage, kMusePcChunk);
+                }
+            } else {
+                const uint64_t g_off = sn.ring_bytes;
+                m15->load_global_kv_host(slot, whole_L * kMusePcChunk, tail_L,
+                                         sn.buf.get() + g_off, stage, sn.tail_rows);
+                if (need_df2 && sn.has_df2_vc) {
+                    const uint64_t vc_off = sn.ring_bytes + sn.tail_global_bytes;
+                    df2->load_vc_raw_host(slot, whole_L * kMusePcChunk, tail_L,
+                                          sn.buf.get() + vc_off, stage, sn.tail_rows);
+                }
+            }
+        }
+        // 3. Restore 39L Local SWA-2048 rings.
+        if (sn.ring_bytes > 0) {
+            m15->load_local_rings_host(slot, sn.ring_rows, sn.buf.get(), stage);
+        }
+        // 4. Restore DFlash2 state.
+        if (need_df2) {
+            if (sn.has_df2_vc) {
+                df2->set_restored_state(slot, lcp, 0u, 0u, false);
+            } else if (sn.has_df2_ring) {
+                const uint64_t r_off = sn.ring_bytes + sn.tail_global_bytes + sn.tail_vc_bytes;
+                if (sn.df2_ring_rows > 0) {
+                    df2->load_ring_host(slot, sn.df2_ring_rows, sn.buf.get() + r_off, stage);
+                }
+                df2->set_restored_state(slot, lcp, sn.df2_swa_lo, sn.df2_swa_hi,
+                                        df2->vc_enabled() && lcp > df2->vc_cap());
+            }
+        }
+        out_ring_hi = sn.ring_hi;
+
+        // Touch snapshot then referenced chunks so chunks stay MRU above snapshot.
+        host_pc_touch_snap(sn);
+        const uint32_t chunks_used = whole_L + ((tail_L > 0u && whole_L < sn.chunk_keys.size()) ? 1u : 0u);
+        for (uint32_t c = 0; c < chunks_used; ++c) host_pc_touch_chunk(sn.chunk_keys[c]);
+    }
 
     void publish_vf_stats() {
         muse_vf_entries_.store(muse_vf_cache_.entries(), std::memory_order_relaxed);
@@ -382,6 +872,9 @@ private:
         }
         swa_ckpts_.clear();
         swa_pool_.clear();
+        host_pc_clear();
+        pc_stage_.reset();
+        publish_pc_stats();
         resident_tokens_.clear();
         resident_media_.clear();
         muse_vf_stage_.reset();
@@ -1038,9 +1531,16 @@ private:
         if (const char* ck_env = std::getenv("G2E_M15_SWA_CKPTS"); ck_env && *ck_env) {
             max_swa_ckpts_ = size_t(std::clamp(std::atoi(ck_env), 0, 128));
         }
+        {
+            const char* pgb = std::getenv("G2E_PREFIX_CACHE_GB");
+            const double gb = std::clamp(pgb && *pgb ? std::atof(pgb) : 64.0, 0.0, 512.0);
+            host_budget_ = prefix_cache_enabled_ ? uint64_t(gb * double(1ull << 30)) : 0ull;
+            publish_pc_stats();
+        }
         if (prefix_cache_enabled_) {
             std::fprintf(stderr,
-                         "[g2e] muse15 hybrid in-HBM LCP prefix reuse enabled (swa_ckpts=%zu x %.0f MiB = %.2f GiB max, G2E_M15_PREFIX_CACHE=0 disables)\n",
+                         "[g2e] muse15 hybrid in-HBM + Host-RAM PrefixCache enabled (host_budget=%.1f GiB, 2048-tok chunks, swa_ckpts=%zu x %.0f MiB = %.2f GiB max)\n",
+                         double(host_budget_) / double(1ull << 30),
                          max_swa_ckpts_, double(swa_ring_bytes_) / double(1ull << 20),
                          double(max_swa_ckpts_ * swa_ring_bytes_) / double(1ull << 30));
         }
@@ -1097,22 +1597,23 @@ private:
         const uint32_t ring_cap = Muse15Direct::kLocalRingCap;
         const bool vc_on = (use_spec && df2 && df2->vc_enabled());
 
-        // Compute exact lossless multimodal SHA-256 LCP against resident HBM KV + local ring + SWA checkpoints.
-        uint32_t lcp = 0;
+        // Compute exact lossless multimodal SHA-256 LCP against BOTH live HBM state and Host RAM PrefixCache.
+        uint32_t lcp_live = 0;
+        uint32_t raw_lcp = 0;
+        int best_ck = -1;
+        bool ring_ok = false;
         const char* reuse_src = "miss";
         if (prefix_cache_enabled_ && !resident_tokens_.empty() && T > 1u) {
             size_t max_lcp = std::min<size_t>(resident_tokens_.size(), size_t(T - 1u));
             if (use_spec && df2) max_lcp = std::min<size_t>(max_lcp, size_t(resident_df2_pos_));
             if (vc_on) max_lcp = std::min<size_t>(max_lcp, size_t(df2->vc_cap()));
-            lcp = muse_longest_valid_prefix(resident_tokens_, resident_media_, prompt, req_media, max_lcp);
-            const uint32_t raw_lcp = lcp;
-            const uint32_t need_from = (lcp > sw) ? (lcp - sw) : 0u;
-            const bool ring_ok = (resident_ring_hi_ <= need_from + ring_cap);
-            const bool df2_ok = !use_spec || (df2 && (vc_on || lcp == resident_df2_pos_));
-            if (lcp > 0u && ring_ok && df2_ok) {
-                reuse_src = "live";
+            raw_lcp = muse_longest_valid_prefix(resident_tokens_, resident_media_, prompt, req_media, max_lcp);
+            const uint32_t need_from = (raw_lcp > sw) ? (raw_lcp - sw) : 0u;
+            ring_ok = (resident_ring_hi_ <= need_from + ring_cap);
+            const bool df2_ok = !use_spec || (df2 && (vc_on || raw_lcp == resident_df2_pos_));
+            if (raw_lcp > 0u && ring_ok && df2_ok) {
+                lcp_live = raw_lcp;
             } else if (raw_lcp >= 2048u && (!use_spec || (df2 && vc_on))) {
-                int best_ck = -1;
                 for (int i = int(swa_ckpts_.size()) - 1; i >= 0; --i) {
                     const auto& ck = swa_ckpts_[size_t(i)];
                     if (ck.pos <= raw_lcp) {
@@ -1120,35 +1621,28 @@ private:
                         if (ck.ring_hi <= ck_need + ring_cap &&
                             muse_prefix_matches(resident_tokens_, ck.media_spans, prompt, req_media, ck.pos)) {
                             best_ck = i;
+                            lcp_live = ck.pos;
                             break;
                         }
                     }
                 }
-                if (best_ck >= 0) {
-                    const auto& ck = swa_ckpts_[size_t(best_ck)];
-                    m15->load_local_rings_dev(*ck.buf);
-                    lcp = ck.pos;
-                    resident_ring_hi_ = ck.ring_hi;
-                    reuse_src = "swa_ckpt";
-                } else {
-                    lcp = 0;
-                }
-            } else {
-                lcp = 0;
-            }
-            if (lcp == 0u || raw_lcp + 2048u < T) {
-                std::fprintf(stderr,
-                             "[muse15_pc] %s T=%u res=%zu df2=%u ring_hi=%u ckpts=%zu raw_lcp=%u used=%u ring_ok=%d vc=%d diff=(%d vs %d) prev=\"%s\" new=\"%s\"\n",
-                             reuse_src, T, resident_tokens_.size(), resident_df2_pos_, resident_ring_hi_,
-                             swa_ckpts_.size(), raw_lcp, lcp, int(ring_ok), int(vc_on),
-                             (size_t(raw_lcp) < resident_tokens_.size()) ? resident_tokens_[size_t(raw_lcp)] : -1,
-                             (size_t(raw_lcp) < prompt.size()) ? prompt[size_t(raw_lcp)] : -1,
-                             snippet_around(resident_tokens_, raw_lcp).c_str(),
-                             snippet_around(prompt, raw_lcp).c_str());
             }
         }
-        out_reused = lcp;
-        if (lcp > 0u) {
+
+        uint32_t lcp_host = 0;
+        const uint64_t best_host_snap = host_pc_find_best(prompt, req_media, lcp_host);
+
+        uint32_t lcp = 0;
+        if (lcp_live > 0u && lcp_live >= lcp_host) {
+            if (best_ck >= 0) {
+                const auto& ck = swa_ckpts_[size_t(best_ck)];
+                m15->load_local_rings_dev(*ck.buf);
+                resident_ring_hi_ = ck.ring_hi;
+                reuse_src = "swa_ckpt";
+            } else {
+                reuse_src = "live";
+            }
+            lcp = lcp_live;
             pc_hits_.fetch_add(1, std::memory_order_relaxed);
             pc_restored_tokens_.fetch_add(lcp, std::memory_order_relaxed);
             m15->set_position(lcp);
@@ -1157,12 +1651,45 @@ private:
             resident_media_ = muse_media_in_prefix(resident_media_, lcp);
             resident_df2_pos_ = lcp;
             truncate_swa_ckpts(lcp);
+        } else if (lcp_host > 0u && best_host_snap != 0ull) {
+            const auto rt0 = std::chrono::steady_clock::now();
+            uint32_t restored_ring_hi = lcp_host;
+            m15->reset();
+            if (df2) df2->reset_slot(0);
+            clear_resident_prefix();
+            host_pc_restore(0u, best_host_snap, lcp_host, restored_ring_hi);
+            lcp = lcp_host;
+            reuse_src = "host_ram";
+            pc_hits_.fetch_add(1, std::memory_order_relaxed);
+            pc_restored_tokens_.fetch_add(lcp, std::memory_order_relaxed);
+            m15->set_position(lcp);
+            resident_tokens_.assign(prompt.begin(), prompt.begin() + long(lcp));
+            resident_media_ = muse_media_in_prefix(req_media, lcp);
+            resident_ring_hi_ = restored_ring_hi;
+            resident_df2_pos_ = lcp;
+            const double rms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rt0).count();
+            std::fprintf(stderr,
+                         "[muse15_pc] host_ram restore T=%u reused=%u (%.1f%%) in %.1f ms (host=%.2f/%.1f GiB, chunks=%zu, snaps=%zu)\n",
+                         T, lcp, 100.0 * double(lcp) / double(T), rms,
+                         double(host_bytes_) / double(1ull << 30), double(host_budget_) / double(1ull << 30),
+                         host_chunks_.size(), host_snaps_.size());
         } else {
             pc_misses_.fetch_add(1, std::memory_order_relaxed);
             m15->reset();
             if (df2) df2->reset_slot(0);
             clear_resident_prefix();
         }
+        if (prefix_cache_enabled_ && (lcp == 0u || (lcp + 2048u < T && reuse_src[0] != 'h'))) {
+            std::fprintf(stderr,
+                         "[muse15_pc] %s T=%u res=%zu df2=%u ring_hi=%u ckpts=%zu raw_lcp=%u host_lcp=%u used=%u ring_ok=%d vc=%d diff=(%d vs %d) prev=\"%s\" new=\"%s\"\n",
+                         reuse_src, T, resident_tokens_.size(), resident_df2_pos_, resident_ring_hi_,
+                         swa_ckpts_.size(), raw_lcp, lcp_host, lcp, int(ring_ok), int(vc_on),
+                         (size_t(raw_lcp) < resident_tokens_.size()) ? resident_tokens_[size_t(raw_lcp)] : -1,
+                         (size_t(raw_lcp) < prompt.size()) ? prompt[size_t(raw_lcp)] : -1,
+                         snippet_around(resident_tokens_, raw_lcp).c_str(),
+                         snippet_around(prompt, raw_lcp).c_str());
+        }
+        out_reused = lcp;
 
         if (is_cancelled(job)) {
             out_aborted = true;
@@ -1218,10 +1745,16 @@ private:
                 resident_df2_pos_ = off + n;
             }
             off += n;
+            apply_pending_prefix_budget();
             if ((off % 4096u) == 0u && off >= 4096u && off < head_n) {
                 const uint32_t ck_need = (off > sw) ? (off - sw) : 0u;
                 if (resident_ring_hi_ <= ck_need + ring_cap) {
                     save_swa_ckpt(off, resident_ring_hi_, req_media);
+                    if (host_budget_ > 0ull && !muse_cuts_any_media(req_media, off) &&
+                        (!use_spec || (df2 && vc_on && resident_df2_pos_ == off))) {
+                        m15->set_position(off);
+                        host_pc_save(0u, prompt, off, resident_ring_hi_, req_media);
+                    }
                 }
             }
         }
@@ -1282,6 +1815,7 @@ private:
                 save_swa_ckpt(T, resident_ring_hi_, req_media);
             }
         }
+        host_pc_save(0u, resident_tokens_, T, resident_ring_hi_, resident_media_);
         live_prefill_tokens.fetch_add(T - lcp, std::memory_order_relaxed);
         return first_tok;
     }
@@ -1324,6 +1858,7 @@ private:
 
                 int32_t vc_last_acc = 0;
                 while (cont && !is_cancelled(job) && m15->position() + 1u < opt.max_model_len) {
+                    apply_pending_prefix_budget();
                     const uint32_t pos = m15->position();
                     if (pos + 16u > m15->active_global_cap()) {
                         m15->ensure_capacity(pos + 16u);
@@ -1490,6 +2025,10 @@ private:
                 }
                 if (cont && is_cancelled(job)) r.finish = "abort";
                 r.decode_ms = std::chrono::duration<double, std::milli>(clk::now() - t1).count();
+                if (r.finish != "abort" && m15->position() > r.prompt_tokens &&
+                    resident_tokens_.size() == m15->position()) {
+                    host_pc_save(0u, resident_tokens_, m15->position(), resident_ring_hi_, resident_media_);
+                }
             }
         } catch (const std::exception& e) {
             err = e.what();
@@ -1522,13 +2061,9 @@ private:
                            !queue.empty() || has_pending_prefix_budget();
                 });
                 if (stop_sched_.load(std::memory_order_acquire)) break;
-                if (has_pending_prefix_budget()) {
-                    std::lock_guard clk(cfg_mu);
-                    prefix_budget_pending = false;
-                    cfg_cv.notify_all();
-                }
                 if (!queue.empty()) { job = std::move(queue.front()); queue.pop_front(); }
             }
+            apply_pending_prefix_budget();
             if (job) run_job(job);
         }
     }

@@ -296,13 +296,10 @@ void Muse15Direct::zero_new_target_kv(uint32_t global_cap, uint32_t pos0,
     const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
     const uint64_t row_bytes = uint64_t(mv_.cfg.head_dim) * eb;
     bool any = false;
-    // Per-(layer, width) tracker: bounded to the current live KV buffer set and immune to stale-address reuse
-    // after a capacity growth or cache pointer change (an entry is only trusted for the same slot and address).
-    zeroed_kv_bufs_.resize(size_t(layers) * 2u);
-    auto mark = [&](uint32_t layer, int width, uint64_t addr, uint64_t bytes) -> bool {
-        auto& e = zeroed_kv_bufs_[size_t(layer) * 2u + size_t(width)];
-        if (e.first == addr && e.second == bytes) return false;
-        e = {addr, bytes};
+    auto mark = [&](uint64_t addr, uint64_t bytes) -> bool {
+        auto it = zeroed_kv_map_.find(addr);
+        if (it != zeroed_kv_map_.end() && it->second == bytes) return false;
+        zeroed_kv_map_[addr] = bytes;
         return true;
     };
     auto zero_range = [&](uint64_t addr, uint64_t bytes) {
@@ -324,7 +321,7 @@ void Muse15Direct::zero_new_target_kv(uint32_t global_cap, uint32_t pos0,
         const uint64_t addrs[2] = {k_caches[L], v_caches[L]};
         bool fresh[2] = {false, false};
         for (int w = 0; w < 2; ++w) {
-            if (addrs[w]) fresh[w] = mark(L, w, addrs[w], bytes);
+            if (addrs[w]) fresh[w] = mark(addrs[w], bytes);
         }
         if (!fresh[0] && !fresh[1]) continue;
         // After set_capacity() grew the KV cache, rows [0, pos0) were copied from the old allocation; zero only the

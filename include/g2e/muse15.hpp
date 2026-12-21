@@ -178,6 +178,8 @@ public:
     uint64_t vc_q_addr() const { return vc_q_buf_.address(); }
     std::array<int, 3> vc_layers() const { return vc_layers_; }
     void invalidate_buckets();
+    void forget_kv_buf(uint64_t addr) { if (addr) zeroed_kv_map_.erase(addr); }
+    void mark_kv_buf_zeroed(uint64_t addr, uint64_t bytes) { if (addr && bytes) zeroed_kv_map_[addr] = bytes; }
 
     double last_ms() const { return last_ms_; }
 
@@ -210,7 +212,7 @@ private:
     bool prefill_swiglu_exact_ = false;
     bool force_step_path_ = false;
     uint64_t step_path_calls_ = 0;
-    std::vector<std::pair<uint64_t, uint64_t>> zeroed_kv_bufs_;
+    std::unordered_map<uint64_t, uint64_t> zeroed_kv_map_;
     uint64_t gu_sram_base_ = 0;
     uint64_t gu_sram_reserved_ = 0;
     std::vector<uint8_t> gu_sram_mirror_;
@@ -360,6 +362,15 @@ public:
     void set_capacity(uint32_t cap);
     uint32_t add_slot(uint32_t cap = 0);
     void select_slot(uint32_t slot);
+    uint32_t num_slots() const { return uint32_t(seqs_.size()); }
+    uint32_t slot() const { return active_slot_; }
+    uint32_t slot_position(uint32_t s) const { return seqs_.at(s).pos; }
+    uint32_t slot_capacity(uint32_t s) const { return seqs_.at(s).global_cap; }
+    std::span<const uint64_t> slot_k_addrs(uint32_t s) const { return seqs_.at(s).k_addr; }
+    std::span<const uint64_t> slot_v_addrs(uint32_t s) const { return seqs_.at(s).v_addr; }
+    uint64_t slot_kv(uint32_t s) const;
+    uint64_t kv_bytes_for(uint32_t gcap) const;
+    uint32_t round_capacity(uint32_t needed) const;
     void set_on_capacity_change(std::function<void(std::span<const uint64_t>, uint32_t)> cb) {
         on_capacity_change_ = std::move(cb);
     }
@@ -379,6 +390,17 @@ public:
     uint64_t state_bytes(uint32_t pos) const;
     void save_state_host(uint8_t* dst) const;
     void load_state_host(const uint8_t* src, uint32_t pos);
+
+    // Fast batched-staging Host RAM chunked transfer for 13 Global Full-Attention KV layers
+    // and 39 Local SWA-2048 ring layers (one stream synchronize per staging buffer fill).
+    uint64_t global_kv_row_bytes() const;
+    uint64_t local_rings_bytes_for(uint32_t rows) const;
+    void save_global_kv_host(uint32_t slot, uint32_t start_row, uint32_t num_rows,
+                             uint8_t* dst, HostBuffer& stage) const;
+    void load_global_kv_host(uint32_t slot, uint32_t start_row, uint32_t num_rows,
+                             const uint8_t* src, HostBuffer& stage, uint32_t src_stride_rows = 0);
+    void save_local_rings_host(uint32_t slot, uint32_t rows, uint8_t* dst, HostBuffer& stage) const;
+    void load_local_rings_host(uint32_t slot, uint32_t rows, const uint8_t* src, HostBuffer& stage);
 
     // Fast in-HBM D2D checkpoint of the 39 sliding-window local KV rings (78 MiB in FP8)
     // for lossless hybrid SWA + Full-Attention prefix reuse across >2048-token rollbacks.

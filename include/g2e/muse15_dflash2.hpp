@@ -71,7 +71,20 @@ public:
     void reset_slot(uint32_t slot);
     void rollback_slot(uint32_t slot, uint32_t pos);
     uint32_t ctx_pos(uint32_t slot = 0) const { return slots_[slot].ctx_pos; }
+    uint32_t swa_valid_lo(uint32_t slot = 0) const { return slots_[slot].swa_valid_lo; }
+    uint32_t swa_valid_hi(uint32_t slot = 0) const { return slots_[slot].swa_valid_hi; }
     uint32_t vc_cap() const { return vc_cap_; }
+
+    // Fast batched-staging Host RAM save/load for PrefixCache (VeriCompact raw KV chunks & SWA-2048 ring).
+    uint64_t vc_raw_row_bytes() const;
+    uint64_t ring_row_bytes() const;
+    void save_vc_raw_host(uint32_t slot, uint32_t start_row, uint32_t num_rows,
+                          uint8_t* dst, HostBuffer& stage) const;
+    void load_vc_raw_host(uint32_t slot, uint32_t start_row, uint32_t num_rows,
+                          const uint8_t* src, HostBuffer& stage, uint32_t src_stride_rows = 0);
+    void save_ring_host(uint32_t slot, uint32_t rows, uint8_t* dst, HostBuffer& stage) const;
+    void load_ring_host(uint32_t slot, uint32_t rows, const uint8_t* src, HostBuffer& stage);
+    void set_restored_state(uint32_t slot, uint32_t ctx_pos, uint32_t swa_lo, uint32_t swa_hi, bool vc_fallback);
 
     // Project target hidden taps [T, 5*H] BF16 at `taps_dev_addr` (positions pos0 .. pos0+T-1)
     // into the active slot's sliding-window-2048 ring KV cache across all 5 draft layers.

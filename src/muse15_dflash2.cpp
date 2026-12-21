@@ -99,6 +99,72 @@ struct PB {
     }
 };
 
+struct DF2BatchedD2H {
+    const Stream& stream;
+    HostBuffer& stage;
+    struct Pending { uint64_t stage_off; uint8_t* dst; uint64_t bytes; };
+    std::vector<Pending> ops;
+    uint64_t used = 0;
+
+    void flush() {
+        if (ops.empty()) return;
+        stream.synchronize();
+        const uint8_t* base = stage.as<uint8_t>();
+        for (const auto& op : ops) {
+            std::memcpy(op.dst, base + op.stage_off, size_t(op.bytes));
+        }
+        ops.clear();
+        used = 0;
+    }
+
+    void copy(const DeviceBuffer& src, uint64_t src_off, uint64_t bytes, uint8_t* dst) {
+        while (bytes > 0) {
+            const uint64_t avail = stage.size() - used;
+            if (avail == 0) {
+                flush();
+                continue;
+            }
+            const uint64_t n = std::min(bytes, avail);
+            stream.download(src, src_off, stage, used, n);
+            ops.push_back({used, dst, n});
+            used += n;
+            src_off += n;
+            dst += n;
+            bytes -= n;
+        }
+    }
+};
+
+struct DF2BatchedH2D {
+    const Stream& stream;
+    HostBuffer& stage;
+    uint64_t used = 0;
+
+    void flush() {
+        if (used == 0) return;
+        stream.synchronize();
+        used = 0;
+    }
+
+    void copy(const uint8_t* src, const DeviceBuffer& dst, uint64_t dst_off, uint64_t bytes) {
+        uint8_t* base = stage.as<uint8_t>();
+        while (bytes > 0) {
+            const uint64_t avail = stage.size() - used;
+            if (avail == 0) {
+                flush();
+                continue;
+            }
+            const uint64_t n = std::min(bytes, avail);
+            std::memcpy(base + used, src, size_t(n));
+            stream.upload(stage, used, dst, dst_off, n);
+            used += n;
+            src += n;
+            dst_off += n;
+            bytes -= n;
+        }
+    }
+};
+
 }  // namespace
 
 Muse15DF2Config Muse15DF2Config::from_pack(const WeightPack& pack, bool one_based_taps) {
@@ -403,6 +469,115 @@ void Muse15DFlash2::rollback_slot(uint32_t slot, uint32_t pos) {
     }
     s.swa_valid_hi = std::min<uint32_t>(s.swa_valid_hi, pos);
     if (s.swa_valid_lo > s.swa_valid_hi) s.swa_valid_lo = s.swa_valid_hi;
+}
+
+uint64_t Muse15DFlash2::vc_raw_row_bytes() const {
+    if (!vc_enabled_) return 0ull;
+    return uint64_t(cfg_.layers) * uint64_t(cfg_.kv_heads) * 2ull * uint64_t(cfg_.head_dim) * 2ull;
+}
+
+uint64_t Muse15DFlash2::ring_row_bytes() const {
+    return uint64_t(cfg_.layers) * uint64_t(cfg_.kv_heads) * 2ull * uint64_t(cfg_.head_dim) * 2ull;
+}
+
+void Muse15DFlash2::save_vc_raw_host(uint32_t slot_id, uint32_t start_row, uint32_t num_rows,
+                                     uint8_t* dst, HostBuffer& stage) const {
+    if (!vc_enabled_ || num_rows == 0) return;
+    if (slot_id >= slots_.size()) throw std::out_of_range("muse15_df2: bad slot");
+    if (uint64_t(start_row) + uint64_t(num_rows) > vc_cap_)
+        throw std::out_of_range("muse15_df2: save_vc_raw_host exceeds vc_cap");
+    const auto& s = slots_[slot_id];
+    const uint64_t row_b = uint64_t(cfg_.head_dim) * 2ull;
+    const uint64_t cp = uint64_t(num_rows) * row_b;
+    const uint64_t stride_lh = uint64_t(vc_cap_) * row_b;
+    DF2BatchedD2H batch{stream_, stage, {}, 0};
+    uint64_t off = 0;
+    const uint32_t n_lh = cfg_.layers * cfg_.kv_heads;
+    for (uint32_t lh = 0; lh < n_lh; ++lh) {
+        const uint64_t base = uint64_t(lh) * stride_lh + uint64_t(start_row) * row_b;
+        batch.copy(s.ctx_k_raw, base, cp, dst + off);
+        off += cp;
+        batch.copy(s.ctx_v_raw, base, cp, dst + off);
+        off += cp;
+    }
+    batch.flush();
+}
+
+void Muse15DFlash2::load_vc_raw_host(uint32_t slot_id, uint32_t start_row, uint32_t num_rows,
+                                     const uint8_t* src, HostBuffer& stage, uint32_t src_stride_rows) {
+    if (!vc_enabled_ || num_rows == 0) return;
+    if (slot_id >= slots_.size()) throw std::out_of_range("muse15_df2: bad slot");
+    if (uint64_t(start_row) + uint64_t(num_rows) > vc_cap_)
+        throw std::out_of_range("muse15_df2: load_vc_raw_host exceeds vc_cap");
+    auto& s = slots_[slot_id];
+    const uint64_t row_b = uint64_t(cfg_.head_dim) * 2ull;
+    const uint64_t cp = uint64_t(num_rows) * row_b;
+    const uint64_t plane_stride = uint64_t(src_stride_rows ? src_stride_rows : num_rows) * row_b;
+    const uint64_t stride_lh = uint64_t(vc_cap_) * row_b;
+    DF2BatchedH2D batch{stream_, stage, 0};
+    uint64_t off = 0;
+    const uint32_t n_lh = cfg_.layers * cfg_.kv_heads;
+    for (uint32_t lh = 0; lh < n_lh; ++lh) {
+        const uint64_t base = uint64_t(lh) * stride_lh + uint64_t(start_row) * row_b;
+        batch.copy(src + off, s.ctx_k_raw, base, cp);
+        off += plane_stride;
+        batch.copy(src + off, s.ctx_v_raw, base, cp);
+        off += plane_stride;
+    }
+    batch.flush();
+}
+
+void Muse15DFlash2::save_ring_host(uint32_t slot_id, uint32_t rows, uint8_t* dst, HostBuffer& stage) const {
+    if (slot_id >= slots_.size()) throw std::out_of_range("muse15_df2: bad slot");
+    rows = std::min(rows, cfg_.sliding_window);
+    if (rows == 0) return;
+    const auto& s = slots_[slot_id];
+    const uint64_t row_b = uint64_t(cfg_.head_dim) * 2ull;
+    const uint64_t cp = uint64_t(rows) * row_b;
+    const uint64_t stride_lh = uint64_t(cfg_.sliding_window) * row_b;
+    DF2BatchedD2H batch{stream_, stage, {}, 0};
+    uint64_t off = 0;
+    const uint32_t n_lh = cfg_.layers * cfg_.kv_heads;
+    for (uint32_t lh = 0; lh < n_lh; ++lh) {
+        const uint64_t base = uint64_t(lh) * stride_lh;
+        batch.copy(s.ctx_k_ring, base, cp, dst + off);
+        off += cp;
+        batch.copy(s.ctx_v_ring, base, cp, dst + off);
+        off += cp;
+    }
+    batch.flush();
+}
+
+void Muse15DFlash2::load_ring_host(uint32_t slot_id, uint32_t rows, const uint8_t* src, HostBuffer& stage) {
+    if (slot_id >= slots_.size()) throw std::out_of_range("muse15_df2: bad slot");
+    rows = std::min(rows, cfg_.sliding_window);
+    if (rows == 0) return;
+    auto& s = slots_[slot_id];
+    const uint64_t row_b = uint64_t(cfg_.head_dim) * 2ull;
+    const uint64_t cp = uint64_t(rows) * row_b;
+    const uint64_t stride_lh = uint64_t(cfg_.sliding_window) * row_b;
+    DF2BatchedH2D batch{stream_, stage, 0};
+    uint64_t off = 0;
+    const uint32_t n_lh = cfg_.layers * cfg_.kv_heads;
+    for (uint32_t lh = 0; lh < n_lh; ++lh) {
+        const uint64_t base = uint64_t(lh) * stride_lh;
+        batch.copy(src + off, s.ctx_k_ring, base, cp);
+        off += cp;
+        batch.copy(src + off, s.ctx_v_ring, base, cp);
+        off += cp;
+    }
+    batch.flush();
+}
+
+void Muse15DFlash2::set_restored_state(uint32_t slot_id, uint32_t ctx_pos, uint32_t swa_lo,
+                                       uint32_t swa_hi, bool vc_fallback) {
+    if (slot_id >= slots_.size()) throw std::out_of_range("muse15_df2: bad slot");
+    auto& s = slots_[slot_id];
+    s.ctx_pos = ctx_pos;
+    s.vc_km_done_blks = 0u;
+    s.swa_valid_lo = swa_lo;
+    s.swa_valid_hi = swa_hi;
+    s.vc_fallback_active = vc_fallback;
 }
 
 void Muse15DFlash2::set_vc_kv_ptrs(std::span<const uint64_t> global_k_addrs, uint32_t global_cap) {
