@@ -75,9 +75,11 @@ struct PB {
     void mme_pair(const MmeTemplate& tmpl,
                   uint64_t a0, uint64_t b0, uint64_t c0,
                   uint64_t a1, uint64_t b1, uint64_t c1,
-                  int wait_sob, int sig_sob) {
+                  int wait_sob, int sig_sob,
+                  std::array<int, 4> patch0 = {-1, -1, -1, -1},
+                  std::array<int, 4> patch1 = {-1, -1, -1, -1}) {
         const uint32_t wt = (wait_sob >= 0) ? cr[size_t(wait_sob)] : 0u;
-        P.add_mme_pair(tmpl, a0, b0, c0, a1, b1, c1, wait_sob, wt, sig_sob);
+        P.add_mme_pair(tmpl, a0, b0, c0, a1, b1, c1, wait_sob, wt, sig_sob, patch0, patch1);
         if (sig_sob >= 0) {
             uint32_t e0s = 0;
             for (const auto& d : tmpl.descs) {
@@ -89,12 +91,14 @@ struct PB {
     void mme_heads(const MmeTemplate& tmpl,
                    uint64_t a0, uint64_t b0, uint64_t c0,
                    uint64_t a1, uint64_t b1, uint64_t c1,
-                   int wait_sob, int sig_sob) {
+                   int wait_sob, int sig_sob,
+                   std::array<int, 4> patch0 = {-1, -1, -1, -1},
+                   std::array<int, 4> patch1 = {-1, -1, -1, -1}) {
         if (is_batch2_template(tmpl)) {
-            mme_pair(tmpl, a0, b0, c0, a1, b1, c1, wait_sob, sig_sob);
+            mme_pair(tmpl, a0, b0, c0, a1, b1, c1, wait_sob, sig_sob, patch0, patch1);
         } else {
-            mme(tmpl, a0, b0, c0, wait_sob, sig_sob);
-            mme(tmpl, a1, b1, c1, wait_sob, sig_sob);
+            mme(tmpl, a0, b0, c0, wait_sob, sig_sob, patch0);
+            mme(tmpl, a1, b1, c1, wait_sob, sig_sob, patch1);
         }
     }
 };
@@ -412,15 +416,19 @@ uint32_t Muse15DFlash2::add_slot() {
     if (vc_enabled_) {
         const uint64_t raw_bytes = uint64_t(cfg_.layers) * cfg_.kv_heads * vc_cap_ * cfg_.head_dim * 2ull;
         const uint64_t km_bytes  = 3ull * 2ull * vc_max_blks_ * cfg_.head_dim * 2ull;
+        const uint64_t q_bytes   = al256(3ull * 2ull * 256ull * 128ull);
         s.ctx_k_raw = DeviceBuffer(dev_, raw_bytes);
         s.ctx_v_raw = DeviceBuffer(dev_, raw_bytes);
         s.ctx_k_vc = DeviceBuffer(dev_, ring_bytes);
         s.ctx_v_vc = DeviceBuffer(dev_, ring_bytes);
         s.vc_km_buf = DeviceBuffer(dev_, km_bytes);
+        s.vc_q_buf = DeviceBuffer(dev_, q_bytes);
+        s.vc_k_addrs = vc_k_addrs_;
+        s.vc_global_cap = vc_global_cap_;
         s.vc_km_done_blks = 0;
     }
     for (const DeviceBuffer* b : {&s.ctx_k_ring, &s.ctx_v_ring, &s.ctx_k_vc, &s.ctx_v_vc, &s.vc_km_buf,
-                                  &s.ctx_k_raw, &s.ctx_v_raw}) {
+                                  &s.vc_q_buf, &s.ctx_k_raw, &s.ctx_v_raw}) {
         if (b->size()) stream_.zero(*b, 0, b->size());
     }
     stream_.synchronize();
@@ -580,12 +588,37 @@ void Muse15DFlash2::set_restored_state(uint32_t slot_id, uint32_t ctx_pos, uint3
     s.vc_fallback_active = vc_fallback;
 }
 
+void Muse15DFlash2::set_slot_vc_kv_ptrs(uint32_t slot_id, std::span<const uint64_t> global_k_addrs, uint32_t global_cap) {
+    if (slot_id >= slots_.size()) throw std::out_of_range("muse15_df2: bad slot");
+    auto& s = slots_[slot_id];
+    s.vc_global_cap = global_cap;
+    for (size_t i = 0; i < 3; ++i) {
+        const uint32_t L = uint32_t(vc_layers_[i]);
+        if (L < global_k_addrs.size()) s.vc_k_addrs[i] = global_k_addrs[L];
+    }
+    if (slot_id == active_slot_) {
+        vc_global_cap_ = global_cap;
+        vc_k_addrs_ = s.vc_k_addrs;
+    }
+}
+
 void Muse15DFlash2::set_vc_kv_ptrs(std::span<const uint64_t> global_k_addrs, uint32_t global_cap) {
     vc_global_cap_ = global_cap;
     for (size_t i = 0; i < 3; ++i) {
         const uint32_t L = uint32_t(vc_layers_[i]);
         if (L < global_k_addrs.size()) vc_k_addrs_[i] = global_k_addrs[L];
     }
+    if (!slots_.empty() && active_slot_ < slots_.size()) {
+        slots_[active_slot_].vc_global_cap = global_cap;
+        slots_[active_slot_].vc_k_addrs = vc_k_addrs_;
+    }
+}
+
+uint64_t Muse15DFlash2::slot_vc_q_addr(uint32_t slot_id) const {
+    if (slot_id < slots_.size() && slots_[slot_id].vc_q_buf.size()) {
+        return slots_[slot_id].vc_q_buf.address();
+    }
+    return vc_q_addr_;
 }
 
 void Muse15DFlash2::enable_vericompact(uint32_t max_ctx_cap, std::span<const uint64_t> global_k_addrs,
@@ -618,6 +651,7 @@ void Muse15DFlash2::enable_vericompact(uint32_t max_ctx_cap, std::span<const uin
 
     const uint64_t raw_bytes = uint64_t(cfg_.layers) * cfg_.kv_heads * vc_cap_ * cfg_.head_dim * 2ull;
     const uint64_t km_bytes  = 3ull * 2ull * vc_max_blks_ * cfg_.head_dim * 2ull;
+    const uint64_t q_bytes   = al256(3ull * 2ull * 256ull * 128ull);
     const uint64_t ring_bytes = uint64_t(cfg_.layers) * cfg_.kv_heads * cfg_.sliding_window * cfg_.head_dim * 2ull;
     for (auto& s : slots_) {
         s.ctx_k_raw = DeviceBuffer(dev_, raw_bytes);
@@ -625,9 +659,12 @@ void Muse15DFlash2::enable_vericompact(uint32_t max_ctx_cap, std::span<const uin
         s.ctx_k_vc = DeviceBuffer(dev_, ring_bytes);
         s.ctx_v_vc = DeviceBuffer(dev_, ring_bytes);
         s.vc_km_buf = DeviceBuffer(dev_, km_bytes);
+        s.vc_q_buf = DeviceBuffer(dev_, q_bytes);
+        s.vc_k_addrs = vc_k_addrs_;
+        s.vc_global_cap = vc_global_cap_;
         s.vc_km_done_blks = 0;
         s.vc_fallback_active = false;
-        for (const DeviceBuffer* b : {&s.ctx_k_raw, &s.ctx_v_raw, &s.ctx_k_vc, &s.ctx_v_vc, &s.vc_km_buf}) {
+        for (const DeviceBuffer* b : {&s.ctx_k_raw, &s.ctx_v_raw, &s.ctx_k_vc, &s.ctx_v_vc, &s.vc_km_buf, &s.vc_q_buf}) {
             if (b->size()) stream_.zero(*b, 0, b->size());
         }
     }
@@ -673,11 +710,13 @@ void Muse15DFlash2::vc_update_blkmeans(SlotState& slot, uint32_t end_blk) {
     if (end_blk <= slot.vc_km_done_blks) return;
     const uint32_t blk_beg = slot.vc_km_done_blks;
     const uint32_t n_new = end_blk - blk_beg;
+    const uint32_t gcap = slot.vc_global_cap ? slot.vc_global_cap : vc_global_cap_;
     DirectPlan p(rt_);
     PB b(p);
     for (uint32_t si = 0; si < 3; ++si) {
+        const uint64_t k_addr = slot.vc_k_addrs[si] ? slot.vc_k_addrs[si] : vc_k_addrs_[si];
         DirectTpcTensor ts[] = {
-            dt(vc_k_addrs_[si],         DType::F8,   {128, vc_global_cap_, 2}),
+            dt(k_addr,                  DType::F8,   {128, gcap, 2}),
             dt(slot.vc_km_buf.address(),DType::BF16, {128, vc_max_blks_, 2, 3}),
         };
         uint32_t srfs[] = {blk_beg, si};
@@ -691,24 +730,34 @@ void Muse15DFlash2::vc_update_blkmeans(SlotState& slot, uint32_t end_blk) {
 }
 
 DirectPlan& Muse15DFlash2::vc_get_select_plan(uint32_t slot_id, uint32_t nc_bkt) {
-    const uint64_t key = (uint64_t(slot_id) << 32) | uint64_t(nc_bkt);
-    auto it = vc_sel_cache_.find(key);
-    if (it != vc_sel_cache_.end()) return *it->second;
-
     auto& slot = slots_[slot_id];
+    const uint64_t q_addr = slot_vc_q_addr(slot_id);
+    const uint64_t key = uint64_t(nc_bkt);
+    auto it = vc_sel_cache_.find(key);
+    if (it != vc_sel_cache_.end()) {
+        it->second->patch_addr(1, q_addr);
+        it->second->patch_addr(2, slot.vc_km_buf.address());
+        it->second->patch_addr(3, slot.ctx_k_raw.address());
+        it->second->patch_addr(4, slot.ctx_v_raw.address());
+        it->second->patch_addr(5, slot.ctx_k_vc.address());
+        it->second->patch_addr(6, slot.ctx_v_vc.address());
+        return *it->second;
+    }
+
     auto plan = std::make_unique<DirectPlan>(rt_);
     PB b(*plan);
     const int s_qk = b.sob(), s_sm = b.sob(), s_tk = b.sob();
 
     DirectTpcTensor qkts[] = {
-        dt(vc_q_addr_,              DType::F8,   {128, 256, 2, 3}),
+        dt(q_addr,                  DType::F8,   {128, 256, 2, 3}),
         dt(slot.vc_km_buf.address(),DType::BF16, {128, vc_max_blks_, 2, 3}),
         dt(vc_sc_buf_.address(),    DType::F32,  {vc_max_blks_, 16, 2, 3}),
     };
+    const int qk_ttags[3] = {1, 2, -1};
     uint32_t qks[] = {0u, vc_sink_ / vc_blk_sz_, vc_dist_ / vc_blk_sz_, f32_bits(1.0f / 512.0f)};
     const int qk_stags[4] = {10, 11, 12, -1};
     b.tpc(isa_.at("m15_vc_score_qk_gaudi2"), qkts, qks, {nc_bkt, 6u, 1, 1, 1}, 0,
-          std::min<uint32_t>(nc_bkt, 24u), -1, s_qk, 0x2, {}, qk_stags);
+          std::min<uint32_t>(nc_bkt, 24u), -1, s_qk, 0x2, qk_ttags, qk_stags);
 
     DirectTpcTensor smts[] = {
         dt(vc_sc_buf_.address(), DType::F32, {vc_max_blks_, 16, 2, 3}),
@@ -735,8 +784,9 @@ DirectPlan& Muse15DFlash2::vc_get_select_plan(uint32_t slot_id, uint32_t nc_bkt)
         dt(slot.ctx_k_vc.address(),   DType::BF16, {128, 2048, 8, 5}),
         dt(slot.ctx_v_vc.address(),   DType::BF16, {128, 2048, 8, 5}),
     };
+    const int g_ttags[6] = {3, 4, -1, -1, 5, 6};
     uint32_t gs[] = {2048u};
-    b.tpc(isa_.at("m15_vc_gather_rerope_gaudi2"), gts, gs, {64u, 40u, 1, 1, 1}, 0, 24u, s_tk, -1);
+    b.tpc(isa_.at("m15_vc_gather_rerope_gaudi2"), gts, gs, {64u, 40u, 1, 1, 1}, 0, 24u, s_tk, -1, 0x2, g_ttags);
 
     plan->prepare();
     auto [ins, _] = vc_sel_cache_.emplace(key, std::move(plan));
@@ -744,11 +794,17 @@ DirectPlan& Muse15DFlash2::vc_get_select_plan(uint32_t slot_id, uint32_t nc_bkt)
 }
 
 DirectPlan& Muse15DFlash2::vc_get_gather_plan(uint32_t slot_id, uint64_t sel_addr, uint32_t n_valid) {
-    const uint64_t key = (uint64_t(slot_id) << 33) | ((sel_addr == vc_sel_pos_.address() ? 1ull : 0ull) << 32) | uint64_t(n_valid);
-    auto it = vc_id_gather_cache_.find(key);
-    if (it != vc_id_gather_cache_.end()) return *it->second;
-
     auto& slot = slots_[slot_id];
+    const uint64_t key = ((sel_addr == vc_sel_pos_.address() ? 1ull : 0ull) << 32) | uint64_t(n_valid);
+    auto it = vc_id_gather_cache_.find(key);
+    if (it != vc_id_gather_cache_.end()) {
+        it->second->patch_addr(1, slot.ctx_k_raw.address());
+        it->second->patch_addr(2, slot.ctx_v_raw.address());
+        it->second->patch_addr(3, slot.ctx_k_vc.address());
+        it->second->patch_addr(4, slot.ctx_v_vc.address());
+        return *it->second;
+    }
+
     auto plan = std::make_unique<DirectPlan>(rt_);
     PB b(*plan);
     DirectTpcTensor gts[] = {
@@ -759,20 +815,27 @@ DirectPlan& Muse15DFlash2::vc_get_gather_plan(uint32_t slot_id, uint64_t sel_add
         dt(slot.ctx_k_vc.address(),   DType::BF16, {128, 2048, 8, 5}),
         dt(slot.ctx_v_vc.address(),   DType::BF16, {128, 2048, 8, 5}),
     };
+    const int g_ttags[6] = {1, 2, -1, -1, 3, 4};
     uint32_t gs[] = {n_valid};
     const uint32_t ng = (n_valid + 31u) / 32u;
-    b.tpc(isa_.at("m15_vc_gather_rerope_gaudi2"), gts, gs, {ng, 40u, 1, 1, 1}, 0, std::min<uint32_t>(ng, 24u), -1, -1);
+    b.tpc(isa_.at("m15_vc_gather_rerope_gaudi2"), gts, gs, {ng, 40u, 1, 1, 1}, 0, std::min<uint32_t>(ng, 24u), -1, -1, 0x2, g_ttags);
     plan->prepare();
     auto [ins, _] = vc_id_gather_cache_.emplace(key, std::move(plan));
     return *ins->second;
 }
 
 DirectPlan& Muse15DFlash2::vc_get_repair_plan(uint32_t slot_id, bool use_cs_repair, uint32_t n_valid) {
-    const uint64_t key = (uint64_t(slot_id) << 33) | ((use_cs_repair ? 1ull : 0ull) << 32) | uint64_t(n_valid);
-    auto it = vc_repair_cache_.find(key);
-    if (it != vc_repair_cache_.end()) return *it->second;
-
     auto& slot = slots_[slot_id];
+    const uint64_t key = ((use_cs_repair ? 1ull : 0ull) << 32) | uint64_t(n_valid);
+    auto it = vc_repair_cache_.find(key);
+    if (it != vc_repair_cache_.end()) {
+        it->second->patch_addr(1, slot.ctx_k_raw.address());
+        it->second->patch_addr(2, slot.ctx_v_raw.address());
+        it->second->patch_addr(3, slot.ctx_k_ring.address());
+        it->second->patch_addr(4, slot.ctx_v_ring.address());
+        return *it->second;
+    }
+
     auto plan = std::make_unique<DirectPlan>(rt_);
     PB b(*plan);
     DirectTpcTensor gts[] = {
@@ -783,9 +846,10 @@ DirectPlan& Muse15DFlash2::vc_get_repair_plan(uint32_t slot_id, bool use_cs_repa
         dt(slot.ctx_k_ring.address(), DType::BF16, {128, 2048, 8, 5}),
         dt(slot.ctx_v_ring.address(), DType::BF16, {128, 2048, 8, 5}),
     };
+    const int g_ttags[6] = {1, 2, -1, -1, 3, 4};
     uint32_t gs[] = {n_valid};
     const uint32_t ng = (n_valid + 31u) / 32u;
-    b.tpc(isa_.at("m15_vc_gather_rerope_gaudi2"), gts, gs, {ng, 40u, 1, 1, 1}, 0, std::min<uint32_t>(ng, 24u), -1, -1);
+    b.tpc(isa_.at("m15_vc_gather_rerope_gaudi2"), gts, gs, {ng, 40u, 1, 1, 1}, 0, std::min<uint32_t>(ng, 24u), -1, -1, 0x2, g_ttags);
     plan->prepare();
     auto [ins, _] = vc_repair_cache_.emplace(key, std::move(plan));
     return *ins->second;
@@ -1032,9 +1096,28 @@ void Muse15DFlash2::ingest_context(uint64_t taps_dev_addr, uint32_t T, uint32_t 
 }
 
 Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, uint32_t S_ctx, bool use_vc_buf) {
-    const uint64_t key = (uint64_t(slot_id) << 33) | ((use_vc_buf ? 1ull : 0ull) << 32) | uint64_t(S_ctx);
+    auto& slot = slots_[slot_id];
+    const DeviceBuffer& k_ctx_buf = use_vc_buf ? slot.ctx_k_vc : slot.ctx_k_ring;
+    const DeviceBuffer& v_ctx_buf = use_vc_buf ? slot.ctx_v_vc : slot.ctx_v_ring;
+    const uint64_t kv_ring_layer_bytes = uint64_t(cfg_.kv_heads) * 2048ull * 128ull * 2ull;
+    const uint64_t kv_ring_head_bytes  = 2048ull * 128ull * 2ull;
+    const uint32_t KV = cfg_.kv_heads;
+
+    const uint64_t key = uint64_t(S_ctx);
     auto it = draft_cache_.find(key);
-    if (it != draft_cache_.end()) return it->second;
+    if (it != draft_cache_.end()) {
+        auto& ds = it->second;
+        for (uint32_t L = 0; L < cfg_.layers; ++L) {
+            DirectPlan* lp = ds.plans[1u + L].get();
+            const uint64_t kl_base = k_ctx_buf.address() + uint64_t(L) * kv_ring_layer_bytes;
+            const uint64_t vl_base = v_ctx_buf.address() + uint64_t(L) * kv_ring_layer_bytes;
+            for (uint32_t kv = 0; kv < KV; ++kv) {
+                lp->patch_addr(10 + int(kv), kl_base + uint64_t(kv) * kv_ring_head_bytes);
+                lp->patch_addr(30 + int(kv), vl_base + uint64_t(kv) * kv_ring_head_bytes);
+            }
+        }
+        return ds;
+    }
 
     DraftPlanSet ds;
     const uint32_t B = cfg_.block_size;
@@ -1042,15 +1125,11 @@ Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, ui
     const uint32_t H = cfg_.hidden;
     const uint32_t F = cfg_.intermediate;
     const uint32_t Q = cfg_.heads * cfg_.head_dim;
-    const uint32_t KV = cfg_.kv_heads;
     const uint32_t NG = H / cfg_.conv_group_size;
     const uint32_t R = 4u * B;
     const uint32_t V = cfg_.vocab;
     const uint32_t eps_b = f32_bits(cfg_.eps);
     const std::string sS = std::to_string(S_ctx);
-    auto& slot = slots_[slot_id];
-    const DeviceBuffer& k_ctx_buf = use_vc_buf ? slot.ctx_k_vc : slot.ctx_k_ring;
-    const DeviceBuffer& v_ctx_buf = use_vc_buf ? slot.ctx_v_vc : slot.ctx_v_ring;
 
     const uint64_t ctrl_blk_addr    = ctrl_pack_.address() + blk_ids_off_;
     const uint64_t ctrl_anchor_addr = ctrl_pack_.address() + anchor_off_;
@@ -1099,9 +1178,6 @@ Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, ui
         uint32_t ns[] = {eps_b, 2u};
         b.tpc(isa_nrm, nts, ns, {B, 1, 1, 1, 1}, 0, B, s_e, -1);
     }
-
-    const uint64_t kv_ring_layer_bytes = uint64_t(cfg_.kv_heads) * 2048ull * 128ull * 2ull;
-    const uint64_t kv_ring_head_bytes  = 2048ull * 128ull * 2ull;
 
     for (uint32_t L = 0; L < cfg_.layers; ++L) {
         const auto& lv = layers_[L];
@@ -1154,7 +1230,8 @@ Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, ui
             const uint64_t k1 = k0 + kv_ring_head_bytes;
             const uint64_t sc0 = sc_ctx_.address() + uint64_t(kv) * R * S_ctx * 2;
             const uint64_t sc1 = sc0 + uint64_t(R) * S_ctx * 2;
-            b.mme_heads(t_qk, q0, k0, sc0, q1, k1, sc1, (kv == 0u || is_batch2_template(t_qk)) ? s_qp : -1, s_qk);
+            b.mme_heads(t_qk, q0, k0, sc0, q1, k1, sc1, (kv == 0u || is_batch2_template(t_qk)) ? s_qp : -1, s_qk,
+                        {-1, 10 + int(kv), -1, -1}, {-1, 10 + int(kv) + 1, -1, -1});
         }
 
         const int s_sm = b.sob();
@@ -1178,7 +1255,8 @@ Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, ui
             const uint64_t v1 = v0 + kv_ring_head_bytes;
             const uint64_t o0 = o_ctx_.address() + uint64_t(kv) * R * 128 * 2;
             const uint64_t o1 = o0 + uint64_t(R) * 128 * 2;
-            b.mme_heads(t_pv, p0, v0, o0, p1, v1, o1, (kv == 0u || is_batch2_template(t_pv)) ? s_sm : -1, s_pv);
+            b.mme_heads(t_pv, p0, v0, o0, p1, v1, o1, (kv == 0u || is_batch2_template(t_pv)) ? s_sm : -1, s_pv,
+                        {-1, 30 + int(kv), -1, -1}, {-1, 30 + int(kv) + 1, -1, -1});
         }
 
         const int s_am = b.sob();

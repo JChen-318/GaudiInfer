@@ -134,6 +134,21 @@ public:
         float row_xsc = 1.0f;
     };
 
+    enum class BatchLmMode : uint8_t { Argmax = 0, Topk = 1, Logits = 2 };
+
+    struct BatchDecodeReq {
+        std::span<const int32_t> tokens;      // 16 tokens for run_forward_batch_v16, 1 token for run_forward_batch_1
+        uint32_t pos0 = 0;
+        std::span<const uint64_t> k_caches;   // [52]
+        std::span<const uint64_t> v_caches;   // [52]
+        uint32_t global_cap = 0;
+        uint64_t vc_q_dst = 0;                // per-slot 192 KiB FP8 Q capture buffer (0 = default vc_q_buf_)
+        BatchLmMode lm_mode = BatchLmMode::Argmax;
+        int32_t* argmax_out = nullptr;        // [16] or [1]
+        Topk256Row* topk_out = nullptr;       // [16] or [1]
+        float* logits_out = nullptr;          // [16*V] or [V]
+    };
+
     // Execute T tokens (T in {1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048}) starting at `pos0`.
     // k_caches[L], v_caches[L] hold device pointers for all 52 layers; global_cap is global layer capacity.
     // Returns argmax token if want_argmax (for last row), and copies logits [rows_out, V] if logits_out != nullptr.
@@ -141,14 +156,25 @@ public:
                         std::span<const uint64_t> k_caches, std::span<const uint64_t> v_caches,
                         uint32_t global_cap, bool want_logits, bool want_argmax,
                         float* logits_out = nullptr, uint64_t taps_dst = 0, uint32_t taps_stride_rows = 0,
-                        int32_t* argmax_all_out = nullptr, bool all_rows_logits = false);
+                        int32_t* argmax_all_out = nullptr, bool all_rows_logits = false,
+                        uint64_t vc_q_dst = 0);
 
     // Exact 1-pass streaming Top-4/lane certificate (mode==3, P=3 -> 768 candidates/row) for Tb in {1, 4, 8, 16}.
     // Downloads ~108 KiB total instead of 12.93 MiB for T=16. Call download_logits_row_rescaled on fallback.
     void run_forward_topk(std::span<const int32_t> tokens, uint32_t pos0,
                           std::span<const uint64_t> k_caches, std::span<const uint64_t> v_caches,
-                          uint32_t global_cap, Topk256Row* out_rows, uint64_t taps_dst = 0);
+                          uint32_t global_cap, Topk256Row* out_rows, uint64_t taps_dst = 0,
+                          uint64_t vc_q_dst = 0);
     void download_logits_row_rescaled(uint32_t row, float row_xsc, float* dst);
+
+    // True batched multi-slot decode sharing ONE 52L dense pass across B in 2..8 concurrent slots:
+    // - run_forward_batch_v16: B x 16 DFlash-2 verify (pf32_/pf64_/pf128_ + per-slot a16_ attn + v16_ lmhead)
+    // - run_forward_batch_1:   B x 1 non-spec decode (b4_/b8_ + per-slot a1_ attn + d1_ lmhead)
+    // Taps (if taps_dst != 0) are written contiguously: slot b at taps_dst + b * Ts * 5 * hidden * 2.
+    void run_forward_batch_v16(std::span<const BatchDecodeReq> reqs, uint64_t taps_dst = 0);
+    void run_forward_batch_1(std::span<const BatchDecodeReq> reqs, uint64_t taps_dst = 0);
+    void download_batch_logits_row_rescaled(uint32_t batch_idx, uint32_t row, uint32_t Ts,
+                                            float row_xsc, float* dst);
 
     // Optional BF16-to-FP8 head pointer for fast DFlash2 shortlist (0 = disabled).
     void set_fp8_lm_head(uint64_t q_addr, uint64_t s_lin_addr);
@@ -256,8 +282,6 @@ private:
     struct CachedBucket {
         uint32_t Tb = 0;
         uint32_t global_cap = 0;
-        std::array<uint64_t, 52> k_addrs{};
-        std::array<uint64_t, 52> v_addrs{};
         std::array<int, 5> tap_layers = {-1, -1, -1, -1, -1};
         bool sdpa_q = false;
         std::unique_ptr<DirectPlan> emb;
@@ -277,7 +301,29 @@ private:
         std::unique_ptr<DirectPlan> lm_logits;
         std::unique_ptr<DirectPlan> lm_topk;
     };
-    std::unordered_map<uint32_t, std::unique_ptr<CachedBucket>> buckets_;
+    std::unordered_map<uint64_t, std::unique_ptr<CachedBucket>> buckets_;
+
+    struct CachedBatchBucket {
+        uint32_t Tb = 0;  // 4, 8, 32, 64, 128
+        uint32_t Ts = 0;  // 1 or 16
+        uint32_t Bb = 0;  // Tb / Ts (2, 4, 8)
+        std::array<int, 5> tap_layers = {-1, -1, -1, -1, -1};
+        std::unique_ptr<DirectPlan> emb;
+        std::vector<std::unique_ptr<DirectPlan>> qkvg;
+        std::vector<std::unique_ptr<DirectPlan>> ffn;
+        std::vector<std::unique_ptr<DirectPlan>> lm_argmax;
+        std::vector<std::unique_ptr<DirectPlan>> lm_topk;
+        std::vector<std::unique_ptr<DirectPlan>> lm_logits;
+        std::vector<std::unique_ptr<DirectPlan>> lm_raw;
+    };
+    struct BatchSlotFusedEntry {
+        uint64_t key = 0;
+        std::unique_ptr<DirectPlan> plan;
+    };
+    std::unordered_map<uint32_t, std::unique_ptr<CachedBatchBucket>> batch_buckets_;
+    std::vector<std::array<BatchSlotFusedEntry, 8>> batch_slot_fused_[2];  // [0]=Ts1, [1]=Ts16; [L][b]
+    std::unordered_map<uint64_t, std::vector<std::unique_ptr<DirectPlan>>> batch_attn_pool_;
+    uint32_t last_batch_Tb_ = 0;
 
     struct GlobReusePlan {
         std::unique_ptr<DirectPlan> plan;
@@ -287,8 +333,6 @@ private:
         uint32_t Tb = 0;
         uint32_t QT = 0;
         uint32_t global_cap = 0;
-        std::array<uint64_t, 52> k_addrs{};
-        std::array<uint64_t, 52> v_addrs{};
         std::array<int, 5> tap_layers = {-1, -1, -1, -1, -1};
         bool sdpa_q = false;
         std::unique_ptr<DirectPlan> emb;
@@ -303,8 +347,8 @@ private:
         std::vector<std::unique_ptr<DirectPlan>> sdpa_gather;    // cached ring-gather plans per layer (patch_srf(2, ep_m))
         std::unordered_map<uint32_t, std::unique_ptr<DirectPlan>> sdpa_merge;  // cached merge plans keyed by ns
     };
-    std::unordered_map<uint32_t, std::unique_ptr<CachedPrefill>> prefill_cache_;
-    std::vector<uint32_t> prefill_lru_;
+    std::unordered_map<uint64_t, std::unique_ptr<CachedPrefill>> prefill_cache_;
+    std::vector<uint64_t> prefill_lru_;
     size_t prefill_cache_max_ = 3;
 
     void ensure_scratch(uint32_t T);
@@ -336,7 +380,17 @@ private:
                              std::span<const uint64_t> k_caches, std::span<const uint64_t> v_caches,
                              uint32_t global_cap, bool want_logits, bool want_argmax,
                              float* logits_out, uint64_t taps_dst, uint32_t taps_stride_rows,
-                             int32_t* argmax_all_out, bool all_rows_logits, Topk256Row* topk_out);
+                             int32_t* argmax_all_out, bool all_rows_logits, Topk256Row* topk_out,
+                             uint64_t vc_q_dst);
+    CachedBatchBucket& get_batch_bucket(uint32_t Tb, uint32_t Ts);
+    std::unique_ptr<DirectPlan> build_batch_slot_fused_plan(uint32_t Ts, uint32_t L, uint32_t b, uint32_t cap,
+                                                            uint32_t S_tile, uint32_t nt, bool is_end,
+                                                            bool use_wrp, uint32_t unm_mask, uint32_t tile_step,
+                                                            int vc_slot);
+    std::unique_ptr<DirectPlan> build_batch_attn_plan(uint32_t Ts, uint32_t S_tile, uint32_t nt,
+                                                      bool ti_gt_0, bool is_end, bool is_sliding,
+                                                      bool use_wrp, uint32_t unm_mask, uint32_t tile_step);
+    void run_forward_batch_impl(std::span<const BatchDecodeReq> reqs, uint32_t Ts, uint64_t taps_dst);
     std::unique_ptr<DirectPlan> build_loc_prefill_plan(uint32_t Tb, uint32_t QT, uint32_t S_tile, uint32_t L,
                                                        std::span<const uint64_t> k_caches,
                                                        std::span<const uint64_t> v_caches,
@@ -373,6 +427,9 @@ public:
     uint32_t round_capacity(uint32_t needed) const;
     void set_on_capacity_change(std::function<void(std::span<const uint64_t>, uint32_t)> cb) {
         on_capacity_change_ = std::move(cb);
+    }
+    void set_on_slot_capacity_change(std::function<void(uint32_t, std::span<const uint64_t>, uint32_t)> cb) {
+        on_slot_capacity_change_ = std::move(cb);
     }
     uint64_t kv_total() const;
 
@@ -418,6 +475,10 @@ public:
     std::span<const uint64_t> active_v_addrs() const { return seqs_[active_slot_].v_addr; }
     uint32_t active_global_cap() const { return global_cap_; }
     void set_position(uint32_t p) { pos_ = p; seqs_[active_slot_].pos = p; }
+    void set_slot_position(uint32_t s, uint32_t p) {
+        seqs_.at(s).pos = p;
+        if (s == active_slot_) pos_ = p;
+    }
     void ensure_capacity(uint32_t needed) {
         if (needed > max_ctx_) needed = max_ctx_;
         if (needed > global_cap_) {
@@ -454,6 +515,7 @@ private:
     std::vector<DeviceBuffer> s_int_bufs_;  // interleaved F32 scale buffers per projection
     std::unique_ptr<Muse15Direct> direct_;
     std::function<void(std::span<const uint64_t>, uint32_t)> on_capacity_change_;
+    std::function<void(uint32_t, std::span<const uint64_t>, uint32_t)> on_slot_capacity_change_;
 
     void alloc_seq(Seq& s, uint32_t gcap);
     void sync_addrs(Seq& s);

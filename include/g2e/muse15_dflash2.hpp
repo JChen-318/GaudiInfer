@@ -101,6 +101,8 @@ public:
     void enable_vericompact(uint32_t max_ctx_cap, std::span<const uint64_t> global_k_addrs, uint32_t global_cap,
                             uint64_t vc_q_addr, std::array<int, 3> vc_layers);
     void set_vc_kv_ptrs(std::span<const uint64_t> global_k_addrs, uint32_t global_cap);
+    void set_slot_vc_kv_ptrs(uint32_t slot, std::span<const uint64_t> global_k_addrs, uint32_t global_cap);
+    uint64_t slot_vc_q_addr(uint32_t slot) const;
     bool vc_enabled() const { return vc_enabled_; }
     bool vc_fallback_active() const {
         return !slots_.empty() && slots_[active_slot_].vc_fallback_active;
@@ -125,6 +127,9 @@ private:
         DeviceBuffer ctx_k_raw;   // Optional VeriCompact full-history unrotated K_raw BF16 [5, 8, vc_cap, 128]
         DeviceBuffer ctx_v_raw;   // Optional VeriCompact full-history V BF16 [5, 8, vc_cap, 128]
         DeviceBuffer vc_km_buf;   // Optional VeriCompact block-mean K BF16 [3, 2, vc_max_blks, 128]
+        DeviceBuffer vc_q_buf;    // Per-slot VeriCompact captured target FP8 query [3, 2, 256, 128] = 192 KiB
+        std::array<uint64_t, 3> vc_k_addrs = {0, 0, 0};
+        uint32_t vc_global_cap = 0;
         uint32_t vc_km_done_blks = 0;
         uint32_t ctx_pos = 0;
         uint32_t swa_valid_lo = 0;  // exact contiguous token range [lo, hi) valid in ctx_k_ring/ctx_v_ring

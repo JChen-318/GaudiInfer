@@ -416,6 +416,7 @@ def build_engine_command(engine_id: str):
             "--host", "0.0.0.0",
             "--port", port,
             "--max-model-len", os.environ.get("G2E_M15_MAX_MODEL_LEN", "262144"),
+            "--slots", os.environ.get("G2E_M15_SLOTS", "4"),
             "--spec-mode", spec_mode,
         ]
         if spec_mode != "off":

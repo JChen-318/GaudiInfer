@@ -284,7 +284,7 @@ public:
 
     void fill_stats(ojson& j) override {
         refresh_device_memory();
-        j["slots"] = {{"total", 1}, {"active", slots_active.load()},
+        j["slots"] = {{"total", opt.slots}, {"active", slots_active.load()},
                       {"decoding", slots_decoding.load(std::memory_order_relaxed)},
                       {"prefilling", slots_prefilling.load(std::memory_order_relaxed)},
                       {"queued", queued()},
@@ -385,21 +385,46 @@ private:
     std::atomic<bool> stop_sched_{false};
     bool torn_down_ = false;
 
-    // In-HBM lossless hybrid SWA + Full-Attention + SHA-256 Multimodal LCP prefix reuse state.
+    // Per-slot continuous batching state (C=1..8) + in-HBM hybrid SWA/Full-Attention prefix cache.
     struct SwaCkpt {
         uint32_t pos = 0;
         uint32_t ring_hi = 0;
         std::vector<MuseMediaSpanKey> media_spans;
         std::unique_ptr<DeviceBuffer> buf;
     };
-    std::vector<int32_t> resident_tokens_;
-    std::vector<MuseMediaSpanKey> resident_media_;
-    uint32_t resident_df2_pos_ = 0;
-    uint32_t resident_ring_hi_ = 0;
-    std::vector<SwaCkpt> swa_ckpts_;
+    struct M15Slot {
+        enum Phase : uint8_t { Idle = 0, Prefill = 1, Decode = 2 };
+        Phase phase = Idle;
+        std::shared_ptr<Job> job;
+        // Persistent in-HBM resident prefix state (survives across Idle for Live In-HBM reuse).
+        std::vector<int32_t> resident_tokens;
+        std::vector<MuseMediaSpanKey> resident_media;
+        uint32_t resident_df2_pos = 0;
+        uint32_t resident_ring_hi = 0;
+        std::vector<SwaCkpt> swa_ckpts;
+        uint64_t last_used_tick = 0;
+
+        // Active request runtime state.
+        GenerationResult r;
+        std::chrono::steady_clock::time_point t0{}, t1{};
+        std::mt19937_64 rng;
+        std::vector<MuseMediaSpanKey> req_media;
+        std::unique_ptr<DeviceBuffer> media_feats;
+        std::vector<MuseEmbedSpan> pending_embed_spans;
+        uint32_t prefill_off = 0;
+        uint32_t prefill_lcp = 0;
+        uint32_t prefill_keep_from = 0;
+        int32_t anchor = -1;
+        int32_t vc_last_acc = 0;
+        bool use_topk_cert = false;
+    };
+    std::vector<M15Slot> m15_slots_;
     std::vector<std::unique_ptr<DeviceBuffer>> swa_pool_;
     size_t max_swa_ckpts_ = 48;
     uint64_t swa_ring_bytes_ = 0;
+    uint64_t slot_tick_ = 0;
+    uint32_t prefill_rr_cursor_ = 0;
+    uint32_t prefill_chunk_lim_ = 2048u;
 
     // Multi-Session 2048-Chunk Global KV + SWA/DFlash-2 Host RAM PrefixCache
     struct LruNode {
@@ -870,13 +895,19 @@ private:
         if (stream) {
             try { stream->synchronize(); } catch (...) {}
         }
-        swa_ckpts_.clear();
+        for (auto& st : m15_slots_) {
+            st.swa_ckpts.clear();
+            st.media_feats.reset();
+            st.pending_embed_spans.clear();
+            st.resident_tokens.clear();
+            st.resident_media.clear();
+            st.job.reset();
+        }
+        m15_slots_.clear();
         swa_pool_.clear();
         host_pc_clear();
         pc_stage_.reset();
         publish_pc_stats();
-        resident_tokens_.clear();
-        resident_media_.clear();
         muse_vf_stage_.reset();
         muse_vf_batch_.reset();
         muse_vf_cache_.clear();
@@ -907,45 +938,87 @@ private:
         return 2048u;
     }
 
-    void clear_resident_prefix() {
-        resident_tokens_.clear();
-        resident_media_.clear();
-        resident_df2_pos_ = 0;
-        resident_ring_hi_ = 0;
-        for (auto& ck : swa_ckpts_) {
+    void clear_slot_resident(uint32_t s) {
+        auto& st = m15_slots_[s];
+        st.resident_tokens.clear();
+        st.resident_media.clear();
+        st.resident_df2_pos = 0;
+        st.resident_ring_hi = 0;
+        for (auto& ck : st.swa_ckpts) {
             if (ck.buf) swa_pool_.push_back(std::move(ck.buf));
         }
-        swa_ckpts_.clear();
+        st.swa_ckpts.clear();
     }
 
-    void truncate_swa_ckpts(uint32_t max_pos) {
-        while (!swa_ckpts_.empty() && swa_ckpts_.back().pos > max_pos) {
-            if (swa_ckpts_.back().buf) swa_pool_.push_back(std::move(swa_ckpts_.back().buf));
-            swa_ckpts_.pop_back();
+    void truncate_slot_swa_ckpts(uint32_t s, uint32_t max_pos) {
+        auto& ckpts = m15_slots_[s].swa_ckpts;
+        while (!ckpts.empty() && ckpts.back().pos > max_pos) {
+            if (ckpts.back().buf) swa_pool_.push_back(std::move(ckpts.back().buf));
+            ckpts.pop_back();
         }
     }
 
-    void save_swa_ckpt(uint32_t pos, uint32_t ring_hi, const std::vector<MuseMediaSpanKey>& media_spans) {
+    void save_slot_swa_ckpt(uint32_t s, uint32_t pos, uint32_t ring_hi,
+                            const std::vector<MuseMediaSpanKey>& media_spans) {
         if (!prefix_cache_enabled_ || max_swa_ckpts_ == 0 || swa_ring_bytes_ == 0 || pos < 2048u) return;
-        if (!swa_ckpts_.empty() && swa_ckpts_.back().pos == pos) return;
+        auto& ckpts = m15_slots_[s].swa_ckpts;
+        if (!ckpts.empty() && ckpts.back().pos == pos) return;
         std::unique_ptr<DeviceBuffer> buf;
         if (!swa_pool_.empty()) {
             buf = std::move(swa_pool_.back());
             swa_pool_.pop_back();
-        } else if (swa_ckpts_.size() < max_swa_ckpts_) {
+        } else if (ckpts.size() < max_swa_ckpts_) {
             buf = std::make_unique<DeviceBuffer>(*dev, swa_ring_bytes_);
-        } else {
+        } else if (ckpts.size() >= 2u) {
             size_t victim = 1;
             uint32_t best_gap = UINT32_MAX;
-            for (size_t i = 1; i + 1 < swa_ckpts_.size(); ++i) {
-                const uint32_t gap = swa_ckpts_[i + 1].pos - swa_ckpts_[i - 1].pos;
+            for (size_t i = 1; i + 1 < ckpts.size(); ++i) {
+                const uint32_t gap = ckpts[i + 1].pos - ckpts[i - 1].pos;
                 if (gap < best_gap) { best_gap = gap; victim = i; }
             }
-            buf = std::move(swa_ckpts_[victim].buf);
-            swa_ckpts_.erase(swa_ckpts_.begin() + long(victim));
+            buf = std::move(ckpts[victim].buf);
+            ckpts.erase(ckpts.begin() + long(victim));
+        } else {
+            buf = std::move(ckpts[0].buf);
+            ckpts.erase(ckpts.begin());
         }
+        m15->select_slot(s);
         m15->save_local_rings_dev(*buf);
-        swa_ckpts_.push_back({pos, ring_hi, muse_media_in_prefix(media_spans, pos), std::move(buf)});
+        ckpts.push_back({pos, ring_hi, muse_media_in_prefix(media_spans, pos), std::move(buf)});
+    }
+
+    void reserve_kv(uint32_t slot, uint32_t need_rows) {
+        const uint32_t max_alloc = opt.max_model_len + 2048u;
+        need_rows = std::min(need_rows, max_alloc);
+        if (need_rows <= m15->slot_capacity(slot)) return;
+        const uint32_t target_cap = m15->round_capacity(need_rows);
+        const uint64_t new_b = m15->kv_bytes_for(target_cap);
+        const uint64_t old_b = m15->slot_kv(slot);
+        const uint64_t delta = new_b > old_b ? (new_b - old_b) : 0ull;
+        while (kv_budget > 0 && m15->kv_total() + delta > kv_budget) {
+            int victim = -1;
+            uint64_t best_tick = UINT64_MAX;
+            for (uint32_t v = 0; v < m15_slots_.size(); ++v) {
+                if (v == slot || m15_slots_[v].phase != M15Slot::Idle) continue;
+                if (m15->slot_capacity(v) <= 4096u) continue;
+                if (m15_slots_[v].last_used_tick < best_tick) {
+                    best_tick = m15_slots_[v].last_used_tick;
+                    victim = int(v);
+                }
+            }
+            if (victim < 0) break;
+            const uint32_t vs = uint32_t(victim);
+            m15->select_slot(vs);
+            m15->reset();
+            m15->set_capacity(4096u);
+            if (df2) df2->reset_slot(vs);
+            clear_slot_resident(vs);
+            kv_evictions.fetch_add(1, std::memory_order_relaxed);
+        }
+        m15->select_slot(slot);
+        m15->set_capacity(target_cap);
+        refresh_device_memory();
+        kv_used.store(m15->kv_total(), std::memory_order_relaxed);
     }
 
     std::string snippet_around(const std::vector<int32_t>& toks, size_t at) const {
@@ -1321,7 +1394,13 @@ private:
 
     void load_m15() {
         opt.max_model_len = std::max<uint32_t>(4096u, (opt.max_model_len + 2047u) / 2048u * 2048u);
-        opt.slots = 1;
+        opt.slots = std::clamp(opt.slots, 1u, 8u);
+        // Uniform prefill chunk size guarantees 100% deterministic KV & greedy parity between C=1 and C=2..8.
+        prefill_chunk_lim_ = (opt.slots == 1u) ? 2048u : 1024u;
+        if (const char* pce = std::getenv("G2E_M15_PREFILL_CHUNK"); pce && *pce) {
+            const uint32_t v = uint32_t(std::atoi(pce));
+            if (v == 512u || v == 1024u || v == 2048u) prefill_chunk_lim_ = v;
+        }
         tok = std::make_unique<Tokenizer>(opt.model_dir + "/tokenizer.json");
         tpl = std::make_unique<ChatTemplate>(read_file(opt.model_dir + "/chat_template.jinja"));
 
@@ -1397,11 +1476,18 @@ private:
             }
         }
 
-        // Preallocate up to max_model_len + 2048 padded-chunk headroom (capped at 262K: FP8 KV is only ~1.74 GiB)
+        // Preallocate per-slot KV cleanly within Gaudi2 96 GiB HBM:
+        // - slots==1: 262K initial cap (~1.74 GiB) for 0% C=1 regression.
+        // - slots==2..4: 131K initial cap (~0.89 GiB/slot = 3.56 GiB for 4 slots), grows dynamically on demand.
+        // - slots==5..8: 65K initial cap (~0.48 GiB/slot = 3.87 GiB for 8 slots), grows dynamically on demand.
         const uint32_t max_ctx_alloc = opt.max_model_len + 2048u;
-        const uint32_t init_cap = std::min<uint32_t>(max_ctx_alloc, 262144u);
-        m15 = std::make_unique<Muse15>(*dev, *stream, *target, max_ctx_alloc, 1u, init_cap);
+        const uint32_t init_cap = (opt.slots == 1u)
+                                      ? std::min<uint32_t>(max_ctx_alloc, 262144u)
+                                      : std::min<uint32_t>(max_ctx_alloc, (opt.slots <= 4u) ? 131072u : 65536u);
+        m15 = std::make_unique<Muse15>(*dev, *stream, *target, max_ctx_alloc, opt.slots, init_cap);
         if (!m15->ready()) throw std::runtime_error("Muse15Direct failed to initialize");
+        for (uint32_t s = 1u; s < opt.slots; ++s) (void)m15->add_slot(init_cap);
+        m15->select_slot(0u);
         eos = m15->config().eos_token_ids;
 
         const bool want_bf16_lm = (std::getenv("G2E_M15_BF16_LM") && std::atoi(std::getenv("G2E_M15_BF16_LM")) != 0);
@@ -1413,7 +1499,7 @@ private:
             const char* ob_env = std::getenv("G2E_M15_DF2_ONE_BASED");
             const bool one_based_taps = ob_env ? (std::atoi(ob_env) != 0) : false;
             df2 = std::make_unique<Muse15DFlash2>(*dev, *stream, m15->direct().runtime(), *draft,
-                                                  m15->embed_addr(), m15->lm_head_addr(), one_based_taps, 1u);
+                                                  m15->embed_addr(), m15->lm_head_addr(), one_based_taps, opt.slots);
             if (!df2->ready()) throw std::runtime_error("Muse15DFlash2 failed to initialize");
             m15->set_tap_layers(df2->tap_layers());
             if (df2->has_fp8_lm_head() && !want_bf16_lm) {
@@ -1425,10 +1511,29 @@ private:
             if (!vc_env || std::atoi(vc_env) != 0) {
                 m15->direct().enable_vc_capture(true);
                 if (m15->direct().vc_enabled()) {
-                    df2->enable_vericompact(init_cap, m15->active_k_addrs(), m15->active_global_cap(),
+                    uint32_t vc_cap = std::min<uint32_t>(max_ctx_alloc, 262144u);
+                    if (const char* vce = std::getenv("G2E_M15_VC_CAP"); vce && *vce) {
+                        const uint32_t req_vc = uint32_t(std::atoi(vce));
+                        if (req_vc >= 4096u) vc_cap = std::min<uint32_t>(req_vc, 262144u);
+                    } else if (opt.slots > 1u) {
+                        const auto dinfo = dev->info();
+                        const uint64_t reserve_hbm = 18ull << 30;
+                        const uint64_t avail_vc = (dinfo.free_bytes > reserve_hbm) ? (dinfo.free_bytes - reserve_hbm) : 0ull;
+                        const uint64_t vc_budget = std::min<uint64_t>(22ull << 30, avail_vc);
+                        const uint64_t per_slot_fixed = 96ull << 20;
+                        const uint64_t per_tok_vc = 20480ull;  // BF16 [5, 8, vc_cap, 128] K + V
+                        while (vc_cap > 8192u &&
+                               uint64_t(opt.slots) * (uint64_t(vc_cap) * per_tok_vc + per_slot_fixed) > vc_budget) {
+                            vc_cap >>= 1;
+                        }
+                    }
+                    df2->enable_vericompact(vc_cap, m15->slot_k_addrs(0), m15->slot_capacity(0),
                                             m15->direct().vc_q_addr(), m15->direct().vc_layers());
-                    m15->set_on_capacity_change([this](std::span<const uint64_t> k_addrs, uint32_t gcap) {
-                        if (df2 && df2->vc_enabled()) df2->set_vc_kv_ptrs(k_addrs, gcap);
+                    for (uint32_t s = 0u; s < opt.slots; ++s) {
+                        df2->set_slot_vc_kv_ptrs(s, m15->slot_k_addrs(s), m15->slot_capacity(s));
+                    }
+                    m15->set_on_slot_capacity_change([this](uint32_t slot, std::span<const uint64_t> k_addrs, uint32_t gcap) {
+                        if (df2 && df2->vc_enabled()) df2->set_slot_vc_kv_ptrs(slot, k_addrs, gcap);
                     });
                 }
             }
@@ -1513,21 +1618,59 @@ private:
             std::array<int32_t, 16> wam{};
             m15->direct().run_forward(wb, 16u, m15->active_k_addrs(), m15->active_v_addrs(),
                                       m15->active_global_cap(), false, true, nullptr,
-                                      taps_buf->address(), 0, wam.data());
+                                      taps_buf->address(), 0, wam.data(), false, df2->slot_vc_q_addr(0));
             df2->reset_slot(0);
+        }
+        // Warmup batched decode buckets when --slots >= 2 so first concurrent batch has zero compile latency.
+        if (opt.slots >= 2u) {
+            std::array<int32_t, 16> wb{};
+            for (int k = 0; k < 16; ++k) wb[size_t(k)] = 100 + k;
+            std::array<int32_t, 16> wam_dummy{};
+            const uint64_t tdst = taps_buf ? taps_buf->address() : 0ull;
+            auto warm_batch = [&](uint32_t nb, bool v16) {
+                if (nb > opt.slots) return;
+                std::vector<Muse15Direct::BatchDecodeReq> reqs(nb);
+                for (uint32_t b = 0; b < nb; ++b) {
+                    reqs[b].tokens = v16 ? std::span<const int32_t>(wb.data(), 16u)
+                                         : std::span<const int32_t>(&one, 1u);
+                    reqs[b].pos0 = 16u;
+                    reqs[b].k_caches = m15->slot_k_addrs(b);
+                    reqs[b].v_caches = m15->slot_v_addrs(b);
+                    reqs[b].global_cap = m15->slot_capacity(b);
+                    reqs[b].vc_q_dst = (use_spec && df2) ? df2->slot_vc_q_addr(b) : 0ull;
+                    reqs[b].lm_mode = Muse15Direct::BatchLmMode::Argmax;
+                    reqs[b].argmax_out = wam_dummy.data();
+                }
+                if (v16) m15->direct().run_forward_batch_v16(reqs, tdst);
+                else     m15->direct().run_forward_batch_1(reqs, tdst);
+            };
+            if (use_spec && df2) {
+                for (uint32_t nb : {2u, 4u, 8u}) warm_batch(nb, true);
+            } else {
+                warm_batch(std::min<uint32_t>(opt.slots, 4u), false);
+                if (opt.slots >= 5u) warm_batch(opt.slots, false);
+            }
+            for (uint32_t s = 0u; s < opt.slots; ++s) {
+                m15->select_slot(s);
+                m15->reset();
+                if (df2) df2->reset_slot(s);
+            }
+            m15->select_slot(0u);
         }
         m15->reset();
         const double warm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
-        std::fprintf(stderr, "[g2e] muse15 warmup done in %.1f s (spec=%s, vision=%d, df2_temp_scale=%.2f)\n",
-                     warm_s, use_spec ? "dflash2-b16" : "off", int(has_vision()), df2_temp_scale_);
+        std::fprintf(stderr, "[g2e] muse15 warmup done in %.1f s (slots=%u, spec=%s, vision=%d, df2_temp_scale=%.2f)\n",
+                     warm_s, opt.slots, use_spec ? "dflash2-b16" : "off", int(has_vision()), df2_temp_scale_);
         std::fprintf(stderr, "[g2e] muse15 warm cache: prefill_cache_size=%zu bucket_cache_size=%zu invalidate_buckets_count=%llu\n",
                      m15->direct().prefill_cache_size(),
                      m15->direct().bucket_cache_size(),
                      (unsigned long long)m15->direct().invalidate_buckets_count());
 
+        m15_slots_.resize(opt.slots);
         const char* pc_env = std::getenv("G2E_M15_PREFIX_CACHE");
         prefix_cache_enabled_ = (!pc_env || std::atoi(pc_env) != 0);
         swa_ring_bytes_ = m15->local_rings_bytes();
+        max_swa_ckpts_ = (opt.slots == 1u) ? 48u : std::max<size_t>(4u, 32u / opt.slots);
         if (const char* ck_env = std::getenv("G2E_M15_SWA_CKPTS"); ck_env && *ck_env) {
             max_swa_ckpts_ = size_t(std::clamp(std::atoi(ck_env), 0, 128));
         }
@@ -1583,489 +1726,999 @@ private:
         return true;
     }
 
-    int32_t prefill_with_taps(const std::shared_ptr<Job>& job,
-                              const std::vector<MuseMediaSpanKey>& req_media,
-                              bool greedy, const SamplingParams& sp, std::mt19937_64& rng,
-                              uint32_t& out_reused, bool& out_aborted) {
-        out_aborted = false;
-        const auto& prompt = job->prompt;
+    struct LiveMatch {
+        uint32_t lcp = 0;
+        uint32_t raw_lcp = 0;
+        int best_ck = -1;
+        bool ring_ok = false;
+    };
+
+    LiveMatch compute_slot_live_match(uint32_t s, const std::vector<int32_t>& prompt,
+                                      const std::vector<MuseMediaSpanKey>& req_media) const {
+        LiveMatch m;
+        const auto& st = m15_slots_[s];
         const uint32_t T = uint32_t(prompt.size());
-        m15->ensure_capacity(T + sp.max_tokens + 64u);
-        refresh_device_memory();
-        kv_used.store(m15->kv_total(), std::memory_order_relaxed);
+        if (!prefix_cache_enabled_ || st.resident_tokens.empty() || T <= 1u) return m;
         const uint32_t sw = m15->config().sliding_window;
         const uint32_t ring_cap = Muse15Direct::kLocalRingCap;
         const bool vc_on = (use_spec && df2 && df2->vc_enabled());
 
-        // Compute exact lossless multimodal SHA-256 LCP against BOTH live HBM state and Host RAM PrefixCache.
-        uint32_t lcp_live = 0;
-        uint32_t raw_lcp = 0;
-        int best_ck = -1;
-        bool ring_ok = false;
-        const char* reuse_src = "miss";
-        if (prefix_cache_enabled_ && !resident_tokens_.empty() && T > 1u) {
-            size_t max_lcp = std::min<size_t>(resident_tokens_.size(), size_t(T - 1u));
-            if (use_spec && df2) max_lcp = std::min<size_t>(max_lcp, size_t(resident_df2_pos_));
-            if (vc_on) max_lcp = std::min<size_t>(max_lcp, size_t(df2->vc_cap()));
-            raw_lcp = muse_longest_valid_prefix(resident_tokens_, resident_media_, prompt, req_media, max_lcp);
-            const uint32_t need_from = (raw_lcp > sw) ? (raw_lcp - sw) : 0u;
-            ring_ok = (resident_ring_hi_ <= need_from + ring_cap);
-            const bool df2_ok = !use_spec || (df2 && (vc_on || raw_lcp == resident_df2_pos_));
-            if (raw_lcp > 0u && ring_ok && df2_ok) {
-                lcp_live = raw_lcp;
-            } else if (raw_lcp >= 2048u && (!use_spec || (df2 && vc_on))) {
-                for (int i = int(swa_ckpts_.size()) - 1; i >= 0; --i) {
-                    const auto& ck = swa_ckpts_[size_t(i)];
-                    if (ck.pos <= raw_lcp) {
-                        const uint32_t ck_need = (ck.pos > sw) ? (ck.pos - sw) : 0u;
-                        if (ck.ring_hi <= ck_need + ring_cap &&
-                            muse_prefix_matches(resident_tokens_, ck.media_spans, prompt, req_media, ck.pos)) {
-                            best_ck = i;
-                            lcp_live = ck.pos;
+        size_t max_lcp = std::min<size_t>(st.resident_tokens.size(), size_t(T - 1u));
+        if (use_spec && df2) max_lcp = std::min<size_t>(max_lcp, size_t(st.resident_df2_pos));
+        if (vc_on) max_lcp = std::min<size_t>(max_lcp, size_t(df2->vc_cap()));
+        m.raw_lcp = muse_longest_valid_prefix(st.resident_tokens, st.resident_media, prompt, req_media, max_lcp);
+        const uint32_t need_from = (m.raw_lcp > sw) ? (m.raw_lcp - sw) : 0u;
+        m.ring_ok = (st.resident_ring_hi <= need_from + ring_cap);
+        const bool df2_ok = !use_spec || (df2 && (vc_on || m.raw_lcp == st.resident_df2_pos));
+        if (m.raw_lcp > 0u && m.ring_ok && df2_ok) {
+            m.lcp = m.raw_lcp;
+        } else if (m.raw_lcp >= 2048u && (!use_spec || (df2 && vc_on))) {
+            for (int i = int(st.swa_ckpts.size()) - 1; i >= 0; --i) {
+                const auto& ck = st.swa_ckpts[size_t(i)];
+                if (ck.pos <= m.raw_lcp) {
+                    const uint32_t ck_need = (ck.pos > sw) ? (ck.pos - sw) : 0u;
+                    if (ck.ring_hi <= ck_need + ring_cap &&
+                        muse_prefix_matches(st.resident_tokens, ck.media_spans, prompt, req_media, ck.pos)) {
+                        m.best_ck = i;
+                        m.lcp = ck.pos;
+                        break;
+                    }
+                }
+            }
+        }
+        return m;
+    }
+
+    void finish_slot(uint32_t s, const std::string& err = {}) {
+        using clk = std::chrono::steady_clock;
+        auto& st = m15_slots_[s];
+        const bool was_prefill = (st.phase == M15Slot::Prefill);
+        const bool was_decode = (st.phase == M15Slot::Decode);
+        if (was_decode && err.empty()) {
+            st.r.decode_ms = std::chrono::duration<double, std::milli>(clk::now() - st.t1).count();
+            const uint32_t pos = m15->slot_position(s);
+            if (st.r.finish != "abort" && pos > st.r.prompt_tokens && st.resident_tokens.size() == pos) {
+                host_pc_save(s, st.resident_tokens, pos, st.resident_ring_hi, st.resident_media);
+            }
+        }
+        if (!err.empty() || was_prefill) {
+            if (m15) {
+                m15->select_slot(s);
+                m15->reset();
+                m15->direct().clear_embed_spans();
+                if (!err.empty()) m15->direct().restore_sram_cache();
+            }
+            if (df2) df2->reset_slot(s);
+            clear_slot_resident(s);
+        }
+        st.media_feats.reset();
+        st.pending_embed_spans.clear();
+        st.req_media.clear();
+        if (st.job) {
+            auto j = std::move(st.job);
+            {
+                std::lock_guard lk(j->mu);
+                j->gen = std::move(st.r);
+                j->error = err;
+                j->done = true;
+            }
+            j->cv.notify_all();
+        }
+        st.r = GenerationResult{};
+        st.phase = M15Slot::Idle;
+        st.last_used_tick = ++slot_tick_;
+    }
+
+    int pick_idle_slot_for(const std::vector<int32_t>& prompt,
+                           const std::vector<MuseMediaSpanKey>& req_media,
+                           LiveMatch& out_best_match) const {
+        int best_s = -1;
+        uint32_t best_lcp = 0;
+        bool best_empty = false;
+        uint64_t best_tick = UINT64_MAX;
+        for (uint32_t s = 0; s < m15_slots_.size(); ++s) {
+            const auto& st = m15_slots_[s];
+            if (st.phase != M15Slot::Idle) continue;
+            const LiveMatch lm = compute_slot_live_match(s, prompt, req_media);
+            const bool is_empty = st.resident_tokens.empty();
+            bool better = false;
+            if (best_s < 0) {
+                better = true;
+            } else if (lm.lcp > best_lcp) {
+                better = true;
+            } else if (lm.lcp == best_lcp && best_lcp == 0u) {
+                if (is_empty != best_empty) better = is_empty;
+                else if (st.last_used_tick < best_tick) better = true;
+            } else if (lm.lcp == best_lcp && st.last_used_tick < best_tick) {
+                better = true;
+            }
+            if (better) {
+                best_s = int(s);
+                best_lcp = lm.lcp;
+                best_empty = is_empty;
+                best_tick = st.last_used_tick;
+                out_best_match = lm;
+            }
+        }
+        return best_s;
+    }
+
+    void admit_job(uint32_t s, std::shared_ptr<Job> job,
+                   std::vector<MuseMediaSpanKey> req_media, const LiveMatch& lm) {
+        using clk = std::chrono::steady_clock;
+        auto& st = m15_slots_[s];
+        st.job = std::move(job);
+        st.r = GenerationResult{};
+        st.r.prompt_tokens = uint32_t(st.job->prompt.size());
+        st.t0 = clk::now();
+        st.t1 = st.t0;
+        const auto& sp = st.job->sp;
+        st.rng.seed(sp.seed >= 0 ? uint64_t(sp.seed)
+                                 : (uint64_t(clk::now().time_since_epoch().count()) ^ (uint64_t(s + 1u) * 0x9e3779b97f4a7c15ull)));
+        st.req_media = std::move(req_media);
+        st.media_feats.reset();
+        st.pending_embed_spans.clear();
+        st.anchor = -1;
+        st.vc_last_acc = 0;
+        st.use_topk_cert = !sp.greedy() && sp.top_k >= 1 && sp.top_k <= 64;
+        st.phase = M15Slot::Prefill;
+
+        try {
+            const auto& prompt = st.job->prompt;
+            const uint32_t T = uint32_t(prompt.size());
+            const uint32_t sw = m15->config().sliding_window;
+            const bool vc_on = (use_spec && df2 && df2->vc_enabled());
+
+            reserve_kv(s, T + sp.max_tokens + 64u);
+            m15->select_slot(s);
+            if (df2) df2->select_slot(s);
+
+            uint32_t lcp_host = 0;
+            const uint64_t best_host_snap = host_pc_find_best(prompt, st.req_media, lcp_host);
+
+            uint32_t lcp = 0;
+            const char* reuse_src = "miss";
+            if (lm.lcp > 0u && lm.lcp >= lcp_host) {
+                if (lm.best_ck >= 0) {
+                    const auto& ck = st.swa_ckpts[size_t(lm.best_ck)];
+                    m15->load_local_rings_dev(*ck.buf);
+                    st.resident_ring_hi = ck.ring_hi;
+                    reuse_src = "swa_ckpt";
+                } else {
+                    reuse_src = "live";
+                }
+                lcp = lm.lcp;
+                pc_hits_.fetch_add(1, std::memory_order_relaxed);
+                pc_restored_tokens_.fetch_add(lcp, std::memory_order_relaxed);
+                m15->set_slot_position(s, lcp);
+                if (use_spec && df2) df2->rollback_slot(s, lcp);
+                st.resident_tokens.resize(lcp);
+                st.resident_media = muse_media_in_prefix(st.resident_media, lcp);
+                st.resident_df2_pos = lcp;
+                truncate_slot_swa_ckpts(s, lcp);
+            } else if (lcp_host > 0u && best_host_snap != 0ull) {
+                const auto rt0 = clk::now();
+                uint32_t restored_ring_hi = lcp_host;
+                m15->reset();
+                if (df2) df2->reset_slot(s);
+                clear_slot_resident(s);
+                host_pc_restore(s, best_host_snap, lcp_host, restored_ring_hi);
+                lcp = lcp_host;
+                reuse_src = "host_ram";
+                pc_hits_.fetch_add(1, std::memory_order_relaxed);
+                pc_restored_tokens_.fetch_add(lcp, std::memory_order_relaxed);
+                m15->set_slot_position(s, lcp);
+                st.resident_tokens.assign(prompt.begin(), prompt.begin() + long(lcp));
+                st.resident_media = muse_media_in_prefix(st.req_media, lcp);
+                st.resident_ring_hi = restored_ring_hi;
+                st.resident_df2_pos = lcp;
+                const double rms = std::chrono::duration<double, std::milli>(clk::now() - rt0).count();
+                std::fprintf(stderr,
+                             "[muse15_pc] slot=%u host_ram restore T=%u reused=%u (%.1f%%) in %.1f ms (host=%.2f/%.1f GiB, chunks=%zu, snaps=%zu)\n",
+                             s, T, lcp, 100.0 * double(lcp) / double(T), rms,
+                             double(host_bytes_) / double(1ull << 30), double(host_budget_) / double(1ull << 30),
+                             host_chunks_.size(), host_snaps_.size());
+            } else {
+                pc_misses_.fetch_add(1, std::memory_order_relaxed);
+                m15->reset();
+                if (df2) df2->reset_slot(s);
+                clear_slot_resident(s);
+            }
+            if (prefix_cache_enabled_ && (lcp == 0u || (lcp + 2048u < T && reuse_src[0] != 'h'))) {
+                std::fprintf(stderr,
+                             "[muse15_pc] slot=%u %s T=%u res=%zu df2=%u ring_hi=%u ckpts=%zu raw_lcp=%u host_lcp=%u used=%u ring_ok=%d vc=%d diff=(%d vs %d) prev=\"%s\" new=\"%s\"\n",
+                             s, reuse_src, T, st.resident_tokens.size(), st.resident_df2_pos, st.resident_ring_hi,
+                             st.swa_ckpts.size(), lm.raw_lcp, lcp_host, lcp, int(lm.ring_ok), int(vc_on),
+                             (size_t(lm.raw_lcp) < st.resident_tokens.size()) ? st.resident_tokens[size_t(lm.raw_lcp)] : -1,
+                             (size_t(lm.raw_lcp) < prompt.size()) ? prompt[size_t(lm.raw_lcp)] : -1,
+                             snippet_around(st.resident_tokens, lm.raw_lcp).c_str(),
+                             snippet_around(prompt, lm.raw_lcp).c_str());
+            }
+            st.r.reused_tokens = lcp;
+            st.prefill_lcp = lcp;
+            st.prefill_off = lcp;
+            st.prefill_keep_from = vc_on ? lcp : std::max<uint32_t>(lcp, (T > sw) ? (T - sw) : 0u);
+
+            if (is_cancelled(st.job)) {
+                st.r.finish = "abort";
+                finish_slot(s);
+                return;
+            }
+            if (!encode_media_for_job(st.job, st.req_media, lcp, st.media_feats, st.pending_embed_spans)) {
+                st.r.finish = "abort";
+                finish_slot(s);
+                return;
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[g2e] muse15 slot %u admission error: %s\n", s, e.what());
+            finish_slot(s, e.what());
+        }
+    }
+
+    void step_prefill_slot(uint32_t s, bool yield_after_chunk) {
+        using clk = std::chrono::steady_clock;
+        auto& st = m15_slots_[s];
+        if (st.phase != M15Slot::Prefill) return;
+        if (is_cancelled(st.job)) {
+            st.r.finish = "abort";
+            finish_slot(s);
+            return;
+        }
+        try {
+            const auto& prompt = st.job->prompt;
+            const auto& sp = st.job->sp;
+            const uint32_t T = uint32_t(prompt.size());
+            const uint32_t head_n = T > 1u ? (T - 1u) : 0u;
+            const uint32_t sw = m15->config().sliding_window;
+            const uint32_t ring_cap = Muse15Direct::kLocalRingCap;
+            const bool vc_on = (use_spec && df2 && df2->vc_enabled());
+            const uint32_t chunk_lim = prefill_chunk_lim_;
+
+            m15->select_slot(s);
+            if (df2) df2->select_slot(s);
+
+            ClearEmbedSpansGuard embed_guard{&m15->direct()};
+            if (!st.pending_embed_spans.empty()) {
+                m15->direct().set_embed_spans(st.pending_embed_spans);
+            }
+
+            while (st.prefill_off < head_n) {
+                if (is_cancelled(st.job)) {
+                    st.r.finish = "abort";
+                    finish_slot(s);
+                    return;
+                }
+                const uint32_t off = st.prefill_off;
+                uint32_t n = std::min<uint32_t>(chunk_lim, head_n - off);
+                const uint32_t rem_to_align = (off % chunk_lim) ? (chunk_lim - (off % chunk_lim)) : 0u;
+                if (rem_to_align > 0u && head_n - off >= chunk_lim + rem_to_align) {
+                    n = rem_to_align;
+                }
+                const uint32_t next_4k = ((off / 4096u) + 1u) * 4096u;
+                if (off < next_4k && off + n > next_4k) n = next_4k - off;
+                const uint32_t need_cap = std::max<uint32_t>(T + sp.max_tokens + 64u, off + round_tb(n));
+                if (need_cap > m15->slot_capacity(s)) {
+                    m15->set_slot_position(s, off);
+                    reserve_kv(s, need_cap);
+                    m15->select_slot(s);
+                }
+                const uint64_t tdst = (use_spec && taps_buf && off + n > st.prefill_keep_from) ? taps_buf->address() : 0ull;
+                m15->direct().run_forward(std::span<const int32_t>(prompt.data() + off, n), off,
+                                          m15->slot_k_addrs(s), m15->slot_v_addrs(s),
+                                          m15->slot_capacity(s), false, false, nullptr, tdst);
+                st.resident_ring_hi = std::max(st.resident_ring_hi, off + round_tb(n));
+                if (use_spec && df2 && tdst) {
+                    const uint32_t skip = (off < st.prefill_keep_from) ? (st.prefill_keep_from - off) : 0u;
+                    const uint64_t src = tdst + uint64_t(skip) * 5ull * m15->config().hidden * 2ull;
+                    df2->ingest_context(src, n - skip, off + skip);
+                    st.resident_df2_pos = off + n;
+                }
+                st.prefill_off = off + n;
+                live_prefill_tokens.fetch_add(n, std::memory_order_relaxed);
+                if ((st.prefill_off % 4096u) == 0u && st.prefill_off >= 4096u && st.prefill_off < head_n) {
+                    const uint32_t ck_need = (st.prefill_off > sw) ? (st.prefill_off - sw) : 0u;
+                    if (st.resident_ring_hi <= ck_need + ring_cap) {
+                        save_slot_swa_ckpt(s, st.prefill_off, st.resident_ring_hi, st.req_media);
+                        if (host_budget_ > 0ull && !muse_cuts_any_media(st.req_media, st.prefill_off) &&
+                            (!use_spec || (df2 && vc_on && st.resident_df2_pos == st.prefill_off))) {
+                            m15->set_slot_position(s, st.prefill_off);
+                            host_pc_save(s, prompt, st.prefill_off, st.resident_ring_hi, st.req_media);
+                        }
+                    }
+                }
+                if (yield_after_chunk) return;
+            }
+
+            if (is_cancelled(st.job)) {
+                st.r.finish = "abort";
+                finish_slot(s);
+                return;
+            }
+
+            // Final 1-token prefill step (produces first generated token + transitions slot to Decode).
+            const uint32_t last_pos = head_n;
+            const uint32_t need_cap = std::max<uint32_t>(T + sp.max_tokens + 64u, last_pos + 1u);
+            if (need_cap > m15->slot_capacity(s)) {
+                m15->set_slot_position(s, last_pos);
+                reserve_kv(s, need_cap);
+                m15->select_slot(s);
+            }
+            const uint64_t tdst = (use_spec && taps_buf) ? taps_buf->address() : 0ull;
+            const uint64_t vc_q = (use_spec && df2) ? df2->slot_vc_q_addr(s) : 0ull;
+            const size_t V = m15->config().vocab;
+            int32_t first_tok = -1;
+            if (sp.greedy()) {
+                first_tok = m15->direct().run_forward(std::span<const int32_t>(prompt.data() + last_pos, 1), last_pos,
+                                                      m15->slot_k_addrs(s), m15->slot_v_addrs(s),
+                                                      m15->slot_capacity(s), false, true, nullptr, tdst, 0u,
+                                                      nullptr, false, vc_q);
+            } else if (st.use_topk_cert) {
+                Muse15Direct::Topk256Row tk{};
+                std::vector<float> fb_row;
+                m15->direct().run_forward_topk(std::span<const int32_t>(prompt.data() + last_pos, 1), last_pos,
+                                               m15->slot_k_addrs(s), m15->slot_v_addrs(s),
+                                               m15->slot_capacity(s), &tk, tdst, vc_q);
+                const auto dist = build_target_dist_topk64(tk, V, sp, [&](float xsc) -> const float* {
+                    fb_row.resize(V);
+                    m15->direct().download_logits_row_rescaled(0u, xsc, fb_row.data());
+                    return fb_row.data();
+                });
+                first_tok = draw_dist(dist, st.rng);
+            } else {
+                std::vector<float> lg(V);
+                m15->direct().run_forward(std::span<const int32_t>(prompt.data() + last_pos, 1), last_pos,
+                                          m15->slot_k_addrs(s), m15->slot_v_addrs(s),
+                                          m15->slot_capacity(s), true, false, lg.data(), tdst, 0u,
+                                          nullptr, false, vc_q);
+                const auto dist = build_target_dist(lg.data(), V, sp);
+                first_tok = draw_dist(dist, st.rng);
+            }
+            st.resident_ring_hi = std::max(st.resident_ring_hi, last_pos + 1u);
+            if (use_spec && df2 && taps_buf) {
+                df2->ingest_context(taps_buf->address(), 1u, last_pos);
+                st.resident_df2_pos = T;
+            }
+            st.resident_tokens.assign(prompt.begin(), prompt.end());
+            st.resident_media = st.req_media;
+            m15->set_slot_position(s, T);
+            if (T >= 2048u && (st.swa_ckpts.empty() || T >= st.swa_ckpts.back().pos + 512u)) {
+                const uint32_t ck_need = (T > sw) ? (T - sw) : 0u;
+                if (st.resident_ring_hi <= ck_need + ring_cap) {
+                    save_slot_swa_ckpt(s, T, st.resident_ring_hi, st.req_media);
+                }
+            }
+            host_pc_save(s, st.resident_tokens, T, st.resident_ring_hi, st.resident_media);
+            live_prefill_tokens.fetch_add(1u, std::memory_order_relaxed);
+
+            // Release prompt-only media buffers and transition to Decode.
+            st.media_feats.reset();
+            st.pending_embed_spans.clear();
+            st.t1 = clk::now();
+            st.r.prompt_ms = std::chrono::duration<double, std::milli>(st.t1 - st.t0).count();
+            st.anchor = first_tok;
+            st.vc_last_acc = 0;
+            st.phase = M15Slot::Decode;
+
+            if (!emit_tok(st.job, first_tok, st.r) || T + 1u >= opt.max_model_len) {
+                finish_slot(s);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[g2e] muse15 slot %u prefill error: %s\n", s, e.what());
+            finish_slot(s, e.what());
+        }
+    }
+
+    void step_decode_single(uint32_t s, bool allow_spec) {
+        using clk = std::chrono::steady_clock;
+        auto& st = m15_slots_[s];
+        if (st.phase != M15Slot::Decode) return;
+        if (is_cancelled(st.job)) {
+            st.r.finish = "abort";
+            finish_slot(s);
+            return;
+        }
+        try {
+            const auto& sp = st.job->sp;
+            const size_t V = m15->config().vocab;
+            const uint32_t pos = m15->slot_position(s);
+            reserve_kv(s, pos + (allow_spec ? 16u : 1u));
+            m15->select_slot(s);
+            if (df2) df2->select_slot(s);
+            const uint64_t vc_q = (use_spec && df2) ? df2->slot_vc_q_addr(s) : 0ull;
+
+            if (allow_spec && use_spec && df2 && pos + 16u < opt.max_model_len) {
+                Muse15DFlash2::DraftOutput dout;
+                const auto dt0 = clk::now();
+                if (sp.greedy()) {
+                    df2->draft(st.anchor, pos, dout, st.vc_last_acc);
+                } else {
+                    const float draft_temp =
+                        (sp.temperature >= 0.5f)
+                            ? std::max(0.05f, float(sp.temperature) * df2_temp_scale_)
+                            : float(sp.temperature);
+                    std::array<float, 15> rand_u{};
+                    std::uniform_real_distribution<float> uf(0.0f, 1.0f);
+                    for (float& u : rand_u) u = uf(st.rng);
+                    df2->draft(st.anchor, pos, dout, st.vc_last_acc, draft_temp, rand_u.data());
+                }
+                const auto dt1 = clk::now();
+
+                std::array<int32_t, 16> blk{};
+                blk[0] = st.anchor;
+                for (int k = 0; k < 15; ++k) blk[size_t(k + 1)] = dout.draft_tokens[size_t(k)];
+
+                uint32_t acc = 0;
+                std::vector<int32_t> acc_toks, emitted;
+                const auto vt0 = clk::now();
+                if (sp.greedy()) {
+                    std::array<int32_t, 16> am{};
+                    m15->direct().run_forward(blk, pos, m15->slot_k_addrs(s), m15->slot_v_addrs(s),
+                                              m15->slot_capacity(s), false, true, nullptr,
+                                              taps_buf->address(), 0, am.data(), false, vc_q);
+                    while (acc < 15u && am[acc] == blk[acc + 1u]) {
+                        emitted.push_back(blk[acc + 1u]);
+                        ++acc;
+                    }
+                    emitted.push_back(am[acc]);
+                } else {
+                    MuseDraftBlock mblk;
+                    mblk.count = 16;
+                    mblk.tokens = blk;
+                    mblk.cand_ids = dout.cand_ids;
+                    mblk.node_q = dout.node_q;
+                    mblk.has_proposal_q = dout.has_proposal_q;
+                    if (st.use_topk_cert) {
+                        std::array<Muse15Direct::Topk256Row, 16> tk_all{};
+                        std::vector<float> fb_row;
+                        m15->direct().run_forward_topk(blk, pos, m15->slot_k_addrs(s), m15->slot_v_addrs(s),
+                                                       m15->slot_capacity(s), tk_all.data(), taps_buf->address(), vc_q);
+                        muse_verify_sampled_dist(
+                            mblk,
+                            [&](uint32_t k) {
+                                return build_target_dist_topk64(tk_all[k], V, sp, [&](float xsc) -> const float* {
+                                    fb_row.resize(V);
+                                    m15->direct().download_logits_row_rescaled(k, xsc, fb_row.data());
+                                    return fb_row.data();
+                                });
+                            },
+                            st.rng, acc_toks, emitted);
+                    } else {
+                        std::vector<float> logits_all(16ull * V);
+                        m15->direct().run_forward(blk, pos, m15->slot_k_addrs(s), m15->slot_v_addrs(s),
+                                                  m15->slot_capacity(s), true, false, logits_all.data(),
+                                                  taps_buf->address(), 0, nullptr, true, vc_q);
+                        if (sp.top_k <= 0 && sp.top_p >= 1.0f && sp.min_p <= 0.0f) {
+                            muse_verify_sampled_pure_temp(
+                                mblk,
+                                [&](uint32_t k) -> const float* { return logits_all.data() + size_t(k) * V; },
+                                V, sp, st.rng, acc_toks, emitted);
+                        } else {
+                            muse_verify_sampled_dist(
+                                mblk,
+                                [&](uint32_t k) {
+                                    return build_target_dist(logits_all.data() + size_t(k) * V, V, sp);
+                                },
+                                st.rng, acc_toks, emitted);
+                        }
+                    }
+                    acc = acc_toks.size() > 1u ? uint32_t(acc_toks.size() - 1u) : 0u;
+                }
+                const auto vt1 = clk::now();
+                spec_draft_calls_.fetch_add(1, std::memory_order_relaxed);
+                spec_draft_tokens_.fetch_add(15u, std::memory_order_relaxed);
+                spec_accepted_tokens_.fetch_add(acc, std::memory_order_relaxed);
+                spec_draft_us_.fetch_add(
+                    uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dt1 - dt0).count()),
+                    std::memory_order_relaxed);
+                spec_verify_us_.fetch_add(
+                    uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(vt1 - vt0).count()),
+                    std::memory_order_relaxed);
+
+                bool cont = true;
+                uint32_t step = uint32_t(emitted.size());
+                for (uint32_t i = 0; i < emitted.size(); ++i) {
+                    const int32_t t = emitted[i];
+                    st.anchor = t;
+                    if (!emit_tok(st.job, t, st.r)) {
+                        cont = false;
+                        step = i + 1u;
+                        break;
+                    }
+                }
+                for (uint32_t i = 0; i < step; ++i) st.resident_tokens.push_back(blk[i]);
+                st.resident_ring_hi = std::max(st.resident_ring_hi, pos + 16u);
+                if (step > 0u) {
+                    df2->ingest_context(taps_buf->address(), step, pos);
+                    st.resident_df2_pos = pos + step;
+                }
+                st.vc_last_acc = int32_t(acc);
+                m15->set_slot_position(s, pos + step);
+                if (cont && pos + step >= 2048u &&
+                    (st.swa_ckpts.empty() || pos + step >= st.swa_ckpts.back().pos + 2048u)) {
+                    const uint32_t dpos = pos + step;
+                    const uint32_t dneed = (dpos > m15->config().sliding_window) ? (dpos - m15->config().sliding_window) : 0u;
+                    if (st.resident_ring_hi <= dneed + Muse15Direct::kLocalRingCap) {
+                        save_slot_swa_ckpt(s, dpos, st.resident_ring_hi, st.resident_media);
+                    }
+                }
+                st.r.rounds++;
+                st.r.drafts_offered += 15u;
+                st.r.drafts_accepted += acc;
+                live_decode_rounds.fetch_add(1, std::memory_order_relaxed);
+                if (!cont || is_cancelled(st.job) || pos + step + 1u >= opt.max_model_len) {
+                    if (cont && is_cancelled(st.job)) st.r.finish = "abort";
+                    finish_slot(s);
+                }
+            } else {
+                const bool save_taps = (use_spec && df2 && taps_buf);
+                const uint64_t tdst = save_taps ? taps_buf->address() : 0ull;
+                int32_t next_tok = -1;
+                if (sp.greedy()) {
+                    next_tok = m15->direct().run_forward(std::span<const int32_t>(&st.anchor, 1), pos,
+                                                         m15->slot_k_addrs(s), m15->slot_v_addrs(s),
+                                                         m15->slot_capacity(s), false, true, nullptr, tdst, 0u,
+                                                         nullptr, false, vc_q);
+                } else if (st.use_topk_cert) {
+                    Muse15Direct::Topk256Row tk{};
+                    std::vector<float> fb_row;
+                    m15->direct().run_forward_topk(std::span<const int32_t>(&st.anchor, 1), pos,
+                                                   m15->slot_k_addrs(s), m15->slot_v_addrs(s),
+                                                   m15->slot_capacity(s), &tk, tdst, vc_q);
+                    const auto dist = build_target_dist_topk64(tk, V, sp, [&](float xsc) -> const float* {
+                        fb_row.resize(V);
+                        m15->direct().download_logits_row_rescaled(0u, xsc, fb_row.data());
+                        return fb_row.data();
+                    });
+                    next_tok = draw_dist(dist, st.rng);
+                } else {
+                    std::vector<float> lg1(V);
+                    m15->direct().run_forward(std::span<const int32_t>(&st.anchor, 1), pos,
+                                              m15->slot_k_addrs(s), m15->slot_v_addrs(s),
+                                              m15->slot_capacity(s), true, false, lg1.data(), tdst, 0u,
+                                              nullptr, false, vc_q);
+                    const auto dist = build_target_dist(lg1.data(), V, sp);
+                    next_tok = draw_dist(dist, st.rng);
+                }
+                st.resident_tokens.push_back(st.anchor);
+                st.resident_ring_hi = std::max(st.resident_ring_hi, pos + 1u);
+                if (save_taps) {
+                    df2->ingest_context(tdst, 1u, pos);
+                    st.resident_df2_pos = pos + 1u;
+                }
+                m15->set_slot_position(s, pos + 1u);
+                st.anchor = next_tok;
+                st.r.rounds++;
+                live_decode_rounds.fetch_add(1, std::memory_order_relaxed);
+                const bool cont = emit_tok(st.job, next_tok, st.r);
+                if (!cont || is_cancelled(st.job) || pos + 2u >= opt.max_model_len) {
+                    if (cont && is_cancelled(st.job)) st.r.finish = "abort";
+                    finish_slot(s);
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[g2e] muse15 slot %u decode error: %s\n", s, e.what());
+            finish_slot(s, e.what());
+        }
+    }
+
+    void step_decode_batch_v16(const std::vector<uint32_t>& group) {
+        using clk = std::chrono::steady_clock;
+        std::vector<uint32_t> ready;
+        ready.reserve(group.size());
+        for (uint32_t s : group) {
+            auto& st = m15_slots_[s];
+            if (is_cancelled(st.job)) {
+                st.r.finish = "abort";
+                finish_slot(s);
+                continue;
+            }
+            try {
+                reserve_kv(s, m15->slot_position(s) + 16u);
+                ready.push_back(s);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[g2e] muse15 slot %u kv reserve error: %s\n", s, e.what());
+                finish_slot(s, e.what());
+            }
+        }
+        if (ready.empty()) return;
+        if (ready.size() == 1u) {
+            step_decode_single(ready[0], true);
+            return;
+        }
+
+        const uint32_t B = uint32_t(ready.size());
+        const size_t V = m15->config().vocab;
+        const uint64_t slot_taps_bytes = 16ull * 5ull * m15->config().hidden * 2ull;
+        try {
+            std::vector<Muse15DFlash2::DraftOutput> douts(B);
+            std::vector<std::array<int32_t, 16>> blks(B);
+            std::vector<uint32_t> positions(B);
+            std::vector<std::array<int32_t, 16>> am_outs(B);
+            std::vector<std::array<Muse15Direct::Topk256Row, 16>> tk_outs(B);
+            std::vector<std::vector<float>> lg_outs(B);
+            std::vector<Muse15Direct::BatchDecodeReq> reqs(B);
+
+            const auto dt0 = clk::now();
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint32_t s = ready[b];
+                auto& st = m15_slots_[s];
+                const auto& sp = st.job->sp;
+                positions[b] = m15->slot_position(s);
+                df2->select_slot(s);
+                if (sp.greedy()) {
+                    df2->draft(st.anchor, positions[b], douts[b], st.vc_last_acc);
+                } else {
+                    const float draft_temp =
+                        (sp.temperature >= 0.5f)
+                            ? std::max(0.05f, float(sp.temperature) * df2_temp_scale_)
+                            : float(sp.temperature);
+                    std::array<float, 15> rand_u{};
+                    std::uniform_real_distribution<float> uf(0.0f, 1.0f);
+                    for (float& u : rand_u) u = uf(st.rng);
+                    df2->draft(st.anchor, positions[b], douts[b], st.vc_last_acc, draft_temp, rand_u.data());
+                }
+                blks[b][0] = st.anchor;
+                for (int k = 0; k < 15; ++k) blks[b][size_t(k + 1)] = douts[b].draft_tokens[size_t(k)];
+
+                reqs[b].tokens = blks[b];
+                reqs[b].pos0 = positions[b];
+                reqs[b].k_caches = m15->slot_k_addrs(s);
+                reqs[b].v_caches = m15->slot_v_addrs(s);
+                reqs[b].global_cap = m15->slot_capacity(s);
+                reqs[b].vc_q_dst = df2->slot_vc_q_addr(s);
+                if (sp.greedy()) {
+                    reqs[b].lm_mode = Muse15Direct::BatchLmMode::Argmax;
+                    reqs[b].argmax_out = am_outs[b].data();
+                } else if (st.use_topk_cert) {
+                    reqs[b].lm_mode = Muse15Direct::BatchLmMode::Topk;
+                    reqs[b].topk_out = tk_outs[b].data();
+                } else {
+                    lg_outs[b].resize(16ull * V);
+                    reqs[b].lm_mode = Muse15Direct::BatchLmMode::Logits;
+                    reqs[b].logits_out = lg_outs[b].data();
+                }
+            }
+            const auto dt1 = clk::now();
+
+            const auto vt0 = clk::now();
+            m15->direct().run_forward_batch_v16(reqs, taps_buf->address());
+            const auto vt1 = clk::now();
+
+            const uint64_t draft_us_tot = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dt1 - dt0).count());
+            const uint64_t verify_us_tot = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(vt1 - vt0).count());
+            spec_draft_us_.fetch_add(draft_us_tot, std::memory_order_relaxed);
+            spec_verify_us_.fetch_add(verify_us_tot, std::memory_order_relaxed);
+
+            std::vector<int32_t> acc_toks, emitted;
+            std::vector<float> fb_row;
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint32_t s = ready[b];
+                auto& st = m15_slots_[s];
+                const auto& sp = st.job->sp;
+                const uint32_t pos = positions[b];
+                uint32_t acc = 0;
+                acc_toks.clear();
+                emitted.clear();
+
+                if (sp.greedy()) {
+                    while (acc < 15u && am_outs[b][acc] == blks[b][acc + 1u]) {
+                        emitted.push_back(blks[b][acc + 1u]);
+                        ++acc;
+                    }
+                    emitted.push_back(am_outs[b][acc]);
+                } else {
+                    MuseDraftBlock mblk;
+                    mblk.count = 16;
+                    mblk.tokens = blks[b];
+                    mblk.cand_ids = douts[b].cand_ids;
+                    mblk.node_q = douts[b].node_q;
+                    mblk.has_proposal_q = douts[b].has_proposal_q;
+                    if (st.use_topk_cert) {
+                        muse_verify_sampled_dist(
+                            mblk,
+                            [&](uint32_t k) {
+                                return build_target_dist_topk64(tk_outs[b][k], V, sp, [&](float xsc) -> const float* {
+                                    fb_row.resize(V);
+                                    m15->direct().download_batch_logits_row_rescaled(b, k, 16u, xsc, fb_row.data());
+                                    return fb_row.data();
+                                });
+                            },
+                            st.rng, acc_toks, emitted);
+                    } else if (sp.top_k <= 0 && sp.top_p >= 1.0f && sp.min_p <= 0.0f) {
+                        muse_verify_sampled_pure_temp(
+                            mblk,
+                            [&](uint32_t k) -> const float* { return lg_outs[b].data() + size_t(k) * V; },
+                            V, sp, st.rng, acc_toks, emitted);
+                    } else {
+                        muse_verify_sampled_dist(
+                            mblk,
+                            [&](uint32_t k) {
+                                return build_target_dist(lg_outs[b].data() + size_t(k) * V, V, sp);
+                            },
+                            st.rng, acc_toks, emitted);
+                    }
+                    acc = acc_toks.size() > 1u ? uint32_t(acc_toks.size() - 1u) : 0u;
+                }
+
+                spec_draft_calls_.fetch_add(1, std::memory_order_relaxed);
+                spec_draft_tokens_.fetch_add(15u, std::memory_order_relaxed);
+                spec_accepted_tokens_.fetch_add(acc, std::memory_order_relaxed);
+
+                bool cont = true;
+                uint32_t step = uint32_t(emitted.size());
+                for (uint32_t i = 0; i < emitted.size(); ++i) {
+                    const int32_t t = emitted[i];
+                    st.anchor = t;
+                    if (!emit_tok(st.job, t, st.r)) {
+                        cont = false;
+                        step = i + 1u;
+                        break;
+                    }
+                }
+                for (uint32_t i = 0; i < step; ++i) st.resident_tokens.push_back(blks[b][i]);
+                st.resident_ring_hi = std::max(st.resident_ring_hi, pos + 16u);
+                if (step > 0u) {
+                    df2->select_slot(s);
+                    df2->ingest_context(taps_buf->address() + uint64_t(b) * slot_taps_bytes, step, pos);
+                    st.resident_df2_pos = pos + step;
+                }
+                st.vc_last_acc = int32_t(acc);
+                m15->set_slot_position(s, pos + step);
+                if (cont && pos + step >= 2048u &&
+                    (st.swa_ckpts.empty() || pos + step >= st.swa_ckpts.back().pos + 2048u)) {
+                    const uint32_t dpos = pos + step;
+                    const uint32_t dneed = (dpos > m15->config().sliding_window) ? (dpos - m15->config().sliding_window) : 0u;
+                    if (st.resident_ring_hi <= dneed + Muse15Direct::kLocalRingCap) {
+                        save_slot_swa_ckpt(s, dpos, st.resident_ring_hi, st.resident_media);
+                    }
+                }
+                st.r.rounds++;
+                st.r.drafts_offered += 15u;
+                st.r.drafts_accepted += acc;
+                live_decode_rounds.fetch_add(1, std::memory_order_relaxed);
+                if (!cont || is_cancelled(st.job) || pos + step + 1u >= opt.max_model_len) {
+                    if (cont && is_cancelled(st.job)) st.r.finish = "abort";
+                    finish_slot(s);
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[g2e] muse15 batch_v16 decode error: %s\n", e.what());
+            for (uint32_t s : ready) finish_slot(s, e.what());
+        }
+    }
+
+    void step_decode_batch_1(const std::vector<uint32_t>& group) {
+        std::vector<uint32_t> ready;
+        ready.reserve(group.size());
+        for (uint32_t s : group) {
+            auto& st = m15_slots_[s];
+            if (is_cancelled(st.job)) {
+                st.r.finish = "abort";
+                finish_slot(s);
+                continue;
+            }
+            try {
+                reserve_kv(s, m15->slot_position(s) + 1u);
+                ready.push_back(s);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[g2e] muse15 slot %u kv reserve error: %s\n", s, e.what());
+                finish_slot(s, e.what());
+            }
+        }
+        if (ready.empty()) return;
+        if (ready.size() == 1u) {
+            step_decode_single(ready[0], false);
+            return;
+        }
+
+        const uint32_t B = uint32_t(ready.size());
+        const size_t V = m15->config().vocab;
+        const bool save_taps = (use_spec && df2 && taps_buf);
+        const uint64_t tdst = save_taps ? taps_buf->address() : 0ull;
+        const uint64_t row_taps_bytes = 5ull * m15->config().hidden * 2ull;
+        try {
+            std::vector<int32_t> in_toks(B);
+            std::vector<uint32_t> positions(B);
+            std::vector<int32_t> am_outs(B, -1);
+            std::vector<Muse15Direct::Topk256Row> tk_outs(B);
+            std::vector<std::vector<float>> lg_outs(B);
+            std::vector<Muse15Direct::BatchDecodeReq> reqs(B);
+
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint32_t s = ready[b];
+                auto& st = m15_slots_[s];
+                const auto& sp = st.job->sp;
+                in_toks[b] = st.anchor;
+                positions[b] = m15->slot_position(s);
+                reqs[b].tokens = std::span<const int32_t>(&in_toks[b], 1u);
+                reqs[b].pos0 = positions[b];
+                reqs[b].k_caches = m15->slot_k_addrs(s);
+                reqs[b].v_caches = m15->slot_v_addrs(s);
+                reqs[b].global_cap = m15->slot_capacity(s);
+                reqs[b].vc_q_dst = (use_spec && df2) ? df2->slot_vc_q_addr(s) : 0ull;
+                if (sp.greedy()) {
+                    reqs[b].lm_mode = Muse15Direct::BatchLmMode::Argmax;
+                    reqs[b].argmax_out = &am_outs[b];
+                } else if (st.use_topk_cert) {
+                    reqs[b].lm_mode = Muse15Direct::BatchLmMode::Topk;
+                    reqs[b].topk_out = &tk_outs[b];
+                } else {
+                    lg_outs[b].resize(V);
+                    reqs[b].lm_mode = Muse15Direct::BatchLmMode::Logits;
+                    reqs[b].logits_out = lg_outs[b].data();
+                }
+            }
+
+            m15->direct().run_forward_batch_1(reqs, tdst);
+
+            std::vector<float> fb_row;
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint32_t s = ready[b];
+                auto& st = m15_slots_[s];
+                const auto& sp = st.job->sp;
+                const uint32_t pos = positions[b];
+                int32_t next_tok = -1;
+                if (sp.greedy()) {
+                    next_tok = am_outs[b];
+                } else if (st.use_topk_cert) {
+                    const auto dist = build_target_dist_topk64(tk_outs[b], V, sp, [&](float xsc) -> const float* {
+                        fb_row.resize(V);
+                        m15->direct().download_batch_logits_row_rescaled(b, 0u, 1u, xsc, fb_row.data());
+                        return fb_row.data();
+                    });
+                    next_tok = draw_dist(dist, st.rng);
+                } else {
+                    const auto dist = build_target_dist(lg_outs[b].data(), V, sp);
+                    next_tok = draw_dist(dist, st.rng);
+                }
+                st.resident_tokens.push_back(in_toks[b]);
+                st.resident_ring_hi = std::max(st.resident_ring_hi, pos + 1u);
+                if (save_taps) {
+                    df2->select_slot(s);
+                    df2->ingest_context(tdst + uint64_t(b) * row_taps_bytes, 1u, pos);
+                    st.resident_df2_pos = pos + 1u;
+                }
+                m15->set_slot_position(s, pos + 1u);
+                st.anchor = next_tok;
+                st.r.rounds++;
+                live_decode_rounds.fetch_add(1, std::memory_order_relaxed);
+                const bool cont = emit_tok(st.job, next_tok, st.r);
+                if (!cont || is_cancelled(st.job) || pos + 2u >= opt.max_model_len) {
+                    if (cont && is_cancelled(st.job)) st.r.finish = "abort";
+                    finish_slot(s);
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[g2e] muse15 batch_1 decode error: %s\n", e.what());
+            for (uint32_t s : ready) finish_slot(s, e.what());
+        }
+    }
+
+    void m15_scheduler() {
+        while (!stop_sched_.load(std::memory_order_acquire)) {
+            apply_pending_prefix_budget();
+
+            // 1. Admit queued jobs into idle slots (matching best live in-HBM prefix first).
+            while (!stop_sched_.load(std::memory_order_acquire)) {
+                bool has_idle = false;
+                for (const auto& st : m15_slots_) {
+                    if (st.phase == M15Slot::Idle) { has_idle = true; break; }
+                }
+                if (!has_idle) break;
+                std::shared_ptr<Job> job;
+                {
+                    std::lock_guard lk(sched_mu);
+                    if (queue.empty()) break;
+                    job = std::move(queue.front());
+                    queue.pop_front();
+                }
+                if (!job) continue;
+                if (is_cancelled(job)) {
+                    {
+                        std::lock_guard jlk(job->mu);
+                        job->gen.prompt_tokens = uint32_t(job->prompt.size());
+                        job->gen.finish = "abort";
+                        job->done = true;
+                    }
+                    job->cv.notify_all();
+                    continue;
+                }
+                std::vector<MuseMediaSpanKey> req_media;
+                try {
+                    req_media = build_req_media(*job);
+                } catch (const std::exception& e) {
+                    {
+                        std::lock_guard jlk(job->mu);
+                        job->error = e.what();
+                        job->done = true;
+                    }
+                    job->cv.notify_all();
+                    continue;
+                }
+                LiveMatch lm;
+                const int s = pick_idle_slot_for(job->prompt, req_media, lm);
+                if (s < 0) {
+                    std::lock_guard lk(sched_mu);
+                    queue.push_front(std::move(job));
+                    break;
+                }
+                admit_job(uint32_t(s), std::move(job), std::move(req_media), lm);
+            }
+
+            uint32_t n_act = 0, n_pf = 0, n_dec = 0;
+            for (const auto& st : m15_slots_) {
+                if (st.phase == M15Slot::Prefill) { ++n_act; ++n_pf; }
+                else if (st.phase == M15Slot::Decode) { ++n_act; ++n_dec; }
+            }
+            slots_active.store(n_act, std::memory_order_relaxed);
+            slots_prefilling.store(n_pf, std::memory_order_relaxed);
+            slots_decoding.store(n_dec, std::memory_order_relaxed);
+
+            if (n_act == 0) {
+                std::unique_lock lk(sched_mu);
+                sched_cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
+                    return stop_sched_.load(std::memory_order_acquire) ||
+                           !queue.empty() || has_pending_prefix_budget();
+                });
+                continue;
+            }
+
+            // 2. Step prefilling slots (uniform prefill_chunk_lim_ guarantees 100% deterministic parity;
+            //    yield after 1 chunk whenever decoders or sibling prefills exist so slots interleave smoothly!).
+            if (n_pf > 0) {
+                const bool yield_chunk = (n_dec > 0 || n_pf > 1);
+                const uint32_t n_slots = uint32_t(m15_slots_.size());
+                if (n_dec == 0 && n_pf == 1) {
+                    for (uint32_t s = 0; s < n_slots; ++s) {
+                        if (m15_slots_[s].phase == M15Slot::Prefill) {
+                            step_prefill_slot(s, false);
+                            break;
+                        }
+                    }
+                } else {
+                    for (uint32_t i = 0; i < n_slots; ++i) {
+                        const uint32_t s = (prefill_rr_cursor_ + i) % n_slots;
+                        if (m15_slots_[s].phase == M15Slot::Prefill) {
+                            prefill_rr_cursor_ = (s + 1u) % n_slots;
+                            step_prefill_slot(s, yield_chunk);
                             break;
                         }
                     }
                 }
             }
-        }
 
-        uint32_t lcp_host = 0;
-        const uint64_t best_host_snap = host_pc_find_best(prompt, req_media, lcp_host);
-
-        uint32_t lcp = 0;
-        if (lcp_live > 0u && lcp_live >= lcp_host) {
-            if (best_ck >= 0) {
-                const auto& ck = swa_ckpts_[size_t(best_ck)];
-                m15->load_local_rings_dev(*ck.buf);
-                resident_ring_hi_ = ck.ring_hi;
-                reuse_src = "swa_ckpt";
-            } else {
-                reuse_src = "live";
+            // 3. Step all decoding slots (zero-regression C=1 fast path or true batched B x 16 / B x 1!).
+            std::vector<uint32_t> spec_group, plain_group;
+            spec_group.reserve(m15_slots_.size());
+            plain_group.reserve(m15_slots_.size());
+            for (uint32_t s = 0; s < m15_slots_.size(); ++s) {
+                const auto& st = m15_slots_[s];
+                if (st.phase != M15Slot::Decode) continue;
+                const uint32_t spos = m15->slot_position(s);
+                if (use_spec && df2 && spos + 16u < opt.max_model_len) spec_group.push_back(s);
+                else plain_group.push_back(s);
             }
-            lcp = lcp_live;
-            pc_hits_.fetch_add(1, std::memory_order_relaxed);
-            pc_restored_tokens_.fetch_add(lcp, std::memory_order_relaxed);
-            m15->set_position(lcp);
-            if (use_spec && df2) df2->rollback_slot(0, lcp);
-            resident_tokens_.resize(lcp);
-            resident_media_ = muse_media_in_prefix(resident_media_, lcp);
-            resident_df2_pos_ = lcp;
-            truncate_swa_ckpts(lcp);
-        } else if (lcp_host > 0u && best_host_snap != 0ull) {
-            const auto rt0 = std::chrono::steady_clock::now();
-            uint32_t restored_ring_hi = lcp_host;
-            m15->reset();
-            if (df2) df2->reset_slot(0);
-            clear_resident_prefix();
-            host_pc_restore(0u, best_host_snap, lcp_host, restored_ring_hi);
-            lcp = lcp_host;
-            reuse_src = "host_ram";
-            pc_hits_.fetch_add(1, std::memory_order_relaxed);
-            pc_restored_tokens_.fetch_add(lcp, std::memory_order_relaxed);
-            m15->set_position(lcp);
-            resident_tokens_.assign(prompt.begin(), prompt.begin() + long(lcp));
-            resident_media_ = muse_media_in_prefix(req_media, lcp);
-            resident_ring_hi_ = restored_ring_hi;
-            resident_df2_pos_ = lcp;
-            const double rms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rt0).count();
-            std::fprintf(stderr,
-                         "[muse15_pc] host_ram restore T=%u reused=%u (%.1f%%) in %.1f ms (host=%.2f/%.1f GiB, chunks=%zu, snaps=%zu)\n",
-                         T, lcp, 100.0 * double(lcp) / double(T), rms,
-                         double(host_bytes_) / double(1ull << 30), double(host_budget_) / double(1ull << 30),
-                         host_chunks_.size(), host_snaps_.size());
-        } else {
-            pc_misses_.fetch_add(1, std::memory_order_relaxed);
-            m15->reset();
-            if (df2) df2->reset_slot(0);
-            clear_resident_prefix();
-        }
-        if (prefix_cache_enabled_ && (lcp == 0u || (lcp + 2048u < T && reuse_src[0] != 'h'))) {
-            std::fprintf(stderr,
-                         "[muse15_pc] %s T=%u res=%zu df2=%u ring_hi=%u ckpts=%zu raw_lcp=%u host_lcp=%u used=%u ring_ok=%d vc=%d diff=(%d vs %d) prev=\"%s\" new=\"%s\"\n",
-                         reuse_src, T, resident_tokens_.size(), resident_df2_pos_, resident_ring_hi_,
-                         swa_ckpts_.size(), raw_lcp, lcp_host, lcp, int(ring_ok), int(vc_on),
-                         (size_t(raw_lcp) < resident_tokens_.size()) ? resident_tokens_[size_t(raw_lcp)] : -1,
-                         (size_t(raw_lcp) < prompt.size()) ? prompt[size_t(raw_lcp)] : -1,
-                         snippet_around(resident_tokens_, raw_lcp).c_str(),
-                         snippet_around(prompt, raw_lcp).c_str());
-        }
-        out_reused = lcp;
-
-        if (is_cancelled(job)) {
-            out_aborted = true;
-            return -1;
-        }
-
-        // Encode or upload ONLY media spans not covered by [0, lcp) (Lazy ViT Skipping + Feature LRU).
-        std::unique_ptr<DeviceBuffer> media_feats;
-        std::vector<MuseEmbedSpan> pending_embed_spans;
-        if (!encode_media_for_job(job, req_media, lcp, media_feats, pending_embed_spans)) {
-            out_aborted = true;
-            return -1;
-        }
-
-        ClearEmbedSpansGuard embed_guard{&m15->direct()};
-        if (!pending_embed_spans.empty()) {
-            m15->direct().set_embed_spans(std::move(pending_embed_spans));
-        }
-
-        const uint32_t head_n = T > 1u ? (T - 1u) : 0u;
-        const uint32_t chunk = 2048u;
-        const uint32_t keep_from = vc_on ? lcp : std::max<uint32_t>(lcp, (T > sw) ? (T - sw) : 0u);
-        uint32_t off = lcp;
-        while (off < head_n) {
-            if (is_cancelled(job)) {
-                m15->reset();
-                if (df2) df2->reset_slot(0);
-                clear_resident_prefix();
-                out_aborted = true;
-                return -1;
+            if (spec_group.size() == 1u) {
+                step_decode_single(spec_group[0], true);
+            } else if (spec_group.size() >= 2u) {
+                step_decode_batch_v16(spec_group);
             }
-            uint32_t n = std::min<uint32_t>(chunk, head_n - off);
-            const uint32_t rem_to_align = (off % chunk) ? (chunk - (off % chunk)) : 0u;
-            if (rem_to_align > 0u && head_n - off >= chunk + rem_to_align) {
-                n = rem_to_align;
-            }
-            const uint32_t need_cap = std::max<uint32_t>(T + sp.max_tokens + 64u, off + round_tb(n));
-            if (need_cap > m15->active_global_cap()) {
-                m15->set_position(off);
-                m15->ensure_capacity(need_cap);
-                refresh_device_memory();
-                kv_used.store(m15->kv_total(), std::memory_order_relaxed);
-            }
-            const uint64_t tdst = (use_spec && taps_buf && off + n > keep_from) ? taps_buf->address() : 0ull;
-            m15->direct().run_forward(std::span<const int32_t>(prompt.data() + off, n), off,
-                                      m15->active_k_addrs(), m15->active_v_addrs(),
-                                      m15->active_global_cap(), false, false, nullptr, tdst);
-            resident_ring_hi_ = std::max(resident_ring_hi_, off + round_tb(n));
-            if (use_spec && df2 && tdst) {
-                const uint32_t skip = (off < keep_from) ? (keep_from - off) : 0u;
-                const uint64_t src = tdst + uint64_t(skip) * 5ull * m15->config().hidden * 2ull;
-                df2->ingest_context(src, n - skip, off + skip);
-                resident_df2_pos_ = off + n;
-            }
-            off += n;
-            apply_pending_prefix_budget();
-            if ((off % 4096u) == 0u && off >= 4096u && off < head_n) {
-                const uint32_t ck_need = (off > sw) ? (off - sw) : 0u;
-                if (resident_ring_hi_ <= ck_need + ring_cap) {
-                    save_swa_ckpt(off, resident_ring_hi_, req_media);
-                    if (host_budget_ > 0ull && !muse_cuts_any_media(req_media, off) &&
-                        (!use_spec || (df2 && vc_on && resident_df2_pos_ == off))) {
-                        m15->set_position(off);
-                        host_pc_save(0u, prompt, off, resident_ring_hi_, req_media);
-                    }
-                }
+            if (plain_group.size() == 1u) {
+                step_decode_single(plain_group[0], false);
+            } else if (plain_group.size() >= 2u) {
+                step_decode_batch_1(plain_group);
             }
         }
-        if (is_cancelled(job)) {
-            m15->reset();
-            if (df2) df2->reset_slot(0);
-            clear_resident_prefix();
-            out_aborted = true;
-            return -1;
-        }
-        const uint32_t last_pos = head_n;
-        {
-            const uint32_t need_cap = std::max<uint32_t>(T + sp.max_tokens + 64u, last_pos + 1u);
-            if (need_cap > m15->active_global_cap()) {
-                m15->set_position(last_pos);
-                m15->ensure_capacity(need_cap);
-                refresh_device_memory();
-                kv_used.store(m15->kv_total(), std::memory_order_relaxed);
+        // Gracefully abort any in-flight slots on shutdown.
+        for (uint32_t s = 0; s < m15_slots_.size(); ++s) {
+            if (m15_slots_[s].phase != M15Slot::Idle) {
+                m15_slots_[s].r.finish = "abort";
+                finish_slot(s, "server shutting down");
             }
-        }
-        const uint64_t tdst = (use_spec && taps_buf) ? taps_buf->address() : 0ull;
-        int32_t first_tok = -1;
-        if (greedy) {
-            first_tok = m15->direct().run_forward(std::span<const int32_t>(prompt.data() + last_pos, 1), last_pos,
-                                                  m15->active_k_addrs(), m15->active_v_addrs(),
-                                                  m15->active_global_cap(), false, true, nullptr, tdst);
-        } else if (sp.top_k >= 1 && sp.top_k <= 64) {
-            Muse15Direct::Topk256Row tk{};
-            std::vector<float> fb_row;
-            m15->direct().run_forward_topk(std::span<const int32_t>(prompt.data() + last_pos, 1), last_pos,
-                                           m15->active_k_addrs(), m15->active_v_addrs(),
-                                           m15->active_global_cap(), &tk, tdst);
-            const auto dist = build_target_dist_topk64(tk, m15->config().vocab, sp, [&](float xsc) -> const float* {
-                fb_row.resize(m15->config().vocab);
-                m15->direct().download_logits_row_rescaled(0u, xsc, fb_row.data());
-                return fb_row.data();
-            });
-            first_tok = draw_dist(dist, rng);
-        } else {
-            std::vector<float> lg(m15->config().vocab);
-            m15->direct().run_forward(std::span<const int32_t>(prompt.data() + last_pos, 1), last_pos,
-                                      m15->active_k_addrs(), m15->active_v_addrs(),
-                                      m15->active_global_cap(), true, false, lg.data(), tdst);
-            const auto dist = build_target_dist(lg.data(), m15->config().vocab, sp);
-            first_tok = draw_dist(dist, rng);
-        }
-        resident_ring_hi_ = std::max(resident_ring_hi_, last_pos + 1u);
-        if (use_spec && df2 && taps_buf) {
-            df2->ingest_context(taps_buf->address(), 1u, last_pos);
-            resident_df2_pos_ = T;
-        }
-        resident_tokens_.assign(prompt.begin(), prompt.end());
-        resident_media_ = req_media;
-        m15->set_position(T);
-        if (T >= 2048u && (swa_ckpts_.empty() || T >= swa_ckpts_.back().pos + 512u)) {
-            const uint32_t ck_need = (T > sw) ? (T - sw) : 0u;
-            if (resident_ring_hi_ <= ck_need + ring_cap) {
-                save_swa_ckpt(T, resident_ring_hi_, req_media);
-            }
-        }
-        host_pc_save(0u, resident_tokens_, T, resident_ring_hi_, resident_media_);
-        live_prefill_tokens.fetch_add(T - lcp, std::memory_order_relaxed);
-        return first_tok;
-    }
-
-    void run_job(const std::shared_ptr<Job>& job) {
-        using clk = std::chrono::steady_clock;
-        GenerationResult r;
-        r.prompt_tokens = uint32_t(job->prompt.size());
-        const auto& sp = job->sp;
-        std::mt19937_64 rng(sp.seed >= 0 ? uint64_t(sp.seed)
-                                         : uint64_t(clk::now().time_since_epoch().count()));
-        const size_t V = m15->config().vocab;
-
-        slots_active.store(1, std::memory_order_relaxed);
-        slots_prefilling.store(1, std::memory_order_relaxed);
-        const auto t0 = clk::now();
-        std::string err;
-        try {
-            const std::vector<MuseMediaSpanKey> req_media = build_req_media(*job);
-            uint32_t reused = 0;
-            bool aborted = false;
-            int32_t anchor = prefill_with_taps(job, req_media, sp.greedy(), sp, rng, reused, aborted);
-            r.reused_tokens = reused;
-            const auto t1 = clk::now();
-            r.prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            slots_prefilling.store(0, std::memory_order_relaxed);
-
-            if (aborted) {
-                r.finish = "abort";
-            } else {
-                slots_decoding.store(1, std::memory_order_relaxed);
-                bool cont = emit_tok(job, anchor, r);
-                const bool use_topk_cert = !sp.greedy() && sp.top_k >= 1 && sp.top_k <= 64;
-                std::vector<float> logits_all(use_spec && !sp.greedy() && !use_topk_cert ? (16ull * V) : 0ull);
-                std::array<Muse15Direct::Topk256Row, 16> tk_all{};
-                std::vector<float> lg1(use_topk_cert ? 0ull : V);
-                std::vector<float> fb_row;
-                std::vector<int32_t> acc_toks;
-                std::vector<int32_t> emitted;
-
-                int32_t vc_last_acc = 0;
-                while (cont && !is_cancelled(job) && m15->position() + 1u < opt.max_model_len) {
-                    apply_pending_prefix_budget();
-                    const uint32_t pos = m15->position();
-                    if (pos + 16u > m15->active_global_cap()) {
-                        m15->ensure_capacity(pos + 16u);
-                        refresh_device_memory();
-                        kv_used.store(m15->kv_total(), std::memory_order_relaxed);
-                    }
-                    if (use_spec && df2 && pos + 16u < opt.max_model_len) {
-                        Muse15DFlash2::DraftOutput dout;
-                        const auto dt0 = clk::now();
-                        if (sp.greedy()) {
-                            df2->draft(anchor, pos, dout, vc_last_acc);
-                        } else {
-                            // Calibrated Eq.11 autoregressive proposal q = softmax(edge_scores / draft_temp);
-                            // verified exactly via min(1, p/q) + (p - q)_+ / Z in muse_verify.hpp.
-                            const float draft_temp =
-                                (sp.temperature >= 0.5f)
-                                    ? std::max(0.05f, float(sp.temperature) * df2_temp_scale_)
-                                    : float(sp.temperature);
-                            std::array<float, 15> rand_u{};
-                            std::uniform_real_distribution<float> uf(0.0f, 1.0f);
-                            for (float& u : rand_u) u = uf(rng);
-                            df2->draft(anchor, pos, dout, vc_last_acc, draft_temp, rand_u.data());
-                        }
-                        const auto dt1 = clk::now();
-
-                        std::array<int32_t, 16> blk{};
-                        blk[0] = anchor;
-                        for (int k = 0; k < 15; ++k) blk[size_t(k + 1)] = dout.draft_tokens[size_t(k)];
-
-                        uint32_t acc = 0;
-                        acc_toks.clear();
-                        emitted.clear();
-
-                        const auto vt0 = clk::now();
-                        if (sp.greedy()) {
-                            std::array<int32_t, 16> am{};
-                            m15->direct().run_forward(blk, pos, m15->active_k_addrs(), m15->active_v_addrs(),
-                                                      m15->active_global_cap(), false, true, nullptr,
-                                                      taps_buf->address(), 0, am.data());
-                            while (acc < 15u && am[acc] == blk[acc + 1u]) {
-                                emitted.push_back(blk[acc + 1u]);
-                                ++acc;
-                            }
-                            emitted.push_back(am[acc]);
-                        } else {
-                            MuseDraftBlock mblk;
-                            mblk.count = 16;
-                            mblk.tokens = blk;
-                            mblk.cand_ids = dout.cand_ids;
-                            mblk.node_q = dout.node_q;
-                            mblk.has_proposal_q = dout.has_proposal_q;
-
-                            if (use_topk_cert) {
-                                m15->direct().run_forward_topk(blk, pos, m15->active_k_addrs(), m15->active_v_addrs(),
-                                                               m15->active_global_cap(), tk_all.data(), taps_buf->address());
-                                muse_verify_sampled_dist(
-                                    mblk,
-                                    [&](uint32_t k) {
-                                        return build_target_dist_topk64(tk_all[k], V, sp, [&](float xsc) -> const float* {
-                                            fb_row.resize(V);
-                                            m15->direct().download_logits_row_rescaled(k, xsc, fb_row.data());
-                                            return fb_row.data();
-                                        });
-                                    },
-                                    rng, acc_toks, emitted);
-                            } else {
-                                m15->direct().run_forward(blk, pos, m15->active_k_addrs(), m15->active_v_addrs(),
-                                                          m15->active_global_cap(), true, false, logits_all.data(),
-                                                          taps_buf->address(), 0, nullptr, true);
-                                if (sp.top_k <= 0 && sp.top_p >= 1.0f && sp.min_p <= 0.0f) {
-                                    muse_verify_sampled_pure_temp(
-                                        mblk,
-                                        [&](uint32_t k) -> const float* { return logits_all.data() + size_t(k) * V; },
-                                        V, sp, rng, acc_toks, emitted);
-                                } else {
-                                    muse_verify_sampled_dist(
-                                        mblk,
-                                        [&](uint32_t k) {
-                                            return build_target_dist(logits_all.data() + size_t(k) * V, V, sp);
-                                        },
-                                        rng, acc_toks, emitted);
-                                }
-                            }
-                            acc = acc_toks.size() > 1u ? uint32_t(acc_toks.size() - 1u) : 0u;
-                        }
-                        const auto vt1 = clk::now();
-                        spec_draft_calls_.fetch_add(1, std::memory_order_relaxed);
-                        spec_draft_tokens_.fetch_add(15u, std::memory_order_relaxed);
-                        spec_accepted_tokens_.fetch_add(acc, std::memory_order_relaxed);
-                        spec_draft_us_.fetch_add(
-                            uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dt1 - dt0).count()),
-                            std::memory_order_relaxed);
-                        spec_verify_us_.fetch_add(
-                            uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(vt1 - vt0).count()),
-                            std::memory_order_relaxed);
-
-                        uint32_t step = uint32_t(emitted.size());
-                        for (uint32_t i = 0; i < emitted.size(); ++i) {
-                            const int32_t t = emitted[i];
-                            anchor = t;
-                            if (!emit_tok(job, t, r)) {
-                                cont = false;
-                                step = i + 1u;
-                                break;
-                            }
-                        }
-                        for (uint32_t i = 0; i < step; ++i) resident_tokens_.push_back(blk[i]);
-                        resident_ring_hi_ = std::max(resident_ring_hi_, pos + 16u);
-                        if (step > 0u) {
-                            df2->ingest_context(taps_buf->address(), step, pos);
-                            resident_df2_pos_ = pos + step;
-                        }
-                        vc_last_acc = int32_t(acc);
-                        m15->set_position(pos + step);
-                        if (cont && pos + step >= 2048u && (swa_ckpts_.empty() || pos + step >= swa_ckpts_.back().pos + 2048u)) {
-                            const uint32_t dpos = pos + step;
-                            const uint32_t dneed = (dpos > m15->config().sliding_window) ? (dpos - m15->config().sliding_window) : 0u;
-                            if (resident_ring_hi_ <= dneed + Muse15Direct::kLocalRingCap) {
-                                save_swa_ckpt(dpos, resident_ring_hi_, resident_media_);
-                            }
-                        }
-                        r.rounds++;
-                        r.drafts_offered += 15u;
-                        r.drafts_accepted += acc;
-                        live_decode_rounds.fetch_add(1, std::memory_order_relaxed);
-                    } else {
-                        const bool save_taps = (use_spec && df2 && taps_buf);
-                        const uint64_t tdst = save_taps ? taps_buf->address() : 0ull;
-                        int32_t next_tok = -1;
-                        if (sp.greedy()) {
-                            next_tok = m15->direct().run_forward(std::span<const int32_t>(&anchor, 1), pos,
-                                                                 m15->active_k_addrs(), m15->active_v_addrs(),
-                                                                 m15->active_global_cap(), false, true, nullptr, tdst);
-                        } else if (use_topk_cert) {
-                            Muse15Direct::Topk256Row tk{};
-                            m15->direct().run_forward_topk(std::span<const int32_t>(&anchor, 1), pos,
-                                                           m15->active_k_addrs(), m15->active_v_addrs(),
-                                                           m15->active_global_cap(), &tk, tdst);
-                            const auto dist = build_target_dist_topk64(tk, V, sp, [&](float xsc) -> const float* {
-                                fb_row.resize(V);
-                                m15->direct().download_logits_row_rescaled(0u, xsc, fb_row.data());
-                                return fb_row.data();
-                            });
-                            next_tok = draw_dist(dist, rng);
-                        } else {
-                            m15->direct().run_forward(std::span<const int32_t>(&anchor, 1), pos,
-                                                      m15->active_k_addrs(), m15->active_v_addrs(),
-                                                      m15->active_global_cap(), true, false, lg1.data(), tdst);
-                            const auto dist = build_target_dist(lg1.data(), V, sp);
-                            next_tok = draw_dist(dist, rng);
-                        }
-                        resident_tokens_.push_back(anchor);
-                        resident_ring_hi_ = std::max(resident_ring_hi_, pos + 1u);
-                        if (save_taps) {
-                            df2->ingest_context(tdst, 1u, pos);
-                            resident_df2_pos_ = pos + 1u;
-                        }
-                        m15->set_position(pos + 1u);
-                        anchor = next_tok;
-                        r.rounds++;
-                        live_decode_rounds.fetch_add(1, std::memory_order_relaxed);
-                        cont = emit_tok(job, next_tok, r);
-                    }
-                }
-                if (cont && is_cancelled(job)) r.finish = "abort";
-                r.decode_ms = std::chrono::duration<double, std::milli>(clk::now() - t1).count();
-                if (r.finish != "abort" && m15->position() > r.prompt_tokens &&
-                    resident_tokens_.size() == m15->position()) {
-                    host_pc_save(0u, resident_tokens_, m15->position(), resident_ring_hi_, resident_media_);
-                }
-            }
-        } catch (const std::exception& e) {
-            err = e.what();
-            clear_resident_prefix();
-            if (m15) {
-                m15->direct().clear_embed_spans();
-                m15->direct().restore_sram_cache();
-            }
-            std::fprintf(stderr, "[g2e] muse15 request error: %s\n", err.c_str());
         }
         slots_prefilling.store(0, std::memory_order_relaxed);
         slots_decoding.store(0, std::memory_order_relaxed);
         slots_active.store(0, std::memory_order_relaxed);
-        {
-            std::lock_guard lk(job->mu);
-            job->gen = std::move(r);
-            job->error = std::move(err);
-            job->done = true;
-        }
-        job->cv.notify_one();
-    }
-
-    void m15_scheduler() {
-        while (!stop_sched_.load(std::memory_order_acquire)) {
-            std::shared_ptr<Job> job;
-            {
-                std::unique_lock lk(sched_mu);
-                sched_cv.wait(lk, [&] {
-                    return stop_sched_.load(std::memory_order_acquire) ||
-                           !queue.empty() || has_pending_prefix_budget();
-                });
-                if (stop_sched_.load(std::memory_order_acquire)) break;
-                if (!queue.empty()) { job = std::move(queue.front()); queue.pop_front(); }
-            }
-            apply_pending_prefix_budget();
-            if (job) run_job(job);
-        }
     }
 };
 

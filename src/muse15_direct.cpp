@@ -583,6 +583,11 @@ const MmeTemplate& Muse15Direct::tmpl(const std::string& name) {
 void Muse15Direct::invalidate_buckets() {
     ++invalidate_buckets_count_;
     buckets_.clear();
+    batch_buckets_.clear();
+    batch_slot_fused_[0].clear();
+    batch_slot_fused_[1].clear();
+    batch_attn_pool_.clear();
+    last_batch_Tb_ = 0;
     prefill_cache_.clear();
     prefill_lru_.clear();
 }
@@ -592,10 +597,10 @@ void Muse15Direct::maybe_evict_prefills(uint32_t keep_tb, uint64_t high_water_by
     while (rt_->code_pool_bytes() > high_water_bytes && !prefill_lru_.empty()) {
         auto it = prefill_lru_.end();
         for (auto p = prefill_lru_.begin(); p != prefill_lru_.end(); ++p) {
-            if (*p != keep_tb) { it = p; break; }
+            if (uint32_t(*p & 0xffffffffull) != keep_tb) { it = p; break; }
         }
         if (it == prefill_lru_.end()) break;
-        const uint32_t victim = *it;
+        const uint64_t victim = *it;
         prefill_lru_.erase(it);
         prefill_cache_.erase(victim);
     }
@@ -614,7 +619,7 @@ void Muse15Direct::ensure_scratch(uint32_t T) {
 
     ctrl_ids_off_ = 0;
     ctrl_pos_off_ = al256(uint64_t(max_T_) * 4);
-    ctrl_ext_map_off_ = ctrl_pos_off_ + 256;
+    ctrl_ext_map_off_ = ctrl_pos_off_ + 8ull * 256ull;  // 8 independent 256B-aligned pos0 slots for B=1..8
     ctrl_cs_off_  = ctrl_ext_map_off_ + al256(uint64_t(max_T_) * 4);
     const uint64_t pack_bytes = ctrl_cs_off_ + al256(uint64_t(max_T_) * 4 * 64 * 4);
     ctrl_pack_  = DeviceBuffer(dev_, pack_bytes);
@@ -638,10 +643,15 @@ void Muse15Direct::ensure_scratch(uint32_t T) {
     part_val_   = DeviceBuffer(dev_, al256(uint64_t(max_T_) * 24 * 64 * 4));
     part_idx_   = DeviceBuffer(dev_, al256(uint64_t(max_T_) * 24 * 64 * 4));
     part_meta_  = DeviceBuffer(dev_, al256(uint64_t(max_T_) * 6 * 64 * 4));
-    out_val_    = DeviceBuffer(dev_, al256(uint64_t(max_T_) * 64 * 4));
-    out_argmax_ = DeviceBuffer(dev_, al256(uint64_t(max_T_) * 64 * 4));
+    out_val_    = DeviceBuffer(dev_, al256(std::max<uint64_t>(uint64_t(max_T_), 8ull) * 64 * 4));
+    out_argmax_ = DeviceBuffer(dev_, al256(std::max<uint64_t>(uint64_t(max_T_), 8ull) * 64 * 4));
 
-    argmax_host_= std::make_unique<HostBuffer>(dev_, al256(uint64_t(max_T_) * 64 * 4));
+    for (const DeviceBuffer* zb : {&h_buf_, &x_bf16_, &x_f8_, &x_sc_, &g_sig_, &o_f8_, &o_sc_, &out_argmax_}) {
+        if (zb->size()) stream_.zero(*zb, 0, zb->size());
+    }
+    stream_.synchronize();
+
+    argmax_host_= std::make_unique<HostBuffer>(dev_, al256(std::max<uint64_t>(uint64_t(max_T_), 8ull) * 64 * 4));
     logits_host_= std::make_unique<HostBuffer>(dev_, al256(V * 4));
 }
 
@@ -1022,15 +1032,21 @@ std::unique_ptr<DirectPlan> Muse15Direct::build_loc3_wrp_plan(
             dt(v_caches[L],            fp8_kv_ ? DType::F8 : DType::BF16, {128, cap, 2}),
         };
         uint32_t qsrfs[] = {rms_eps_b, q_scale_b, 0xffffffffu, qflags};
+        const int tk0 = int(20u + j * 4u + 0u);
+        const int tk1 = int(20u + j * 4u + 1u);
+        const int tv0 = int(20u + j * 4u + 2u);
+        const int tv1 = int(20u + j * 4u + 3u);
+        const int qttags[10] = {-1, -1, -1, -1, -1, -1, -1, -1, tk0, tv0};
         b.tpc(isa_qkv, qts, qsrfs, {32u, Tb, 1, 1, 1}, (Tb >= 8u) ? 1u : 0u,
-              std::min<uint32_t>((Tb >= 8u) ? Tb : 32u, 24u), s_qkv, s_qp);
+              std::min<uint32_t>((Tb >= 8u) ? Tb : 32u, 24u), s_qkv, s_qp, 0x2, qttags);
 
         // 2. Local 4K wrapped-ring attention (1 tile, sm_wrp)
         const int s_qk = b.sob(), s_sm = b.sob(), s_pv = b.sob(), s_acc = b.sob();
         const uint64_t k0 = k_caches[L], k1 = k0 + kv_head_bytes;
         const uint64_t sc0 = scores_buf_[0].address(), sc1 = sc0 + uint64_t(M) * S_tile * 2ull;
         b.mme_heads(t_qk, q_buf_.address(), k0, sc0,
-                    q_buf_.address() + uint64_t(M) * 128ull * eb, k1, sc1, s_qp, s_qk);
+                    q_buf_.address() + uint64_t(M) * 128ull * eb, k1, sc1, s_qp, s_qk,
+                    {-1, tk0, -1, -1}, {-1, tk1, -1, -1});
         const uint32_t g0 = allow_wrp ? (M >> 2) : M;
         DirectTpcTensor sts[] = {
             dt(scores_buf_[0].address(), DType::BF16, {S_tile, M, 2}),
@@ -1053,7 +1069,8 @@ std::unique_ptr<DirectPlan> Muse15Direct::build_loc3_wrp_plan(
         const uint64_t v0 = v_caches[L], v1 = v0 + kv_head_bytes;
         const uint64_t pr0 = probs_buf_[0].address(), pr1 = pr0 + uint64_t(M) * S_tile * eb;
         const uint64_t pv0 = pv_addr_[0], pv1 = pv0 + uint64_t(M) * 128ull * 2ull;
-        b.mme_heads(t_pv, pr0, v0, pv0, pr1, v1, pv1, s_sm, s_pv);
+        b.mme_heads(t_pv, pr0, v0, pv0, pr1, v1, pv1, s_sm, s_pv,
+                    {-1, tv0, -1, -1}, {-1, tv1, -1, -1});
         uint32_t asrfs[] = {0u, 1u};
         if (fp8_kv_) {
             DirectTpcTensor ats[] = {
@@ -1198,7 +1215,8 @@ std::unique_ptr<DirectPlan> Muse15Direct::build_loc_prefill_plan(
         const uint64_t sc0 = scores_buf_[slot].address();
         const uint64_t sc1 = sc0 + uint64_t(Mq) * st * 2ull;
         b.mme_heads(tmpl(ap + "qk_" + std::to_string(st) + suf), q0_a, k_caches[L], sc0,
-                    q1_a, k_caches[L] + kv_head_bytes, sc1, w_sob, s_sob);
+                    q1_a, k_caches[L] + kv_head_bytes, sc1, w_sob, s_sob,
+                    {-1, 10, -1, -1}, {-1, 11, -1, -1});
     };
     auto emit_sm = [&](uint32_t q, int w_sob, int s_sob) {
         const uint32_t st = q_st(q);
@@ -1234,7 +1252,8 @@ std::unique_ptr<DirectPlan> Muse15Direct::build_loc_prefill_plan(
         const uint64_t pv0 = pv_addr_[slot];
         const uint64_t pv1 = pv0 + uint64_t(Mq) * 128ull * 2ull;
         b.mme_heads(tmpl(ap + "pv_" + std::to_string(st) + suf), pr0, v_caches[L], pv0,
-                    pr1, v_caches[L] + kv_head_bytes, pv1, w_sob, s_sob);
+                    pr1, v_caches[L] + kv_head_bytes, pv1, w_sob, s_sob,
+                    {-1, 12, -1, -1}, {-1, 13, -1, -1});
     };
     auto emit_acc = [&](uint32_t q, int w_sob, int s_sob) {
         const uint32_t q0 = q * QT;
@@ -1441,14 +1460,11 @@ std::unique_ptr<DirectPlan> Muse15Direct::build_glob_reuse_plan(
 Muse15Direct::CachedBucket& Muse15Direct::get_bucket(
     uint32_t Tb, std::span<const uint64_t> k_caches,
     std::span<const uint64_t> v_caches, uint32_t global_cap) {
-    auto it = buckets_.find(Tb);
+    const uint64_t bkey = (uint64_t(global_cap) << 32) | uint64_t(Tb);
+    auto it = buckets_.find(bkey);
     if (it != buckets_.end()) {
         auto& cb = *it->second;
-        bool ok = (cb.global_cap == global_cap && cb.tap_layers == mv_.tap_layers);
-        for (size_t i = 0; ok && i < mv_.cfg.layers; ++i) {
-            ok = (cb.k_addrs[i] == k_caches[i] && cb.v_addrs[i] == v_caches[i]);
-        }
-        if (ok) return cb;
+        if (cb.tap_layers == mv_.tap_layers) return cb;
         buckets_.erase(it);
     }
     maybe_evict_prefills(2048u, 88ull << 20);
@@ -1458,10 +1474,6 @@ Muse15Direct::CachedBucket& Muse15Direct::get_bucket(
     cb.Tb = Tb;
     cb.global_cap = global_cap;
     cb.tap_layers = mv_.tap_layers;
-    for (size_t i = 0; i < mv_.cfg.layers; ++i) {
-        cb.k_addrs[i] = k_caches[i];
-        cb.v_addrs[i] = v_caches[i];
-    }
 
     const uint32_t H = mv_.cfg.hidden;
     const uint32_t F = mv_.cfg.intermediate;
@@ -1558,16 +1570,18 @@ Muse15Direct::CachedBucket& Muse15Direct::get_bucket(
                 }
             }
             const int s_qp = (vc_slot >= 0) ? b.sob() : -1;
+            const int qttags[10] = {-1, -1, -1, -1, -1, -1, -1, -1, 1, 2};
             b.tpc(isa_qkv, qts, qsrfs, {32u, Tb, 1, 1, 1}, (Tb >= 8u) ? 1u : 0u,
-                  std::min<uint32_t>((Tb >= 8u) ? Tb : 32u, 24u), s_qkv, s_qp);
+                  std::min<uint32_t>((Tb >= 8u) ? Tb : 32u, 24u), s_qkv, s_qp, 0x2, qttags);
             if (vc_slot >= 0) {
                 DirectTpcTensor vts[] = {
                     dt(q_buf_.address(),    DType::F8, {128, M, 2}),
                     dt(vc_q_buf_.address(), DType::F8, {128, 256, 2, 3}),
                 };
+                const int vttags[2] = {-1, 3};
                 uint32_t vsrfs[] = {uint32_t(vc_slot)};
                 b.tpc(isa_.at("m15_vc_copy_q_gaudi2"), vts, vsrfs, {Tb, 1, 1, 1, 1}, 0,
-                      std::min<uint32_t>(Tb, 16u), s_qp, -1);
+                      std::min<uint32_t>(Tb, 16u), s_qp, -1, 0x2, vttags);
             }
             cb.qkv[L]->prepare();
         }
@@ -1762,34 +1776,32 @@ Muse15Direct::CachedBucket& Muse15Direct::get_bucket(
         cb.lm_topk->prepare();
     }
 
-    auto [ins, _] = buckets_.emplace(Tb, std::move(ucb));
+    auto [ins, _] = buckets_.emplace(bkey, std::move(ucb));
     return *ins->second;
 }
 
 Muse15Direct::CachedPrefill& Muse15Direct::get_prefill(
     uint32_t Tb, uint32_t QT, std::span<const uint64_t> k_caches,
     std::span<const uint64_t> v_caches, uint32_t global_cap, bool sdpa_q) {
-    auto it = prefill_cache_.find(Tb);
+    const uint64_t pkey = (uint64_t(global_cap) << 32) | uint64_t(Tb);
+    auto it = prefill_cache_.find(pkey);
     if (it != prefill_cache_.end()) {
         auto& cp = *it->second;
-        bool ok = (cp.QT == QT && cp.global_cap == global_cap && cp.tap_layers == mv_.tap_layers && cp.sdpa_q == sdpa_q);
-        for (size_t i = 0; ok && i < mv_.cfg.layers; ++i) {
-            ok = (cp.k_addrs[i] == k_caches[i] && cp.v_addrs[i] == v_caches[i]);
-        }
+        bool ok = (cp.QT == QT && cp.tap_layers == mv_.tap_layers && cp.sdpa_q == sdpa_q);
         if (ok) {
-            auto lit = std::find(prefill_lru_.begin(), prefill_lru_.end(), Tb);
+            auto lit = std::find(prefill_lru_.begin(), prefill_lru_.end(), pkey);
             if (lit != prefill_lru_.end()) prefill_lru_.erase(lit);
-            prefill_lru_.push_back(Tb);
+            prefill_lru_.push_back(pkey);
             return cp;
         }
         prefill_cache_.erase(it);
-        auto lit = std::find(prefill_lru_.begin(), prefill_lru_.end(), Tb);
+        auto lit = std::find(prefill_lru_.begin(), prefill_lru_.end(), pkey);
         if (lit != prefill_lru_.end()) prefill_lru_.erase(lit);
     }
     // Bounded LRU: keep all hot prefill buckets ({32, 64, 512, 1024, 2048}) resident in the
     // shared 256 MiB SCAL hbm_shared pool without evicting earlier warm buckets.
     while (prefill_cache_.size() >= prefill_cache_max_ && !prefill_lru_.empty()) {
-        const uint32_t victim = prefill_lru_.front();
+        const uint64_t victim = prefill_lru_.front();
         prefill_lru_.erase(prefill_lru_.begin());
         prefill_cache_.erase(victim);
     }
@@ -1804,10 +1816,6 @@ Muse15Direct::CachedPrefill& Muse15Direct::get_prefill(
     cp.global_cap = global_cap;
     cp.tap_layers = mv_.tap_layers;
     cp.sdpa_q = sdpa_q;
-    for (size_t i = 0; i < mv_.cfg.layers; ++i) {
-        cp.k_addrs[i] = k_caches[i];
-        cp.v_addrs[i] = v_caches[i];
-    }
 
     const uint32_t H = mv_.cfg.hidden;
     const uint32_t F = mv_.cfg.intermediate;
@@ -1879,7 +1887,8 @@ Muse15Direct::CachedPrefill& Muse15Direct::get_prefill(
                     dt(v_caches[L],            DType::F8,   {128, cap, 2}),
                 };
                 uint32_t qfsrfs[] = {rms_eps_b, q_scale_b, qff};
-                b.tpc(isa_.at("m15_qkv_fast_f8_gaudi2"), qfts, qfsrfs, {Tb, 1, 1, 1, 1}, 0, 24u, s_qkv, -1);
+                const int qftags[9] = {-1, -1, -1, -1, -1, -1, -1, 1, 2};
+                b.tpc(isa_.at("m15_qkv_fast_f8_gaudi2"), qfts, qfsrfs, {Tb, 1, 1, 1, 1}, 0, 24u, s_qkv, -1, 0x2, qftags);
             } else {
                 const uint32_t flags = (use_fp8_proj_ ? 1u : 0u) | (lv.use_rope ? 2u : 0u) |
                                        (lv.is_sliding ? 4u : 0u) | (lv.kv_bf16 ? 8u : 0u) |
@@ -1898,7 +1907,8 @@ Muse15Direct::CachedPrefill& Muse15Direct::get_prefill(
                     dt(v_caches[L],            fp8_kv_ ? DType::F8 : DType::BF16, {128, cap, 2}),
                 };
                 uint32_t qsrfs[] = {rms_eps_b, q_scale_b, 0xffffffffu, flags};
-                b.tpc(isa_qkv, qts, qsrfs, {32u, Tb, 1, 1, 1}, 1u, std::min<uint32_t>(Tb, 24u), s_qkv, -1);
+                const int qttags[10] = {-1, -1, -1, -1, -1, -1, -1, -1, 1, 2};
+                b.tpc(isa_qkv, qts, qsrfs, {32u, Tb, 1, 1, 1}, 1u, std::min<uint32_t>(Tb, 24u), s_qkv, -1, 0x2, qttags);
             }
             cp.qkv[L]->prepare();
         }
@@ -2025,8 +2035,8 @@ Muse15Direct::CachedPrefill& Muse15Direct::get_prefill(
         }
     }
 
-    auto [ins, _] = prefill_cache_.emplace(Tb, std::move(ucp));
-    prefill_lru_.push_back(Tb);
+    auto [ins, _] = prefill_cache_.emplace(pkey, std::move(ucp));
+    prefill_lru_.push_back(pkey);
     return *ins->second;
 }
 
@@ -2034,19 +2044,20 @@ int32_t Muse15Direct::run_forward(std::span<const int32_t> tokens, uint32_t pos0
                                   std::span<const uint64_t> k_caches, std::span<const uint64_t> v_caches,
                                   uint32_t global_cap, bool want_logits, bool want_argmax,
                                   float* logits_out, uint64_t taps_dst, uint32_t taps_stride_rows,
-                                  int32_t* argmax_all_out, bool all_rows_logits) {
+                                  int32_t* argmax_all_out, bool all_rows_logits, uint64_t vc_q_dst) {
     return run_forward_impl(tokens, pos0, k_caches, v_caches, global_cap, want_logits, want_argmax,
-                            logits_out, taps_dst, taps_stride_rows, argmax_all_out, all_rows_logits, nullptr);
+                            logits_out, taps_dst, taps_stride_rows, argmax_all_out, all_rows_logits, nullptr, vc_q_dst);
 }
 
 void Muse15Direct::run_forward_topk(std::span<const int32_t> tokens, uint32_t pos0,
                                     std::span<const uint64_t> k_caches, std::span<const uint64_t> v_caches,
-                                    uint32_t global_cap, Topk256Row* out_rows, uint64_t taps_dst) {
+                                    uint32_t global_cap, Topk256Row* out_rows, uint64_t taps_dst,
+                                    uint64_t vc_q_dst) {
     if (!out_rows || tokens.empty() || tokens.size() > 16u) {
         throw std::invalid_argument("muse15_direct: run_forward_topk expects 1..16 tokens");
     }
     (void)run_forward_impl(tokens, pos0, k_caches, v_caches, global_cap, false, false,
-                           nullptr, taps_dst, 0u, nullptr, false, out_rows);
+                           nullptr, taps_dst, 0u, nullptr, false, out_rows, vc_q_dst);
 }
 
 void Muse15Direct::download_logits_row_rescaled(uint32_t row, float row_xsc, float* dst) {
@@ -2067,7 +2078,8 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                                        std::span<const uint64_t> k_caches, std::span<const uint64_t> v_caches,
                                        uint32_t global_cap, bool want_logits, bool want_argmax,
                                        float* logits_out, uint64_t taps_dst, uint32_t taps_stride_rows,
-                                       int32_t* argmax_all_out, bool all_rows_logits, Topk256Row* topk_out) {
+                                       int32_t* argmax_all_out, bool all_rows_logits, Topk256Row* topk_out,
+                                       uint64_t vc_q_dst) {
     const uint32_t T = uint32_t(tokens.size());
     if (T == 0) return -1;
     zero_new_target_kv(global_cap, pos0, k_caches, v_caches);
@@ -2084,7 +2096,8 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
             const uint64_t t_dst = taps_dst ? (taps_dst + uint64_t(off) * 5ull * mv_.cfg.hidden * 2ull) : 0ull;
             last = run_forward(tokens.subspan(off, n), pos0 + off, k_caches, v_caches, global_cap,
                                want_logits && is_last_chunk, want_argmax && is_last_chunk,
-                               is_last_chunk ? logits_out : nullptr, t_dst, taps_stride_rows);
+                               is_last_chunk ? logits_out : nullptr, t_dst, taps_stride_rows,
+                               nullptr, false, vc_q_dst);
         }
         return last;
     }
@@ -2095,10 +2108,11 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
     if ((want_logits || want_argmax) && T > 16u) {
         const uint32_t head_n = T - 1u;
         run_forward(tokens.subspan(0, head_n), pos0, k_caches, v_caches, global_cap,
-                    false, false, nullptr, taps_dst, taps_stride_rows);
+                    false, false, nullptr, taps_dst, taps_stride_rows, nullptr, false, vc_q_dst);
         const uint64_t tail_taps = taps_dst ? (taps_dst + uint64_t(head_n) * 5ull * mv_.cfg.hidden * 2ull) : 0ull;
         return run_forward(tokens.subspan(head_n, 1u), pos0 + head_n, k_caches, v_caches, global_cap,
-                           want_logits, want_argmax, logits_out, tail_taps, taps_stride_rows);
+                           want_logits, want_argmax, logits_out, tail_taps, taps_stride_rows,
+                           nullptr, false, vc_q_dst);
     }
     ensure_scratch(Tb);
     const auto t0 = std::chrono::steady_clock::now();
@@ -2150,6 +2164,8 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
         const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
         const bool use_f8_lm = (lm_f8_q_ != 0 && lm_f8_s_ != 0 && (Tb == 1u || Tb == 4u || Tb == 8u || Tb == 16u));
         const uint64_t glob_head_bytes = uint64_t(global_cap) * 128ull * eb;
+        const uint64_t loc_head_bytes  = uint64_t(kLocalRingCap) * 128ull * eb;
+        const uint64_t eff_vc_q_dst    = vc_q_dst ? vc_q_dst : vc_q_buf_.address();
         bool h2d_sent = false;
         auto flush_chain = [&]() {
             if (chain.empty()) return;
@@ -2160,6 +2176,12 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                 rt_->run_chain_io(chain, nullptr, 0, 0, 0, nullptr, 0);
             }
             chain.clear();
+        };
+        auto patch_single_tile_kv = [&](DirectPlan* pl, uint32_t L, uint64_t head_bytes) {
+            pl->patch_addr(10, k_caches[L]);
+            pl->patch_addr(11, k_caches[L] + head_bytes);
+            pl->patch_addr(12, v_caches[L]);
+            pl->patch_addr(13, v_caches[L] + head_bytes);
         };
 
         for (uint32_t L = 0; L < nL; ++L) {
@@ -2173,6 +2195,10 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                 }
                 for (uint32_t j = 0; j < 3u; ++j) {
                     const uint32_t Lj = L + j;
+                    cb.loc3_wrp[L]->patch_addr(int(20u + j * 4u + 0u), k_caches[Lj]);
+                    cb.loc3_wrp[L]->patch_addr(int(20u + j * 4u + 1u), k_caches[Lj] + loc_head_bytes);
+                    cb.loc3_wrp[L]->patch_addr(int(20u + j * 4u + 2u), v_caches[Lj]);
+                    cb.loc3_wrp[L]->patch_addr(int(20u + j * 4u + 3u), v_caches[Lj] + loc_head_bytes);
                     int tap_idx = -1;
                     for (int k = 0; k < 5; ++k) if (mv_.tap_layers[size_t(k)] == int(Lj)) { tap_idx = k; break; }
                     if (tap_idx >= 0) {
@@ -2190,45 +2216,56 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                 L += 2u;
                 continue;
             }
+            cb.qkv[L]->patch_addr(1, k_caches[L]);
+            cb.qkv[L]->patch_addr(2, v_caches[L]);
+            if (vc_enabled_ && fp8_kv_ && (Tb == 1u || Tb == 16u) &&
+                (vc_layers_[0] == int(L) || vc_layers_[1] == int(L) || vc_layers_[2] == int(L))) {
+                cb.qkv[L]->patch_addr(3, eff_vc_q_dst);
+            }
             chain.push_back(cb.qkv[L].get());
             if (lv.is_sliding) {
                 if (n_local_tiles == 1u) {
                     if (!cb.loc_attn_s[s_bkt][L]) {
                         maybe_evict_prefills(2048u, 92ull << 20);
                         maybe_evict_prefills(0u, 106ull << 20);
-                        cb.loc_attn_s[s_bkt][L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kSTiles[s_bkt], kTileK);
+                        cb.loc_attn_s[s_bkt][L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kSTiles[s_bkt], kTileK, false, 0u, true);
                     }
+                    patch_single_tile_kv(cb.loc_attn_s[s_bkt][L].get(), L, loc_head_bytes);
                     chain.push_back(cb.loc_attn_s[s_bkt][L].get());
                 } else if (end_p <= kLocalRingCap) {
                     if (!cb.loc_attn_4k[L]) {
                         maybe_evict_prefills(2048u, 92ull << 20);
                         maybe_evict_prefills(0u, 106ull << 20);
-                        cb.loc_attn_4k[L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kTile4K, kTile4K);
+                        cb.loc_attn_4k[L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kTile4K, kTile4K, false, 0u, true);
                     }
+                    patch_single_tile_kv(cb.loc_attn_4k[L].get(), L, loc_head_bytes);
                     chain.push_back(cb.loc_attn_4k[L].get());
                 } else {
                     if (!cb.loc_attn_4k_wrp[L]) {
                         maybe_evict_prefills(2048u, 92ull << 20);
                         maybe_evict_prefills(0u, 106ull << 20);
-                        cb.loc_attn_4k_wrp[L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kTile4K, kTile4K, true, 0u);
+                        cb.loc_attn_4k_wrp[L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kTile4K, kTile4K, true, 0u, true);
                     }
+                    patch_single_tile_kv(cb.loc_attn_4k_wrp[L].get(), L, loc_head_bytes);
                     chain.push_back(cb.loc_attn_4k_wrp[L].get());
                 }
             } else if (end_p <= kTileK) {
                 if (!cb.glob_1t[s_bkt][L]) {
                     maybe_evict_prefills(2048u, 92ull << 20);
                     maybe_evict_prefills(0u, 106ull << 20);
-                    cb.glob_1t[s_bkt][L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kSTiles[s_bkt], kTileK);
+                    cb.glob_1t[s_bkt][L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, kSTiles[s_bkt], kTileK, false, 0u, true);
                 }
+                patch_single_tile_kv(cb.glob_1t[s_bkt][L].get(), L, glob_head_bytes);
                 chain.push_back(cb.glob_1t[s_bkt][L].get());
             } else if (ng == 1u) {
                 if (!cb.glob_tail[L] || cb.glob_tail_ng[L] != 1u || cb.glob_tail_unm[L] != 0u) {
                     maybe_evict_prefills(2048u, 92ull << 20);
                     maybe_evict_prefills(0u, 106ull << 20);
-                    cb.glob_tail[L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, tile_step, tile_step, false, 0u);
+                    cb.glob_tail[L] = build_attn_group(Tb, L, 0u, 1u, 1u, k_caches, v_caches, global_cap, tile_step, tile_step, false, 0u, true);
                     cb.glob_tail_ng[L] = 1u;
                     cb.glob_tail_unm[L] = 0u;
                 }
+                patch_single_tile_kv(cb.glob_tail[L].get(), L, glob_head_bytes);
                 chain.push_back(cb.glob_tail[L].get());
             } else {
                 for (uint32_t g = 0; g < nfull; ++g) {
@@ -2272,9 +2309,18 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                 if (!cb.glob_tail[L] || cb.glob_tail_ng[L] != ng || cb.glob_tail_unm[L] != n_unm) {
                     maybe_evict_prefills(2048u, 92ull << 20);
                     maybe_evict_prefills(0u, 106ull << 20);
-                    cb.glob_tail[L] = build_attn_group(Tb, L, tail_tb, ng, ng, k_caches, v_caches, global_cap, tile_step, tile_step, false, n_unm);
+                    cb.glob_tail[L] = build_attn_group(Tb, L, tail_tb, ng, ng, k_caches, v_caches, global_cap, tile_step, tile_step, false, n_unm, true);
                     cb.glob_tail_ng[L] = ng;
                     cb.glob_tail_unm[L] = n_unm;
+                }
+                for (uint32_t k = 0; k < ng - tail_tb; ++k) {
+                    const uint64_t off = uint64_t(tail_tb + k) * tile_step * 128ull * eb;
+                    const uint64_t k0 = k_caches[L] + off;
+                    const uint64_t v0 = v_caches[L] + off;
+                    cb.glob_tail[L]->patch_addr(10 + int(k) * 4 + 0, k0);
+                    cb.glob_tail[L]->patch_addr(10 + int(k) * 4 + 1, k0 + glob_head_bytes);
+                    cb.glob_tail[L]->patch_addr(10 + int(k) * 4 + 2, v0);
+                    cb.glob_tail[L]->patch_addr(10 + int(k) * 4 + 3, v0 + glob_head_bytes);
                 }
                 chain.push_back(cb.glob_tail[L].get());
             }
@@ -2401,10 +2447,13 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                     dt(o_sc_.address(),                      DType::F32,  {64, Tb}),
                 };
                 uint32_t sr[] = {1u, kLocalRingCap, ep_m};
+                const int ttags[6] = {1, 2, -1, -1, -1, -1};
                 const int stags[3] = {-1, -1, 2};
-                b.tpc(isa_smg, ts, sr, {kLocalRingCap, 2u, 1, 1, 1}, 0, 24u, -1, -1, 0u, {}, stags);
+                b.tpc(isa_smg, ts, sr, {kLocalRingCap, 2u, 1, 1, 1}, 0, 24u, -1, -1, 0u, ttags, stags);
                 slot->prepare();
             } else {
+                slot->patch_addr(1, k_caches[L]);
+                slot->patch_addr(2, v_caches[L]);
                 slot->patch_srf(2, ep_m);
             }
             return slot.get();
@@ -2451,6 +2500,8 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
         // Pre-upload + emb + L0.qkv (+ optional L0 gather)
         std::vector<DirectPlan*> pre;
         pre.push_back(has_mm ? ensure_emb_mm(cp.emb_mm, Tb, false, mm_ext_addr) : cp.emb.get());
+        cp.qkv[0]->patch_addr(1, k_caches[0]);
+        cp.qkv[0]->patch_addr(2, v_caches[0]);
         pre.push_back(cp.qkv[0].get());
         const bool l0_wrap = mv_.layers[0].is_sliding && (pos0 > 0u);
         if (l0_wrap) pre.push_back(get_gather(0u, (pos0 - (mv_.cfg.sliding_window - 1u)) & (kLocalRingCap - 1u)));
@@ -2521,11 +2572,13 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
             post.push_back(get_merge(ns));
             post.push_back(cp.ffn[L].get());
             if (L + 1u < nL) {
+                cp.qkv[L + 1u]->patch_addr(1, k_caches[L + 1u]);
+                cp.qkv[L + 1u]->patch_addr(2, v_caches[L + 1u]);
                 post.push_back(cp.qkv[L + 1u].get());
                 const bool nw = mv_.layers[L + 1u].is_sliding && (pos0 > 0u);
                 if (nw) post.push_back(get_gather(L + 1u, (pos0 - (mv_.cfg.sliding_window - 1u)) & (kLocalRingCap - 1u)));
             }
-            rt_->run_chain(post);
+            rt_->run_chain_io(post, nullptr, 0, 0, 0, nullptr, 0);
         }
         last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return -1;
@@ -2574,7 +2627,7 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                 rt_->run_chain_io(chain, h2d_pack_.data(), ctrl_pack_.address(), pack_bytes, 0, nullptr, 0);
                 h2d_sent = true;
             } else {
-                rt_->run_chain(chain);
+                rt_->run_chain_io(chain, nullptr, 0, 0, 0, nullptr, 0);
             }
             chain.clear();
         };
@@ -2583,6 +2636,8 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
             const auto& lv = mv_.layers[L];
             const uint32_t cap = lv.is_sliding ? kLocalRingCap : global_cap;
             const uint64_t kv_head_bytes = uint64_t(cap) * 128ull * eb;
+            cp.qkv[L]->patch_addr(1, k_caches[L]);
+            cp.qkv[L]->patch_addr(2, v_caches[L]);
             chain.push_back(cp.qkv[L].get());
 
             if (lv.is_sliding && (loc_st == kTile4K || end_p <= kTileK)) {
@@ -2592,6 +2647,10 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
                     maybe_evict_prefills(Tb, 92ull << 20);
                     lvec[L] = build_loc_prefill_plan(Tb, QT, loc_st, L, k_caches, v_caches, is_wrp);
                 }
+                lvec[L]->patch_addr(10, k_caches[L]);
+                lvec[L]->patch_addr(11, k_caches[L] + kv_head_bytes);
+                lvec[L]->patch_addr(12, v_caches[L]);
+                lvec[L]->patch_addr(13, v_caches[L] + kv_head_bytes);
                 lvec[L]->patch_srf(2, end_p);
                 chain.push_back(lvec[L].get());
             } else {
@@ -3079,6 +3138,949 @@ int32_t Muse15Direct::run_forward_impl(std::span<const int32_t> tokens, uint32_t
     }
     last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return argmax_id;
+}
+
+Muse15Direct::CachedBatchBucket& Muse15Direct::get_batch_bucket(uint32_t Tb, uint32_t Ts) {
+    auto it = batch_buckets_.find(Tb);
+    if (it != batch_buckets_.end()) {
+        auto& cb = *it->second;
+        if (cb.Ts == Ts && cb.tap_layers == mv_.tap_layers) return cb;
+        batch_buckets_.erase(it);
+    }
+    maybe_evict_prefills(2048u, 80ull << 20);
+    maybe_evict_prefills(0u, 96ull << 20);
+
+    auto ucb = std::make_unique<CachedBatchBucket>();
+    auto& cb = *ucb;
+    cb.Tb = Tb;
+    cb.Ts = Ts;
+    cb.Bb = Tb / Ts;
+    cb.tap_layers = mv_.tap_layers;
+
+    const uint32_t H = mv_.cfg.hidden;
+    const uint32_t F = mv_.cfg.intermediate;
+    const uint32_t V = mv_.cfg.vocab;
+    const uint32_t nL = mv_.cfg.layers;
+    const std::string tp = m15_t_prefix(Tb);
+    const std::string lm_tp = m15_t_prefix(Ts);
+    const uint64_t ctrl_ids_addr = ctrl_pack_.address() + ctrl_ids_off_;
+    const uint32_t rms_eps_b  = f32_bits(mv_.cfg.rms_norm_eps);
+    const uint32_t post_eps_b = f32_bits(mv_.cfg.post_norm_eps);
+    const uint32_t mdc_b      = f32_bits(mv_.cfg.mult_div_cap());
+    const uint32_t cap_b      = f32_bits(mv_.cfg.final_logit_softcapping);
+    const uint64_t isa_emb = isa_.at("m15_embed_norm_q8_gaudi2");
+    const uint64_t isa_pan = isa_.at("m15_post_add_norm_q8_gaudi2");
+    const uint64_t isa_swi = isa_.at("m15_swiglu_q8_gaudi2");
+    const uint64_t isa_lm  = isa_.at("m15_lm_softcap_topk_gaudi2");
+    const bool use_f8_lm = (lm_f8_q_ != 0 && lm_f8_s_ != 0);
+    static const bool tpc_lean = std::getenv("G2E_M15_TPC_LEAN") && std::atoi(std::getenv("G2E_M15_TPC_LEAN")) != 0;
+
+    // 0. Batched embedding + L0.in_norm + FP8 quant for all Tb rows
+    {
+        cb.emb = std::make_unique<DirectPlan>(*rt_);
+        if (tpc_lean) cb.emb->set_tpc_lean(true);
+        PB b(*cb.emb);
+        DirectTpcTensor ts[] = {
+            dt(ctrl_ids_addr,         DType::I32,  {Tb}),
+            dt(mv_.embed,             DType::BF16, {H, V}),
+            dt(mv_.layers[0].in_norm, DType::BF16, {H}),
+            dt(h_buf_.address(),      DType::BF16, {H, Tb}),
+            dt(x_bf16_.address(),     DType::BF16, {H, Tb}),
+            dt(x_f8_.address(),       DType::F8,   {H, Tb}),
+            dt(x_sc_.address(),       DType::F32,  {64, Tb}),
+        };
+        uint32_t srfs[] = {rms_eps_b, use_fp8_proj_ ? 1u : 2u};
+        b.tpc(isa_emb, ts, srfs, {Tb, 1, 1, 1, 1}, 0, std::min<uint32_t>(Tb, 24u), -1, -1);
+        cb.emb->prepare();
+    }
+
+    cb.qkvg.resize(nL);
+    cb.ffn.resize(nL);
+    for (uint32_t L = 0; L < nL; ++L) {
+        const auto& lv = mv_.layers[L];
+        // 1. Shared QKVG MME GEMM across all Tb rows
+        {
+            cb.qkvg[L] = std::make_unique<DirectPlan>(*rt_);
+            if (tpc_lean) cb.qkvg[L]->set_tpc_lean(true);
+            PB b(*cb.qkvg[L]);
+            if (lv.kv_bf16) {
+                b.mme(tmpl(tp + "qg_f8"), x_f8_.address(), lv.qkvg.w, raw_buf_.address(), -1, -1);
+                b.mme(tmpl(tp + "kv_bf16"), x_bf16_.address(), lv.kv_bf16_w, kv_bf16_buf_.address(), -1, -1);
+            } else {
+                b.mme(tmpl(tp + "qkvg_f8"), x_f8_.address(), lv.qkvg.w, raw_buf_.address(), -1, -1);
+            }
+            cb.qkvg[L]->prepare();
+        }
+        // 2. Shared FFN (o_proj + p1 + gate_up + exact SwiGLU + down + p2 with optional tap store) across all Tb rows
+        {
+            cb.ffn[L] = std::make_unique<DirectPlan>(*rt_);
+            if (tpc_lean) cb.ffn[L]->set_tpc_lean(true);
+            PB b(*cb.ffn[L]);
+            const int s_o = b.sob();
+            b.mme(tmpl(tp + "o_f8"), o_f8_.address(), lv.o.w, raw_buf_.address(), -1, s_o);
+
+            const int s_p1 = b.sob();
+            DirectTpcTensor p1ts[] = {
+                dt(h_buf_.address(),   DType::BF16, {H, Tb}),
+                dt(raw_buf_.address(), DType::BF16, {H, Tb}),
+                dt(o_sc_.address(),    DType::F32,  {64, Tb}),
+                dt(lv.o.s_int,         DType::F32,  {H}),
+                dt(lv.post_attn_norm,  DType::BF16, {H}),
+                dt(lv.pre_ffn_norm,    DType::BF16, {H}),
+                dt(h_buf_.address(),   DType::BF16, {H, Tb}),
+                dt(h_buf_.address(),   DType::BF16, {H, Tb}),
+                dt(x_bf16_.address(),  DType::BF16, {H, Tb}),
+                dt(x_f8_.address(),    DType::F8,   {H, Tb}),
+                dt(x_sc_.address(),    DType::F32,  {64, Tb}),
+            };
+            const uint32_t f1 = (use_fp8_proj_ ? 1u : 0u) | (1u << 2) | (use_fp8_proj_ ? (1u << 4) : (1u << 3));
+            uint32_t p1srfs[] = {rms_eps_b, post_eps_b, f1};
+            b.tpc(isa_pan, p1ts, p1srfs, {Tb, 1, 1, 1, 1}, 0, std::min<uint32_t>(Tb, 24u), s_o, s_p1);
+
+            const int s_gu = b.sob();
+            b.mme(tmpl(tp + "gu_f8"), x_f8_.address(), lv.gu.w, raw_buf_.address(), s_p1, s_gu);
+
+            const int s_sw1 = b.sob();
+            const bool gu_b16 = use_gu_bf16_sc_ && lv.gu.s_bf16 != 0;
+            DirectTpcTensor swts[] = {
+                dt(raw_buf_.address(),  DType::BF16, {2 * F, Tb}),
+                dt(x_sc_.address(),     DType::F32,  {64, Tb}),
+                dt(gu_b16 ? lv.gu.s_bf16 : lv.gu.s_int, gu_b16 ? DType::BF16 : DType::F32, {2 * F}),
+                dt(y_bf16_.address(),   DType::BF16, {F, Tb}),
+                dt(cmax_buf_.address(), DType::F32,  {64, 24, Tb}),
+                dt(y_f8_.address(),     DType::F8,   {F, Tb}),
+                dt(y_sc_.address(),     DType::F32,  {64, Tb}),
+            };
+            uint32_t sw2[] = {2u, use_fp8_proj_ ? (gu_b16 ? 2u : 1u) : 0u};
+            b.tpc(isa_swi, swts, sw2, {Tb, 1, 1, 1, 1}, 0, std::min<uint32_t>(Tb, 24u), s_gu, s_sw1);
+
+            const int s_dn = b.sob();
+            b.mme(tmpl(tp + "dn_f8"), y_f8_.address(), lv.dn.w, raw_buf_.address(), s_sw1, s_dn);
+
+            int tap_idx = -1;
+            for (int k = 0; k < 5; ++k) {
+                if (mv_.tap_layers[size_t(k)] == int(L)) { tap_idx = k; break; }
+            }
+            const bool is_final = (L + 1u == nL);
+            const uint64_t next_nw = is_final ? mv_.final_norm : mv_.layers[L + 1u].in_norm;
+            const uint32_t f2 = (use_fp8_proj_ ? 1u : 0u) |
+                                (is_final ? 0u : (1u << 2)) |
+                                (is_final ? (use_f8_lm ? (1u << 4) : (1u << 3))
+                                          : (use_fp8_proj_ ? (1u << 4) : (1u << 3)));
+            DirectTpcTensor p2ts[] = {
+                dt(h_buf_.address(),   DType::BF16, {H, Tb}),
+                dt(raw_buf_.address(), DType::BF16, {H, Tb}),
+                dt(y_sc_.address(),    DType::F32,  {64, Tb}),
+                dt(lv.dn.s_int,        DType::F32,  {H}),
+                dt(lv.post_ffn_norm,   DType::BF16, {H}),
+                dt(next_nw,            DType::BF16, {H}),
+                dt(h_buf_.address(),   DType::BF16, {H, Tb}),
+                dt(tap_idx >= 0 ? dummy_taps_.address() : h_buf_.address(),
+                   DType::BF16, {tap_idx >= 0 ? 5u * H : H, Tb}),
+                dt(x_bf16_.address(),  DType::BF16, {H, Tb}),
+                dt(x_f8_.address(),    DType::F8,   {H, Tb}),
+                dt(x_sc_.address(),    DType::F32,  {64, Tb}),
+            };
+            uint32_t p2srfs[] = {rms_eps_b, post_eps_b, f2};
+            if (tap_idx >= 0) {
+                const int ttags[11] = {-1,-1,-1,-1,-1,-1,-1, 1, -1,-1,-1};
+                const int stags[3]  = {-1,-1, 2};
+                b.tpc(isa_pan, p2ts, p2srfs, {Tb, 1, 1, 1, 1}, 0, std::min<uint32_t>(Tb, 24u), s_dn, -1, 0x2, ttags, stags);
+            } else {
+                b.tpc(isa_pan, p2ts, p2srfs, {Tb, 1, 1, 1, 1}, 0, std::min<uint32_t>(Tb, 24u), s_dn, -1);
+            }
+            cb.ffn[L]->prepare();
+        }
+    }
+
+    // 3. Per-slot LM head plans (Argmax, Topk, Logits, Raw) writing to disjoint per-slot output slices!
+    cb.lm_argmax.resize(cb.Bb);
+    cb.lm_topk.resize(cb.Bb);
+    cb.lm_logits.resize(cb.Bb);
+    cb.lm_raw.resize(cb.Bb);
+    for (uint32_t bi = 0; bi < cb.Bb; ++bi) {
+        const uint64_t xf8_b   = x_f8_.address()   + uint64_t(bi) * Ts * H;
+        const uint64_t xbf16_b = x_bf16_.address() + uint64_t(bi) * Ts * H * 2ull;
+        const uint64_t xsc_b   = x_sc_.address()   + uint64_t(bi) * Ts * 64ull * 4ull;
+        const uint64_t pv_b    = part_val_.address()  + uint64_t(bi) * Ts * 24ull * 64ull * 4ull;
+        const uint64_t pi_b    = part_idx_.address()  + uint64_t(bi) * Ts * 24ull * 64ull * 4ull;
+        const uint64_t pm_b    = part_meta_.address() + uint64_t(bi) * Ts * 6ull * 64ull * 4ull;
+        const uint64_t ov_b    = out_val_.address()    + uint64_t(bi) * 256ull;
+        const uint64_t oa_b    = out_argmax_.address() + uint64_t(bi) * 256ull;
+        auto emit_lm_mme = [&](PB& b, int sig_sob) {
+            if (use_f8_lm) b.mme(tmpl(lm_tp + "lmhead_f8"), xf8_b, lm_f8_q_, logits_buf_.address(), -1, sig_sob);
+            else           b.mme(tmpl(lm_tp + "lmhead_bf16"), xbf16_b, mv_.lm_head, logits_buf_.address(), -1, sig_sob);
+        };
+        {
+            cb.lm_argmax[bi] = std::make_unique<DirectPlan>(*rt_);
+            if (tpc_lean) cb.lm_argmax[bi]->set_tpc_lean(true);
+            PB b(*cb.lm_argmax[bi]);
+            const int s_lm = b.sob();
+            emit_lm_mme(b, s_lm);
+            const int s_a0 = b.sob();
+            DirectTpcTensor lts[] = {
+                dt(logits_buf_.address(), DType::F32, {V, Ts}),
+                dt(use_f8_lm ? lm_f8_s_ : mv_.final_norm, DType::F32, {V}),
+                dt(xsc_b, DType::F32, {64, Ts}),
+                dt(pv_b,  DType::F32, {64, 24, Ts}),
+                dt(pi_b,  DType::I32, {64, 24, Ts}),
+                dt(pm_b,  DType::F32, {64, 6, Ts}),
+                dt(ov_b,  DType::F32, {64, Ts}),
+                dt(oa_b,  DType::I32, {64, Ts}),
+            };
+            uint32_t sr0[] = {0u, 1u, use_f8_lm ? 1u : 0u, mv_.cfg.final_logit_softcapping > 0.0f ? 1u : 0u, mdc_b, cap_b};
+            b.tpc(isa_lm, lts, sr0, {24u, 1, 1, 1, 1}, 0, 24u, s_lm, s_a0);
+            uint32_t sr1[] = {1u, 1u, 0u, 0u, mdc_b, cap_b};
+            b.tpc(isa_lm, lts, sr1, {1u, 1, 1, 1, 1}, 0, 1u, s_a0, -1);
+            cb.lm_argmax[bi]->prepare();
+        }
+        {
+            cb.lm_topk[bi] = std::make_unique<DirectPlan>(*rt_);
+            if (tpc_lean) cb.lm_topk[bi]->set_tpc_lean(true);
+            PB b(*cb.lm_topk[bi]);
+            const int s_lm = b.sob();
+            emit_lm_mme(b, s_lm);
+            constexpr uint32_t P = 3u;
+            DirectTpcTensor lts[] = {
+                dt(logits_buf_.address(), DType::F32, {V, Ts}),
+                dt(use_f8_lm ? lm_f8_s_ : mv_.final_norm, DType::F32, {V}),
+                dt(xsc_b, DType::F32, {64, Ts}),
+                dt(pv_b,  DType::F32, {256, P, Ts}),
+                dt(pi_b,  DType::I32, {256, P, Ts}),
+                dt(pm_b,  DType::F32, {64, P, Ts}),
+                dt(ov_b,  DType::F32, {64, Ts}),
+                dt(oa_b,  DType::I32, {64, Ts}),
+            };
+            uint32_t sr3[] = {3u, P, use_f8_lm ? 1u : 0u, mv_.cfg.final_logit_softcapping > 0.0f ? 1u : 0u, mdc_b, cap_b};
+            const uint32_t n_wi = P * Ts;
+            b.tpc(isa_lm, lts, sr3, {n_wi, 1, 1, 1, 1}, 0, std::min<uint32_t>(n_wi, 24u), s_lm, -1);
+            cb.lm_topk[bi]->prepare();
+        }
+        {
+            cb.lm_logits[bi] = std::make_unique<DirectPlan>(*rt_);
+            if (tpc_lean) cb.lm_logits[bi]->set_tpc_lean(true);
+            PB b(*cb.lm_logits[bi]);
+            const int s_lm = b.sob();
+            emit_lm_mme(b, s_lm);
+            if (use_f8_lm || mv_.cfg.final_logit_softcapping > 0.0f) {
+                DirectTpcTensor lts[] = {
+                    dt(logits_buf_.address(), DType::F32, {V, Ts}),
+                    dt(use_f8_lm ? lm_f8_s_ : mv_.final_norm, DType::F32, {V}),
+                    dt(xsc_b, DType::F32, {64, Ts}),
+                    dt(pv_b,  DType::F32, {64, 24, Ts}),
+                    dt(pi_b,  DType::I32, {64, 24, Ts}),
+                    dt(pm_b,  DType::F32, {64, 6, Ts}),
+                    dt(ov_b,  DType::F32, {64, Ts}),
+                    dt(oa_b,  DType::I32, {64, Ts}),
+                };
+                uint32_t sr2[] = {2u, 1u, use_f8_lm ? 1u : 0u, mv_.cfg.final_logit_softcapping > 0.0f ? 1u : 0u, mdc_b, cap_b};
+                b.tpc(isa_lm, lts, sr2, {24u, 1, 1, 1, 1}, 0, 24u, s_lm, -1);
+            }
+            cb.lm_logits[bi]->prepare();
+        }
+        {
+            cb.lm_raw[bi] = std::make_unique<DirectPlan>(*rt_);
+            if (tpc_lean) cb.lm_raw[bi]->set_tpc_lean(true);
+            PB b(*cb.lm_raw[bi]);
+            emit_lm_mme(b, -1);
+            cb.lm_raw[bi]->prepare();
+        }
+    }
+
+    auto [ins, _] = batch_buckets_.emplace(Tb, std::move(ucb));
+    return *ins->second;
+}
+
+std::unique_ptr<DirectPlan> Muse15Direct::build_batch_slot_fused_plan(
+    uint32_t Ts, uint32_t L, uint32_t bi, uint32_t cap, uint32_t S_tile, uint32_t nt,
+    bool is_end, bool use_wrp, uint32_t unm_mask, uint32_t tile_step, int vc_slot) {
+    const auto& lv = mv_.layers[L];
+    const uint32_t Q = mv_.cfg.q_dim();
+    const uint32_t QKVG = mv_.cfg.qkvg_dim();
+    const uint32_t qk_n = lv.kv_bf16 ? 8192u : QKVG;
+    const uint32_t Mq = Ts * mv_.cfg.g_ratio();
+    const std::string ap = "a" + std::to_string(Ts) + "_";
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    const uint32_t rms_eps_b = f32_bits(mv_.cfg.rms_norm_eps);
+    const uint32_t q_scale_b = f32_bits(mv_.cfg.q_attn_scale() * (fp8_kv_ ? 32.0f : 1.0f));
+    const uint64_t isa_qkv = isa_.at("m15_qkv_prep_commit_gaudi2");
+    const bool allow_unm = use_sm_fast_ && fp8_kv_ && !lv.is_sliding && ((Mq & 3u) == 0u);
+    const bool allow_wrp = use_sm_fast_ && fp8_kv_ && lv.is_sliding && use_wrp && S_tile == kTile4K && ((Mq & 3u) == 0u);
+    const uint64_t isa_sm_def = isa_.at(fp8_kv_ ? "m15_attn_sm_tile_f8_gaudi2" : "m15_attn_sm_tile_gaudi2");
+    const uint64_t isa_sm_unm = allow_unm ? isa_.at("m15_attn_sm_unm_f8_gaudi2") : isa_sm_def;
+    const uint64_t isa_sm_wrp = allow_wrp ? isa_.at("m15_attn_sm_wrp_f8_gaudi2") : isa_sm_def;
+    const uint64_t isa_acc = isa_.at(fp8_kv_ ? "m15_attn_acc_gate_f8_gaudi2" : "m15_attn_acc_gate_q8_gaudi2");
+    const std::string suf = fp8_kv_ ? "_f8bf" : "";
+    const uint64_t dummy_kv = scores_buf_[0].address();
+    static const bool tpc_lean = std::getenv("G2E_M15_TPC_LEAN") && std::atoi(std::getenv("G2E_M15_TPC_LEAN")) != 0;
+
+    // Baked per-(Ts, L, bi) buffer slices: zero dynamic patching except KV caches (+ VC Q dst on VC layers).
+    const uint64_t raw_b = raw_buf_.address() + uint64_t(bi) * Ts * qk_n * 2ull;
+    const uint64_t kv_bf16_b = kv_bf16_buf_.address() + uint64_t(bi) * Ts * 512ull * 2ull;
+    const uint64_t xsc_b = x_sc_.address() + uint64_t(bi) * Ts * 64ull * 4ull;
+    const uint64_t w_sc = lv.qkvg.s_int ? lv.qkvg.s_int : raw_buf_.address();
+    const uint64_t cs_b  = ctrl_pack_.address() + ctrl_cs_off_  + uint64_t(bi) * Ts * 256ull * 4ull;
+    const uint64_t pos_b = ctrl_pack_.address() + ctrl_pos_off_ + uint64_t(bi) * 256ull;
+    const uint64_t g_b   = g_sig_.address() + uint64_t(bi) * Ts * Q * 2ull;
+    const uint64_t of_b  = o_f8_.address()  + uint64_t(bi) * Ts * Q;
+    const uint64_t os_b  = o_sc_.address()  + uint64_t(bi) * Ts * 64ull * 4ull;
+
+    auto plan = std::make_unique<DirectPlan>(*rt_);
+    if (tpc_lean) plan->set_tpc_lean(true);
+    PB b(*plan);
+
+    // 1. qkv_prep_commit -> signals s_qp
+    const int s_qp = b.sob();
+    const uint32_t qflags = (use_fp8_proj_ ? 1u : 0u) | (lv.use_rope ? 2u : 0u) |
+                            (lv.is_sliding ? 4u : 0u) | (lv.kv_bf16 ? 8u : 0u) |
+                            (fp8_kv_ ? 16u : 0u);
+    DirectTpcTensor qts[] = {
+        dt(raw_b,     DType::BF16, {qk_n, Ts}),
+        dt(kv_bf16_b, DType::BF16, {512, Ts}),
+        dt(xsc_b,     DType::F32,  {64, Ts}),
+        dt(w_sc,      DType::F32,  {qk_n}),
+        dt(cs_b,      DType::F32,  {64, 4, Ts}),
+        dt(pos_b,     DType::I32,  {1}),
+        dt(q_buf_.address(), fp8_kv_ ? DType::F8 : DType::BF16, {128, Mq, 2}),
+        dt(g_b,       DType::BF16, {Q, Ts}),
+        dt(dummy_kv,  fp8_kv_ ? DType::F8 : DType::BF16, {128, cap, 2}),
+        dt(dummy_kv,  fp8_kv_ ? DType::F8 : DType::BF16, {128, cap, 2}),
+    };
+    const int qttags[10] = {-1, -1, -1, -1, -1, -1, -1, -1, 8, 9};
+    uint32_t qsrfs[] = {rms_eps_b, q_scale_b, 0xffffffffu, qflags};
+    b.tpc(isa_qkv, qts, qsrfs, {32u, Ts, 1, 1, 1}, (Ts >= 8u) ? 1u : 0u,
+          std::min<uint32_t>((Ts >= 8u) ? Ts : 32u, 24u), -1, s_qp, 0x2, qttags);
+
+    auto emit_vc_copy = [&]() {
+        if (vc_slot < 0) return;
+        DirectTpcTensor vts[] = {
+            dt(q_buf_.address(),    DType::F8, {128, Mq, 2}),
+            dt(vc_q_buf_.address(), DType::F8, {128, 256, 2, 3}),
+        };
+        const int vttags[2] = {-1, 10};
+        uint32_t vsrfs[] = {uint32_t(vc_slot)};
+        // Runs on TPC immediately after qkv_prep (overlapped under MME qk(0)) and signals host_sob (-1).
+        b.tpc(isa_.at("m15_vc_copy_q_gaudi2"), vts, vsrfs, {Ts, 1, 1, 1, 1}, 0,
+              std::min<uint32_t>(Ts, 16u), s_qp, -1, 0x2, vttags);
+    };
+
+    const MmeTemplate& t_qk = tmpl(ap + "qk_" + std::to_string(S_tile) + suf);
+    const MmeTemplate& t_pv = tmpl(ap + "pv_" + std::to_string(S_tile) + suf);
+    auto emit_qk = [&](uint32_t k, int w_sob, int s_sob) {
+        const int slot = int(k & 1u);
+        const uint64_t sc0 = scores_buf_[slot].address();
+        const uint64_t sc1 = sc0 + uint64_t(Mq) * S_tile * 2ull;
+        const std::array<int, 4> p0 = {-1, 100 + int(k) * 4 + 0, -1, -1};
+        const std::array<int, 4> p1 = {-1, 100 + int(k) * 4 + 1, -1, -1};
+        b.mme_heads(t_qk, q_buf_.address(), dummy_kv, sc0,
+                    q_buf_.address() + uint64_t(Mq) * 128ull * eb, dummy_kv, sc1, w_sob, s_sob, p0, p1);
+    };
+    auto emit_sm = [&](uint32_t k, int w_sob, int s_sob) {
+        const uint32_t k_base = k * tile_step;
+        const uint32_t ti = k;
+        const int slot = int(k & 1u);
+        const bool is_last = is_end && (k + 1u == nt);
+        const int mi_i = int(ti & 1u);
+        const int mo_i = int((ti + 1u) & 1u);
+        const bool is_unm = allow_unm && ((unm_mask & (1u << k)) != 0u);
+        const bool is_wrp = allow_wrp && (nt == 1u);
+        const uint64_t k_isa = is_wrp ? isa_sm_wrp : (is_unm ? isa_sm_unm : isa_sm_def);
+        const uint32_t g0 = (is_wrp || is_unm) ? (Mq >> 2) : Mq;
+        DirectTpcTensor sts[] = {
+            dt(scores_buf_[slot].address(), DType::BF16, {S_tile, Mq, 2}),
+            dt(pos_b,                       DType::I32,  {1}),
+            dt(m_buf_[mi_i].address(),      DType::F32,  {64, Mq, 2}),
+            dt(l_buf_[mi_i].address(),      DType::F32,  {64, Mq, 2}),
+            dt(probs_buf_[slot].address(),  fp8_kv_ ? DType::F8 : DType::BF16, {S_tile, Mq, 2}),
+            dt(m_buf_[mo_i].address(),      DType::F32,  {64, Mq, 2}),
+            dt(l_buf_[mo_i].address(),      DType::F32,  {64, Mq, 2}),
+            dt(alpha_buf_[slot].address(),  DType::F32,  {64, Mq, 2}),
+        };
+        if (fp8_kv_) {
+            uint32_t ssrfs[] = {
+                k_base, ti, is_last ? 1u : 0u,
+                lv.is_sliding ? mv_.cfg.sliding_window : 0u,
+                cap, lv.is_sliding ? 1u : 0u, 0xffffffffu, 0xffffffffu,
+                f32_bits(1.0f / 512.0f), f32_bits(0.25f)
+            };
+            b.tpc(k_isa, sts, ssrfs, {g0, 2, 1, 1, 1}, 0, std::min<uint32_t>(g0, 24u), w_sob, s_sob, 0x2);
+        } else {
+            uint32_t ssrfs[] = {
+                k_base, ti, is_last ? 1u : 0u,
+                lv.is_sliding ? mv_.cfg.sliding_window : 0u,
+                cap, lv.is_sliding ? 1u : 0u, 0xffffffffu, 0xffffffffu
+            };
+            b.tpc(k_isa, sts, ssrfs, {g0, 2, 1, 1, 1}, 0, std::min<uint32_t>(g0, 24u), w_sob, s_sob, 0x2);
+        }
+    };
+    auto emit_pv = [&](uint32_t k, int w_sob, int s_sob) {
+        const int slot = int(k & 1u);
+        const uint64_t pr0 = probs_buf_[slot].address();
+        const uint64_t pr1 = pr0 + uint64_t(Mq) * S_tile * eb;
+        const uint64_t pv0 = pv_addr_[slot];
+        const uint64_t pv1 = pv0 + uint64_t(Mq) * 128ull * 2ull;
+        const std::array<int, 4> p0 = {-1, 100 + int(k) * 4 + 2, -1, -1};
+        const std::array<int, 4> p1 = {-1, 100 + int(k) * 4 + 3, -1, -1};
+        b.mme_heads(t_pv, pr0, dummy_kv, pv0, pr1, dummy_kv, pv1, w_sob, s_sob, p0, p1);
+    };
+    auto emit_acc = [&](uint32_t k, int w_sob, int s_sob) {
+        const uint32_t ti = k;
+        const int slot = int(k & 1u);
+        const bool is_last = is_end && (k + 1u == nt);
+        const int mo_i = int((ti + 1u) & 1u);
+        uint32_t asrfs[] = {ti, is_last ? 1u : 0u};
+        if (fp8_kv_) {
+            DirectTpcTensor ats[] = {
+                dt(pv_addr_[slot],              DType::BF16, {128, Mq, 2}),
+                dt(alpha_buf_[slot].address(),  DType::F32,  {64, Mq, 2}),
+                dt(o_acc_addr_,                 DType::F32,  {128, Mq, 2}),
+                dt(g_b,                         DType::BF16, {Q, Ts}),
+                dt(of_b,                        DType::F8,   {Q, Ts}),
+                dt(os_b,                        DType::F32,  {64, Ts}),
+            };
+            if (is_last) b.tpc(isa_acc, ats, asrfs, {Ts, 1, 1, 1, 1}, 0, std::min<uint32_t>(Ts, 24u), w_sob, s_sob, 0x2);
+            else b.tpc(isa_acc, ats, asrfs, {Mq, 2, 1, 1, 1}, 0, std::min<uint32_t>(Mq, 24u), w_sob, s_sob);
+        } else {
+            DirectTpcTensor ats[] = {
+                dt(pv_addr_[slot],              DType::BF16, {128, Mq, 2}),
+                dt(alpha_buf_[slot].address(),  DType::F32,  {64, Mq, 2}),
+                dt(l_buf_[mo_i].address(),      DType::F32,  {64, Mq, 2}),
+                dt(o_acc_addr_,                 DType::F32,  {128, Mq, 2}),
+                dt(g_b,                         DType::BF16, {Q, Ts}),
+                dt(of_b,                        DType::F8,   {Q, Ts}),
+                dt(os_b,                        DType::F32,  {64, Ts}),
+            };
+            if (is_last) b.tpc(isa_acc, ats, asrfs, {Ts, 1, 1, 1, 1}, 0, std::min<uint32_t>(Ts, 24u), w_sob, s_sob, 0x2);
+            else b.tpc(isa_acc, ats, asrfs, {Mq, 2, 1, 1, 1}, 0, std::min<uint32_t>(Mq, 24u), w_sob, s_sob);
+        }
+    };
+
+    if (nt == 1u) {
+        const int sq = b.sob(), ss = b.sob(), sp = b.sob();
+        emit_qk(0, s_qp, sq);
+        emit_vc_copy();
+        emit_sm(0, sq, ss);
+        emit_pv(0, ss, sp);
+        emit_acc(0, sp, -1);
+    } else if (use_attn_overlap_ && nt >= 2u) {
+        std::vector<int> sr(nt + 1u), sp(nt);
+        for (uint32_t k = 0; k <= nt; ++k) sr[k] = b.sob();
+        for (uint32_t k = 0; k < nt; ++k) sp[k] = b.sob();
+        emit_qk(0, s_qp, sr[0]);
+        emit_qk(1, -1, sr[1]);
+        emit_vc_copy();
+        emit_sm(0, sr[0], sr[1]);
+        emit_pv(0, sr[1], sp[0]);
+        for (uint32_t k = 1u; k < nt; ++k) {
+            if (k + 1u < nt) emit_qk(k + 1u, sr[k], sr[k + 1u]);
+            emit_sm(k, sr[k], sr[k + 1u]);
+            emit_acc(k - 1u, sp[k - 1u], sr[k + 1u]);
+            emit_pv(k, sr[k + 1u], sp[k]);
+        }
+        emit_acc(nt - 1u, sp[nt - 1u], -1);
+    } else {
+        std::vector<int> sq(nt), ss(nt), sp(nt), sa(nt);
+        for (uint32_t k = 0; k < nt; ++k) { sq[k] = b.sob(); ss[k] = b.sob(); sp[k] = b.sob(); sa[k] = b.sob(); }
+        int prev = s_qp;
+        for (uint32_t k = 0; k < nt; ++k) {
+            emit_qk(k, prev, sq[k]);
+            if (k == 0u) emit_vc_copy();
+            emit_sm(k, sq[k], ss[k]);
+            emit_pv(k, ss[k], sp[k]);
+            const int s_next = (k + 1u == nt) ? -1 : sa[k];
+            emit_acc(k, sp[k], s_next);
+            prev = s_next;
+        }
+    }
+    plan->prepare();
+    return plan;
+}
+
+std::unique_ptr<DirectPlan> Muse15Direct::build_batch_attn_plan(
+    uint32_t Ts, uint32_t S_tile, uint32_t nt, bool ti_gt_0, bool is_end,
+    bool is_sliding, bool use_wrp, uint32_t unm_mask, uint32_t tile_step) {
+    (void)tile_step;
+    const uint32_t Q = mv_.cfg.q_dim();
+    const uint32_t Mq = Ts * mv_.cfg.g_ratio();
+    const std::string ap = "a" + std::to_string(Ts) + "_";
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    const uint64_t ctrl_pos_addr = ctrl_pack_.address() + ctrl_pos_off_;
+    const bool allow_unm = use_sm_fast_ && fp8_kv_ && !is_sliding && ((Mq & 3u) == 0u);
+    const bool allow_wrp = use_sm_fast_ && fp8_kv_ && is_sliding && use_wrp && S_tile == kTile4K && ((Mq & 3u) == 0u);
+    const uint64_t isa_sm_def = isa_.at(fp8_kv_ ? "m15_attn_sm_tile_f8_gaudi2" : "m15_attn_sm_tile_gaudi2");
+    const uint64_t isa_sm_unm = allow_unm ? isa_.at("m15_attn_sm_unm_f8_gaudi2") : isa_sm_def;
+    const uint64_t isa_sm_wrp = allow_wrp ? isa_.at("m15_attn_sm_wrp_f8_gaudi2") : isa_sm_def;
+    const uint64_t isa_acc = isa_.at(fp8_kv_ ? "m15_attn_acc_gate_f8_gaudi2" : "m15_attn_acc_gate_q8_gaudi2");
+    const std::string suf = fp8_kv_ ? "_f8bf" : "";
+    static const bool tpc_lean = std::getenv("G2E_M15_TPC_LEAN") && std::atoi(std::getenv("G2E_M15_TPC_LEAN")) != 0;
+
+    auto plan = std::make_unique<DirectPlan>(*rt_);
+    if (tpc_lean) plan->set_tpc_lean(true);
+    PB b(*plan);
+    const MmeTemplate& t_qk = tmpl(ap + "qk_" + std::to_string(S_tile) + suf);
+    const MmeTemplate& t_pv = tmpl(ap + "pv_" + std::to_string(S_tile) + suf);
+    const uint64_t dummy_kv = scores_buf_[0].address();
+
+    auto emit_qk = [&](uint32_t k, int w_sob, int s_sob) {
+        const int slot = int(k & 1u);
+        const uint64_t sc0 = scores_buf_[slot].address();
+        const uint64_t sc1 = sc0 + uint64_t(Mq) * S_tile * 2ull;
+        const std::array<int, 4> p0 = {-1, 10 + int(k) * 4 + 0, -1, -1};
+        const std::array<int, 4> p1 = {-1, 10 + int(k) * 4 + 1, -1, -1};
+        b.mme_heads(t_qk, q_buf_.address(), dummy_kv, sc0,
+                    q_buf_.address() + uint64_t(Mq) * 128ull * eb, dummy_kv, sc1, w_sob, s_sob, p0, p1);
+    };
+    auto emit_sm = [&](uint32_t k, int w_sob, int s_sob) {
+        const uint32_t ti = (ti_gt_0 ? 2u : 0u) + k;
+        const int slot = int(k & 1u);
+        const bool is_last = is_end && (k + 1u == nt);
+        const int mi_i = int(ti & 1u);
+        const int mo_i = int((ti + 1u) & 1u);
+        const bool is_unm = allow_unm && ((unm_mask & (1u << k)) != 0u);
+        const bool is_wrp = allow_wrp && (nt == 1u);
+        const uint64_t k_isa = is_wrp ? isa_sm_wrp : (is_unm ? isa_sm_unm : isa_sm_def);
+        const uint32_t g0 = (is_wrp || is_unm) ? (Mq >> 2) : Mq;
+        DirectTpcTensor sts[] = {
+            dt(scores_buf_[slot].address(), DType::BF16, {S_tile, Mq, 2}),
+            dt(ctrl_pos_addr,               DType::I32,  {1}),
+            dt(m_buf_[mi_i].address(),      DType::F32,  {64, Mq, 2}),
+            dt(l_buf_[mi_i].address(),      DType::F32,  {64, Mq, 2}),
+            dt(probs_buf_[slot].address(),  fp8_kv_ ? DType::F8 : DType::BF16, {S_tile, Mq, 2}),
+            dt(m_buf_[mo_i].address(),      DType::F32,  {64, Mq, 2}),
+            dt(l_buf_[mo_i].address(),      DType::F32,  {64, Mq, 2}),
+            dt(alpha_buf_[slot].address(),  DType::F32,  {64, Mq, 2}),
+        };
+        const int ttags[8] = {-1, 1, -1, -1, -1, -1, -1, -1};
+        if (fp8_kv_) {
+            uint32_t ssrfs[] = {
+                0u, ti, is_last ? 1u : 0u,
+                is_sliding ? mv_.cfg.sliding_window : 0u,
+                kLocalRingCap, is_sliding ? 1u : 0u, 0xffffffffu, 0xffffffffu,
+                f32_bits(1.0f / 512.0f), f32_bits(0.25f)
+            };
+            const int stags[10] = {100 + int(k), -1, -1, -1, 200, -1, -1, -1, -1, -1};
+            b.tpc(k_isa, sts, ssrfs, {g0, 2, 1, 1, 1}, 0, std::min<uint32_t>(g0, 24u), w_sob, s_sob, 0x2, ttags, stags);
+        } else {
+            uint32_t ssrfs[] = {
+                0u, ti, is_last ? 1u : 0u,
+                is_sliding ? mv_.cfg.sliding_window : 0u,
+                kLocalRingCap, is_sliding ? 1u : 0u, 0xffffffffu, 0xffffffffu
+            };
+            const int stags[8] = {100 + int(k), -1, -1, -1, 200, -1, -1, -1};
+            b.tpc(k_isa, sts, ssrfs, {g0, 2, 1, 1, 1}, 0, std::min<uint32_t>(g0, 24u), w_sob, s_sob, 0x2, ttags, stags);
+        }
+    };
+    auto emit_pv = [&](uint32_t k, int w_sob, int s_sob) {
+        const int slot = int(k & 1u);
+        const uint64_t pr0 = probs_buf_[slot].address();
+        const uint64_t pr1 = pr0 + uint64_t(Mq) * S_tile * eb;
+        const uint64_t pv0 = pv_addr_[slot];
+        const uint64_t pv1 = pv0 + uint64_t(Mq) * 128ull * 2ull;
+        const std::array<int, 4> p0 = {-1, 10 + int(k) * 4 + 2, -1, -1};
+        const std::array<int, 4> p1 = {-1, 10 + int(k) * 4 + 3, -1, -1};
+        b.mme_heads(t_pv, pr0, dummy_kv, pv0, pr1, dummy_kv, pv1, w_sob, s_sob, p0, p1);
+    };
+    auto emit_acc = [&](uint32_t k, int w_sob, int s_sob) {
+        const uint32_t ti = (ti_gt_0 ? 2u : 0u) + k;
+        const int slot = int(k & 1u);
+        const bool is_last = is_end && (k + 1u == nt);
+        const int mo_i = int((ti + 1u) & 1u);
+        uint32_t asrfs[] = {ti, is_last ? 1u : 0u};
+        if (fp8_kv_) {
+            DirectTpcTensor ats[] = {
+                dt(pv_addr_[slot],              DType::BF16, {128, Mq, 2}),
+                dt(alpha_buf_[slot].address(),  DType::F32,  {64, Mq, 2}),
+                dt(o_acc_addr_,                 DType::F32,  {128, Mq, 2}),
+                dt(g_sig_.address(),            DType::BF16, {Q, Ts}),
+                dt(o_f8_.address(),             DType::F8,   {Q, Ts}),
+                dt(o_sc_.address(),             DType::F32,  {64, Ts}),
+            };
+            const int ttags[6] = {-1, -1, -1, 3, 4, 5};
+            if (is_last) b.tpc(isa_acc, ats, asrfs, {Ts, 1, 1, 1, 1}, 0, std::min<uint32_t>(Ts, 24u), w_sob, s_sob, 0x2, ttags);
+            else b.tpc(isa_acc, ats, asrfs, {Mq, 2, 1, 1, 1}, 0, std::min<uint32_t>(Mq, 24u), w_sob, s_sob);
+        } else {
+            DirectTpcTensor ats[] = {
+                dt(pv_addr_[slot],              DType::BF16, {128, Mq, 2}),
+                dt(alpha_buf_[slot].address(),  DType::F32,  {64, Mq, 2}),
+                dt(l_buf_[mo_i].address(),      DType::F32,  {64, Mq, 2}),
+                dt(o_acc_addr_,                 DType::F32,  {128, Mq, 2}),
+                dt(g_sig_.address(),            DType::BF16, {Q, Ts}),
+                dt(o_f8_.address(),             DType::F8,   {Q, Ts}),
+                dt(o_sc_.address(),             DType::F32,  {64, Ts}),
+            };
+            const int ttags[7] = {-1, -1, -1, -1, 3, 4, 5};
+            if (is_last) b.tpc(isa_acc, ats, asrfs, {Ts, 1, 1, 1, 1}, 0, std::min<uint32_t>(Ts, 24u), w_sob, s_sob, 0x2, ttags);
+            else b.tpc(isa_acc, ats, asrfs, {Mq, 2, 1, 1, 1}, 0, std::min<uint32_t>(Mq, 24u), w_sob, s_sob);
+        }
+    };
+
+    if (nt == 1u) {
+        const int sq = b.sob(), ss = b.sob(), sp = b.sob();
+        emit_qk(0, -1, sq);
+        emit_sm(0, sq, ss);
+        emit_pv(0, ss, sp);
+        emit_acc(0, sp, -1);
+    } else if (use_attn_overlap_ && nt >= 2u) {
+        std::vector<int> sr(nt + 1u), sp(nt);
+        for (uint32_t k = 0; k <= nt; ++k) sr[k] = b.sob();
+        for (uint32_t k = 0; k < nt; ++k) sp[k] = b.sob();
+        emit_qk(0, -1, sr[0]);
+        emit_qk(1, -1, sr[1]);
+        emit_sm(0, sr[0], sr[1]);
+        emit_pv(0, sr[1], sp[0]);
+        for (uint32_t k = 1u; k < nt; ++k) {
+            if (k + 1u < nt) emit_qk(k + 1u, sr[k], sr[k + 1u]);
+            emit_sm(k, sr[k], sr[k + 1u]);
+            emit_acc(k - 1u, sp[k - 1u], sr[k + 1u]);
+            emit_pv(k, sr[k + 1u], sp[k]);
+        }
+        emit_acc(nt - 1u, sp[nt - 1u], -1);
+    } else {
+        std::vector<int> sq(nt), ss(nt), sp(nt), sa(nt);
+        for (uint32_t k = 0; k < nt; ++k) { sq[k] = b.sob(); ss[k] = b.sob(); sp[k] = b.sob(); sa[k] = b.sob(); }
+        int prev = -1;
+        for (uint32_t k = 0; k < nt; ++k) {
+            emit_qk(k, prev, sq[k]);
+            emit_sm(k, sq[k], ss[k]);
+            emit_pv(k, ss[k], sp[k]);
+            const int s_next = (k + 1u == nt) ? -1 : sa[k];
+            emit_acc(k, sp[k], s_next);
+            prev = s_next;
+        }
+    }
+    plan->prepare();
+    return plan;
+}
+
+void Muse15Direct::run_forward_batch_v16(std::span<const BatchDecodeReq> reqs, uint64_t taps_dst) {
+    run_forward_batch_impl(reqs, 16u, taps_dst);
+}
+
+void Muse15Direct::run_forward_batch_1(std::span<const BatchDecodeReq> reqs, uint64_t taps_dst) {
+    run_forward_batch_impl(reqs, 1u, taps_dst);
+}
+
+void Muse15Direct::download_batch_logits_row_rescaled(uint32_t batch_idx, uint32_t row, uint32_t Ts,
+                                                      float row_xsc, float* dst) {
+    auto it = batch_buckets_.find(last_batch_Tb_);
+    if (it == batch_buckets_.end() || it->second->Ts != Ts || batch_idx >= it->second->lm_raw.size()) {
+        throw std::runtime_error("muse15_direct: batch logits fallback requested without matching batch bucket");
+    }
+    DirectPlan* one[] = {it->second->lm_raw[batch_idx].get()};
+    rt_->run_chain_io(one, nullptr, 0, 0, 0, nullptr, 0);
+    download_logits_row_rescaled(row, row_xsc, dst);
+}
+
+void Muse15Direct::run_forward_batch_impl(std::span<const BatchDecodeReq> reqs, uint32_t Ts, uint64_t taps_dst) {
+    const uint32_t B = uint32_t(reqs.size());
+    if (B == 0u || B > 8u) {
+        throw std::invalid_argument("muse15_direct: run_forward_batch expects 1..8 slots");
+    }
+    if (Ts != 1u && Ts != 16u) {
+        throw std::invalid_argument("muse15_direct: run_forward_batch expects Ts in {1, 16}");
+    }
+    for (uint32_t b = 0; b < B; ++b) {
+        if (reqs[b].tokens.size() != Ts) {
+            throw std::invalid_argument("muse15_direct: batch req token length != Ts");
+        }
+        zero_new_target_kv(reqs[b].global_cap, reqs[b].pos0, reqs[b].k_caches, reqs[b].v_caches);
+    }
+
+    uint32_t Bb = 8u;
+    if (Ts == 16u) {
+        Bb = (B <= 2u) ? 2u : ((B <= 4u) ? 4u : 8u);
+    } else {
+        Bb = (B <= 4u) ? 4u : 8u;
+    }
+    const uint32_t Tb = Bb * Ts;
+    ensure_scratch(Tb);
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // Pack all B slots' token IDs, per-slot 256B-aligned pos0_d, and RoPE cos/sin into ONE H2D buffer
+    int32_t* ids_p = reinterpret_cast<int32_t*>(h2d_pack_.data() + ctrl_ids_off_);
+    for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t i = 0; i < Ts; ++i) ids_p[b * Ts + i] = reqs[b].tokens[i];
+        *reinterpret_cast<int32_t*>(h2d_pack_.data() + ctrl_pos_off_ + size_t(b) * 256u) = int32_t(reqs[b].pos0);
+        fill_rope_host(reqs[b].pos0, Ts,
+                       reinterpret_cast<float*>(h2d_pack_.data() + ctrl_cs_off_) + size_t(b) * Ts * 256u);
+    }
+    for (uint32_t i = B * Ts; i < Tb; ++i) ids_p[i] = mv_.cfg.pad_token_id;
+    const size_t pack_bytes = size_t(ctrl_cs_off_) + size_t(Tb) * 256ull * 4ull;
+
+    CachedBatchBucket& cb = get_batch_bucket(Tb, Ts);
+    last_batch_Tb_ = Tb;
+
+    const uint32_t nL = mv_.cfg.layers;
+    const uint32_t Q = mv_.cfg.q_dim();
+    const uint32_t V = mv_.cfg.vocab;
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    const uint64_t loc_head_bytes = uint64_t(kLocalRingCap) * 128ull * eb;
+    const uint64_t ctrl_pos_addr = ctrl_pack_.address() + ctrl_pos_off_;
+    const bool use_f8_lm = (lm_f8_q_ != 0 && lm_f8_s_ != 0);
+    static constexpr uint32_t kSTiles[5] = {128u, 256u, 512u, 1024u, 2048u};
+    static const bool no_sbkt = std::getenv("G2E_M15_NO_SBKT") && std::atoi(std::getenv("G2E_M15_NO_SBKT")) != 0;
+    constexpr uint32_t kFullGrp = 8u;
+    const size_t ts_idx = (Ts == 16u) ? 1u : 0u;
+    if (batch_slot_fused_[ts_idx].size() != nL) batch_slot_fused_[ts_idx].resize(nL);
+
+    std::vector<DirectPlan*> chain;
+    chain.reserve(1u + nL * (B + 2u) + B);
+    bool h2d_sent = false;
+    auto flush_chain = [&]() {
+        if (chain.empty()) return;
+        if (!h2d_sent) {
+            rt_->run_chain_io(chain, h2d_pack_.data(), ctrl_pack_.address(), pack_bytes, 0, nullptr, 0);
+            h2d_sent = true;
+        } else {
+            rt_->run_chain_io(chain, nullptr, 0, 0, 0, nullptr, 0);
+        }
+        chain.clear();
+    };
+    auto acquire_pool = [&](std::vector<std::unique_ptr<DirectPlan>>& pool, size_t max_pool, auto&& build_fn) -> DirectPlan* {
+        for (auto& up : pool) {
+            bool busy = false;
+            for (DirectPlan* prev_p : chain) {
+                if (prev_p == up.get()) { busy = true; break; }
+            }
+            if (!busy) return up.get();
+        }
+        if (pool.size() >= max_pool) {
+            flush_chain();
+            return pool[0].get();
+        }
+        maybe_evict_prefills(2048u, 120ull << 20);
+        maybe_evict_prefills(0u, 150ull << 20);
+        auto np = build_fn();
+        DirectPlan* gp = np.get();
+        pool.push_back(std::move(np));
+        return gp;
+    };
+
+    chain.push_back(cb.emb.get());
+
+    for (uint32_t L = 0; L < nL; ++L) {
+        const auto& lv = mv_.layers[L];
+        int vc_slot = -1;
+        if (vc_enabled_ && fp8_kv_) {
+            for (int si = 0; si < 3; ++si) {
+                if (vc_layers_[size_t(si)] == int(L)) { vc_slot = si; break; }
+            }
+        }
+
+        // 1. Shared batched QKVG MME across all Tb rows
+        chain.push_back(cb.qkvg[L].get());
+
+        // 2. Per active slot b = 0..B-1: persistent fused qkv_prep + group-0 attention (0 dirty ECBs on steady rounds!)
+        for (uint32_t b = 0; b < B; ++b) {
+            const auto& rq = reqs[b];
+            const uint32_t cap = lv.is_sliding ? kLocalRingCap : rq.global_cap;
+            const uint64_t kv_head_bytes = lv.is_sliding ? loc_head_bytes : (uint64_t(rq.global_cap) * 128ull * eb);
+            const uint64_t pos_b = ctrl_pos_addr + uint64_t(b) * 256ull;
+            const uint64_t g_b   = g_sig_.address() + uint64_t(b) * Ts * Q * 2ull;
+            const uint64_t of_b  = o_f8_.address()  + uint64_t(b) * Ts * Q;
+            const uint64_t os_b  = o_sc_.address()  + uint64_t(b) * Ts * 64ull * 4ull;
+
+            const uint32_t end_p = rq.pos0 + Ts;
+            int s_bkt = 4;
+            if (!no_sbkt && end_p <= 2048u) {
+                for (int k = 0; k < 5; ++k) {
+                    if (end_p <= kSTiles[k]) { s_bkt = k; break; }
+                }
+            }
+
+            // Compute group-0 fused parameters
+            uint32_t g0_S_tile = kTileK;
+            uint32_t g0_tile_step = kTileK;
+            uint32_t g0_nt = 1u;
+            uint32_t g0_unm_mask = 0u;
+            bool g0_is_end = true;
+            bool g0_use_wrp = false;
+            uint32_t ng_total = 1u;
+            uint32_t n_unm_total = 0u;
+
+            if (lv.is_sliding) {
+                if (end_p <= kTileK) {
+                    g0_S_tile = kSTiles[s_bkt];
+                    g0_tile_step = kTileK;
+                } else if (end_p <= kLocalRingCap) {
+                    g0_S_tile = kTile4K;
+                    g0_tile_step = kTile4K;
+                } else {
+                    g0_S_tile = kTile4K;
+                    g0_tile_step = kTile4K;
+                    g0_use_wrp = true;
+                }
+            } else if (end_p <= kTileK) {
+                g0_S_tile = kSTiles[s_bkt];
+                g0_tile_step = kTileK;
+            } else {
+                g0_tile_step = ((rq.global_cap % kTile4K) == 0u) ? kTile4K : kTileK;
+                g0_S_tile = g0_tile_step;
+                ng_total = (end_p + g0_tile_step - 1u) / g0_tile_step;
+                n_unm_total = rq.pos0 / g0_tile_step;
+                g0_nt = std::min<uint32_t>(kFullGrp, ng_total);
+                g0_is_end = (g0_nt == ng_total);
+                for (uint32_t k = 0; k < g0_nt; ++k) {
+                    if (k < n_unm_total) g0_unm_mask |= (1u << k);
+                }
+            }
+
+            const uint64_t fkey = (1ull << 63) | (uint64_t(cap) << 36) | (uint64_t(g0_S_tile) << 20) |
+                                  (uint64_t(g0_nt) << 12) | (uint64_t(g0_unm_mask) << 4) |
+                                  (g0_use_wrp ? 4ull : 0ull) | (g0_is_end ? 2ull : 0ull) |
+                                  (g0_tile_step == kTile4K ? 1ull : 0ull);
+            auto& fentry = batch_slot_fused_[ts_idx][L][b];
+            if (!fentry.plan || fentry.key != fkey) {
+                fentry.plan.reset();
+                maybe_evict_prefills(2048u, 120ull << 20);
+                maybe_evict_prefills(0u, 150ull << 20);
+                fentry.plan = build_batch_slot_fused_plan(Ts, L, b, cap, g0_S_tile, g0_nt, g0_is_end,
+                                                          g0_use_wrp, g0_unm_mask, g0_tile_step, vc_slot);
+                fentry.key = fkey;
+            }
+            DirectPlan* fp = fentry.plan.get();
+            fp->patch_addr(8, rq.k_caches[L]);
+            fp->patch_addr(9, rq.v_caches[L]);
+            if (vc_slot >= 0) fp->patch_addr(10, rq.vc_q_dst ? rq.vc_q_dst : vc_q_buf_.address());
+            for (uint32_t k = 0; k < g0_nt; ++k) {
+                const uint64_t off = uint64_t(k) * g0_tile_step * 128ull * eb;
+                const uint64_t k0 = rq.k_caches[L] + off;
+                const uint64_t v0 = rq.v_caches[L] + off;
+                fp->patch_addr(100 + int(k) * 4 + 0, k0);
+                fp->patch_addr(100 + int(k) * 4 + 1, k0 + kv_head_bytes);
+                fp->patch_addr(100 + int(k) * 4 + 2, v0);
+                fp->patch_addr(100 + int(k) * 4 + 3, v0 + kv_head_bytes);
+            }
+            chain.push_back(fp);
+
+            // Overflow groups (ONLY on global layers with context > 32K)
+            if (!g0_is_end) {
+                for (uint32_t tb = kFullGrp; tb < ng_total; tb += kFullGrp) {
+                    const uint32_t nt = std::min<uint32_t>(kFullGrp, ng_total - tb);
+                    const bool is_end = (tb + nt == ng_total);
+                    uint32_t unm_mask = 0u;
+                    for (uint32_t k = 0; k < nt; ++k) {
+                        if (tb + k < n_unm_total) unm_mask |= (1u << k);
+                    }
+                    const uint64_t akey = (uint64_t(Ts) << 44) | (uint64_t(g0_tile_step) << 28) |
+                                          (uint64_t(nt) << 20) | (uint64_t(unm_mask) << 8) |
+                                          4ull | (is_end ? 2ull : 0ull) | (g0_tile_step == kTile4K ? 1ull : 0ull);
+                    DirectPlan* ap = acquire_pool(batch_attn_pool_[akey], 16u, [&]() {
+                        return build_batch_attn_plan(Ts, g0_tile_step, nt, true, is_end, false,
+                                                     false, unm_mask, g0_tile_step);
+                    });
+                    ap->patch_addr(1, pos_b);
+                    if (is_end) {
+                        ap->patch_addr(3, g_b);
+                        ap->patch_addr(4, of_b);
+                        ap->patch_addr(5, os_b);
+                    }
+                    for (uint32_t k = 0; k < nt; ++k) {
+                        const uint32_t k_base = (tb + k) * g0_tile_step;
+                        const uint64_t off = uint64_t(k_base) * 128ull * eb;
+                        const uint64_t k0 = rq.k_caches[L] + off;
+                        const uint64_t v0 = rq.v_caches[L] + off;
+                        ap->patch_addr(10 + int(k) * 4 + 0, k0);
+                        ap->patch_addr(10 + int(k) * 4 + 1, k0 + kv_head_bytes);
+                        ap->patch_addr(10 + int(k) * 4 + 2, v0);
+                        ap->patch_addr(10 + int(k) * 4 + 3, v0 + kv_head_bytes);
+                        ap->patch_srf(100 + int(k), k_base);
+                    }
+                    ap->patch_srf(200, cap);
+                    chain.push_back(ap);
+                }
+            }
+        }
+
+        // 3. Shared batched FFN across all Tb rows (+ contiguous DFlash2 taps store on the 5 tap layers!)
+        int tap_idx = -1;
+        for (int k = 0; k < 5; ++k) {
+            if (mv_.tap_layers[size_t(k)] == int(L)) { tap_idx = k; break; }
+        }
+        if (tap_idx >= 0) {
+            const bool is_final = (L + 1u == nL);
+            const uint32_t f2 = (use_fp8_proj_ ? 1u : 0u) |
+                                (taps_dst ? ((1u << 1) | (uint32_t(tap_idx & 7) << 8)) : 0u) |
+                                (is_final ? 0u : (1u << 2)) |
+                                (is_final ? (use_f8_lm ? (1u << 4) : (1u << 3))
+                                          : (use_fp8_proj_ ? (1u << 4) : (1u << 3)));
+            cb.ffn[L]->patch_addr(1, taps_dst ? taps_dst : dummy_taps_.address());
+            cb.ffn[L]->patch_srf(2, f2);
+        }
+        chain.push_back(cb.ffn[L].get());
+    }
+
+    // 4. Per-slot LM heads: chain all Argmax + Topk slots first (fast!), then run any Logits slots sequentially.
+    bool any_argmax = false;
+    bool any_topk = false;
+    bool any_logits = false;
+    for (uint32_t b = 0; b < B; ++b) {
+        if (reqs[b].lm_mode == BatchLmMode::Argmax) {
+            chain.push_back(cb.lm_argmax[b].get());
+            any_argmax = true;
+        } else if (reqs[b].lm_mode == BatchLmMode::Topk) {
+            chain.push_back(cb.lm_topk[b].get());
+            any_topk = true;
+        } else {
+            any_logits = true;
+        }
+    }
+
+    if (any_argmax && !any_topk && !any_logits) {
+        std::array<int32_t, 8 * 64> am_local{};
+        rt_->run_chain_io(chain, h2d_sent ? nullptr : h2d_pack_.data(),
+                          h2d_sent ? 0 : ctrl_pack_.address(), h2d_sent ? 0 : pack_bytes,
+                          out_argmax_.address(), am_local.data(), size_t(B) * 256ull);
+        for (uint32_t b = 0; b < B; ++b) {
+            if (reqs[b].argmax_out) {
+                for (uint32_t i = 0; i < Ts; ++i) reqs[b].argmax_out[i] = am_local[size_t(b) * 64u + i];
+            }
+        }
+    } else {
+        flush_chain();
+        if (any_argmax) {
+            std::array<int32_t, 8 * 64> am_local{};
+            rt_->pdma_d2h_sync(out_argmax_.address(), am_local.data(), uint64_t(B) * 256ull);
+            for (uint32_t b = 0; b < B; ++b) {
+                if (reqs[b].lm_mode == BatchLmMode::Argmax && reqs[b].argmax_out) {
+                    for (uint32_t i = 0; i < Ts; ++i) reqs[b].argmax_out[i] = am_local[size_t(b) * 64u + i];
+                }
+            }
+        }
+        if (any_topk) {
+            constexpr size_t kC = 768u;
+            constexpr size_t kM = 3u * 64u;
+            tk_pv_host_.resize(size_t(Ts) * kC);
+            tk_pi_host_.resize(size_t(Ts) * kC);
+            tk_pm_host_.resize(size_t(Ts) * kM);
+            for (uint32_t b = 0; b < B; ++b) {
+                if (reqs[b].lm_mode != BatchLmMode::Topk || !reqs[b].topk_out) continue;
+                const uint64_t pv_b = part_val_.address()  + uint64_t(b) * Ts * 24ull * 64ull * 4ull;
+                const uint64_t pi_b = part_idx_.address()  + uint64_t(b) * Ts * 24ull * 64ull * 4ull;
+                const uint64_t pm_b = part_meta_.address() + uint64_t(b) * Ts * 6ull * 64ull * 4ull;
+                rt_->pdma_d2h_sync(pv_b, tk_pv_host_.data(), uint64_t(Ts) * kC * 4ull);
+                rt_->pdma_d2h_sync(pi_b, tk_pi_host_.data(), uint64_t(Ts) * kC * 4ull);
+                rt_->pdma_d2h_sync(pm_b, tk_pm_host_.data(), uint64_t(Ts) * kM * 4ull);
+                for (uint32_t t = 0; t < Ts; ++t) {
+                    std::memcpy(reqs[b].topk_out[t].val, tk_pv_host_.data() + size_t(t) * kC, kC * 4ull);
+                    std::memcpy(reqs[b].topk_out[t].idx, tk_pi_host_.data() + size_t(t) * kC, kC * 4ull);
+                    const float* pm = tk_pm_host_.data() + size_t(t) * kM;
+                    reqs[b].topk_out[t].max_bound = std::max({pm[0], pm[64], pm[128]});
+                    reqs[b].topk_out[t].row_xsc = pm[2];
+                }
+            }
+        }
+        if (any_logits) {
+            for (uint32_t b = 0; b < B; ++b) {
+                if (reqs[b].lm_mode != BatchLmMode::Logits || !reqs[b].logits_out) continue;
+                DirectPlan* one[] = {cb.lm_logits[b].get()};
+                rt_->run_chain_io(one, nullptr, 0, 0, 0, nullptr, 0);
+                rt_->pdma_d2h_sync(logits_buf_.address(), reqs[b].logits_out, uint64_t(Ts) * V * 4ull);
+            }
+        }
+    }
+
+    last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 }  // namespace g2e

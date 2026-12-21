@@ -314,15 +314,17 @@ void Muse15::set_capacity(uint32_t cap) {
     global_cap_ = cap;
     s.global_cap = cap;
     sync_addrs(s);
-    if (direct_) direct_->invalidate_buckets();
     if (on_capacity_change_) on_capacity_change_(active_k_addrs(), global_cap_);
+    if (on_slot_capacity_change_) on_slot_capacity_change_(active_slot_, active_k_addrs(), global_cap_);
 }
 
 uint32_t Muse15::add_slot(uint32_t cap) {
     Seq s;
     alloc_seq(s, cap ? cap : global_cap_);
     seqs_.push_back(std::move(s));
-    return uint32_t(seqs_.size() - 1);
+    const uint32_t id = uint32_t(seqs_.size() - 1);
+    if (on_slot_capacity_change_) on_slot_capacity_change_(id, seqs_[id].k_addr, seqs_[id].global_cap);
+    return id;
 }
 
 void Muse15::select_slot(uint32_t slot) {
@@ -333,6 +335,7 @@ void Muse15::select_slot(uint32_t slot) {
     global_cap_ = seqs_[active_slot_].global_cap;
     if (direct_) direct_->set_active_kv_bufs(&seqs_[active_slot_].k_cache, &seqs_[active_slot_].v_cache);
     if (on_capacity_change_) on_capacity_change_(active_k_addrs(), global_cap_);
+    if (on_slot_capacity_change_) on_slot_capacity_change_(active_slot_, active_k_addrs(), global_cap_);
 }
 
 uint64_t Muse15::slot_kv(uint32_t slot) const {
