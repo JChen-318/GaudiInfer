@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -37,6 +38,7 @@ struct MuseVideoDecodeOptions {
     uint64_t max_encoded_bytes = 100ull << 20;
     uint32_t max_source_frames = 108000;
     int timeout_seconds = 180;
+    const std::atomic<bool>* cancel = nullptr;
 };
 
 MuseVideoSamplePlan muse_sample_video_indices(uint32_t frame_count, double duration_s,
@@ -54,7 +56,8 @@ MuseVideo preprocess_muse_video_frames(const std::vector<const uint8_t*>& rgb_fr
                                        const std::vector<double>& pair_timestamps = {},
                                        uint32_t max_tokens = 256, uint32_t patch_size = 14,
                                        uint32_t merge_size = 2, uint32_t patch_temporal = 2,
-                                       uint32_t video_compression_ratio = 4, double default_fps = 2.0);
+                                       uint32_t video_compression_ratio = 4, double default_fps = 2.0,
+                                       const std::atomic<bool>* cancel = nullptr);
 
 MuseVideo decode_muse_video_bytes(const uint8_t* data, size_t size,
                                   const MuseVideoDecodeOptions& opt = {});

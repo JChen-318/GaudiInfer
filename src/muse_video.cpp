@@ -276,8 +276,10 @@ std::string error_snippet(const std::string& s, size_t max_len = 600) {
 }
 
 ProcessResult run_process(const std::string& binary, const std::vector<std::string>& args, int timeout_seconds,
-                          size_t max_stdout_bytes) {
+                          size_t max_stdout_bytes, const std::atomic<bool>* cancel = nullptr) {
     if (timeout_seconds <= 0) throw std::invalid_argument("run_process: timeout_seconds must be positive");
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        throw std::runtime_error("video decode cancelled");
 
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
@@ -372,6 +374,7 @@ ProcessResult run_process(const std::string& binary, const std::vector<std::stri
     bool out_open = true;
     bool err_open = true;
     bool timed_out = false;
+    bool cancelled = false;
     bool io_error = false;
     bool overflow = false;
     std::string io_error_msg;
@@ -405,7 +408,11 @@ ProcessResult run_process(const std::string& binary, const std::vector<std::stri
         }
     };
 
-    while ((out_open || err_open) && !timed_out && !io_error && !overflow) {
+    while ((out_open || err_open) && !timed_out && !cancelled && !io_error && !overflow) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            cancelled = true;
+            break;
+        }
         const int rem = remaining_ms();
         if (rem <= 0) {
             timed_out = true;
@@ -428,7 +435,8 @@ ProcessResult run_process(const std::string& binary, const std::vector<std::stri
             pfds[nfds].revents = 0;
             ++nfds;
         }
-        const int pr = ::poll(pfds, nfds, rem);
+        const int poll_ms = (cancel != nullptr) ? std::min(rem, 100) : rem;
+        const int pr = ::poll(pfds, nfds, poll_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
             io_error = true;
@@ -436,8 +444,11 @@ ProcessResult run_process(const std::string& binary, const std::vector<std::stri
             break;
         }
         if (pr == 0) {
-            timed_out = true;
-            break;
+            if (remaining_ms() <= 0) {
+                timed_out = true;
+                break;
+            }
+            continue;
         }
         if (out_idx >= 0 && out_open) {
             const short rev = pfds[out_idx].revents;
@@ -473,8 +484,9 @@ ProcessResult run_process(const std::string& binary, const std::vector<std::stri
         }
     };
 
-    if (timed_out || io_error || overflow) {
+    if (cancelled || timed_out || io_error || overflow) {
         kill_and_reap();
+        if (cancelled) throw std::runtime_error("video decode cancelled");
         if (timed_out)
             throw std::runtime_error("run_process: " + binary + " timed out after " +
                                      std::to_string(timeout_seconds) + "s" +
@@ -489,6 +501,10 @@ ProcessResult run_process(const std::string& binary, const std::vector<std::stri
     int status = 0;
     bool reaped = false;
     while (!reaped) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            cancelled = true;
+            break;
+        }
         const pid_t r = ::waitpid(pid, &status, WNOHANG);
         if (r == pid) {
             reaped = true;
@@ -511,6 +527,7 @@ ProcessResult run_process(const std::string& binary, const std::vector<std::stri
     }
     if (!reaped) {
         kill_and_reap();
+        if (cancelled) throw std::runtime_error("video decode cancelled");
         if (timed_out)
             throw std::runtime_error("run_process: " + binary + " timed out after " +
                                      std::to_string(timeout_seconds) + "s");
@@ -689,11 +706,12 @@ struct VideoProbe {
     double duration = 0.0;
 };
 
-uint64_t probe_packet_count(const std::string& ffprobe, const std::string& input_path, int timeout_seconds) {
+uint64_t probe_packet_count(const std::string& ffprobe, const std::string& input_path, int timeout_seconds,
+                            const std::atomic<bool>* cancel = nullptr) {
     const std::vector<std::string> args = {
         "-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-count_packets",
         "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets", input_path};
-    const ProcessResult pr = run_process(ffprobe, args, timeout_seconds, 16ull << 20);
+    const ProcessResult pr = run_process(ffprobe, args, timeout_seconds, 16ull << 20, cancel);
     if (pr.exit_code != 0)
         throw std::runtime_error("decode_muse_video_bytes: ffprobe packet count failed (exit " +
                                  std::to_string(pr.exit_code) + "): " + error_snippet(pr.err));
@@ -713,14 +731,15 @@ uint64_t probe_packet_count(const std::string& ffprobe, const std::string& input
     return packets;
 }
 
-VideoProbe probe_video(const std::string& ffprobe, const std::string& input_path, int timeout_seconds) {
+VideoProbe probe_video(const std::string& ffprobe, const std::string& input_path, int timeout_seconds,
+                       const std::atomic<bool>* cancel = nullptr) {
     const std::vector<std::string> args = {
         "-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-select_streams", "v:0",
         "-show_entries",
         "stream=width,height,nb_frames,duration,avg_frame_rate,r_frame_rate:stream_tags=rotate:"
         "stream_side_data=rotation:format=duration,format_name",
         input_path};
-    const ProcessResult pr = run_process(ffprobe, args, timeout_seconds, 16ull << 20);
+    const ProcessResult pr = run_process(ffprobe, args, timeout_seconds, 16ull << 20, cancel);
     if (pr.exit_code != 0)
         throw std::runtime_error("decode_muse_video_bytes: ffprobe failed (exit " +
                                  std::to_string(pr.exit_code) + "): " + error_snippet(pr.err));
@@ -760,7 +779,7 @@ VideoProbe probe_video(const std::string& ffprobe, const std::string& input_path
 
     uint64_t nb_frames = 0;
     if (!json_to_u64(st, "nb_frames", nb_frames) || nb_frames == 0)
-        nb_frames = probe_packet_count(ffprobe, input_path, timeout_seconds);
+        nb_frames = probe_packet_count(ffprobe, input_path, timeout_seconds, cancel);
     if (nb_frames == 0 || nb_frames > uint64_t(std::numeric_limits<uint32_t>::max()))
         throw std::runtime_error("decode_muse_video_bytes: invalid video frame count");
     vp.frame_count = static_cast<uint32_t>(nb_frames);
@@ -977,7 +996,10 @@ std::array<uint8_t, 32> sha256_muse_video_group(uint32_t grid_h, uint32_t grid_w
 MuseVideo preprocess_muse_video_frames(const std::vector<const uint8_t*>& rgb_frames, int width, int height,
                                        const std::vector<double>& pair_timestamps, uint32_t max_tokens,
                                        uint32_t patch_size, uint32_t merge_size, uint32_t patch_temporal,
-                                       uint32_t video_compression_ratio, double default_fps) {
+                                       uint32_t video_compression_ratio, double default_fps,
+                                       const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        throw std::runtime_error("video decode cancelled");
     if (rgb_frames.empty())
         throw std::invalid_argument("preprocess_muse_video_frames: rgb_frames must not be empty");
     for (const uint8_t* p : rgb_frames)
@@ -1114,8 +1136,10 @@ MuseVideo preprocess_muse_video_frames(const std::vector<const uint8_t*>& rgb_fr
     auto run_worker = [&](size_t wi) {
         try {
             for (uint32_t g = static_cast<uint32_t>(wi); g < grid_t;
-                 g += static_cast<uint32_t>(nworkers))
+                 g += static_cast<uint32_t>(nworkers)) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) return;
                 process_group(g, scratch[wi]);
+            }
         } catch (...) {
             worker_errors[wi] = std::current_exception();
         }
@@ -1130,6 +1154,8 @@ MuseVideo preprocess_muse_video_frames(const std::vector<const uint8_t*>& rgb_fr
     }
     for (const auto& ep : worker_errors)
         if (ep) std::rethrow_exception(ep);
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        throw std::runtime_error("video decode cancelled");
 
     out.pair_timestamps.resize(grid_t);
     if (!pair_timestamps.empty()) {
@@ -1146,6 +1172,7 @@ MuseVideo preprocess_muse_video_frames(const std::vector<const uint8_t*>& rgb_fr
         try {
             for (uint32_t g = static_cast<uint32_t>(wi); g < grid_t;
                  g += static_cast<uint32_t>(nworkers)) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) return;
                 const float* pp = out.patches.data() + size_t(g) * group_floats;
                 out.group_hashes[g] =
                     sha256_muse_video_group(grid_h, grid_w, resized_h, resized_w, tokens_per_group, pp,
@@ -1165,6 +1192,8 @@ MuseVideo preprocess_muse_video_frames(const std::vector<const uint8_t*>& rgb_fr
     }
     for (const auto& ep : worker_errors)
         if (ep) std::rethrow_exception(ep);
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        throw std::runtime_error("video decode cancelled");
     return out;
 }
 
@@ -1181,8 +1210,10 @@ MuseVideo decode_muse_video_bytes(const uint8_t* data, size_t size, const MuseVi
     const std::string ffprobe = find_executable("G2E_FFPROBE_BIN", "ffprobe");
     const std::string ffmpeg = find_executable("G2E_FFMPEG_BIN", "ffmpeg");
 
+    if (opt.cancel && opt.cancel->load(std::memory_order_relaxed))
+        throw std::runtime_error("video decode cancelled");
     TempInputDir tmp(data, size);
-    const VideoProbe vp = probe_video(ffprobe, tmp.file_path, opt.timeout_seconds);
+    const VideoProbe vp = probe_video(ffprobe, tmp.file_path, opt.timeout_seconds, opt.cancel);
     const uint32_t max_src_frames = effective_max_source_frames(opt.max_source_frames);
     if (vp.frame_count > max_src_frames)
         throw std::runtime_error("decode_muse_video_bytes: source frame count " + std::to_string(vp.frame_count) +
@@ -1257,7 +1288,7 @@ MuseVideo decode_muse_video_bytes(const uint8_t* data, size_t size, const MuseVi
         throw std::runtime_error("decode_muse_video_bytes: decoded frame buffer too large");
     const size_t expected_bytes = static_cast<size_t>(expected_bytes64);
 
-    const ProcessResult dec = run_process(ffmpeg, args, opt.timeout_seconds, expected_bytes);
+    const ProcessResult dec = run_process(ffmpeg, args, opt.timeout_seconds, expected_bytes, opt.cancel);
     if (dec.exit_code != 0)
         throw std::runtime_error("decode_muse_video_bytes: ffmpeg decode failed (exit " +
                                  std::to_string(dec.exit_code) + "): " + error_snippet(dec.err));
@@ -1279,7 +1310,8 @@ MuseVideo decode_muse_video_bytes(const uint8_t* data, size_t size, const MuseVi
 
     return preprocess_muse_video_frames(frame_ptrs, static_cast<int>(resized_w), static_cast<int>(resized_h),
                                         plan.pair_timestamps, opt.max_tokens, opt.patch_size, opt.merge_size,
-                                        opt.patch_temporal, opt.video_compression_ratio, opt.target_fps);
+                                        opt.patch_temporal, opt.video_compression_ratio, opt.target_fps,
+                                        opt.cancel);
 }
 
 }  // namespace g2e

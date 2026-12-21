@@ -160,6 +160,11 @@ public:
     }
 
     MuseVideo preprocess_video_bytes(const uint8_t* data, size_t size) const override {
+        return preprocess_video_bytes_cancellable(data, size, nullptr);
+    }
+
+    MuseVideo preprocess_video_bytes_cancellable(const uint8_t* data, size_t size,
+                                                 const std::atomic<bool>* cancel) const override {
         if (!muse_vision) throw HttpError(400, "Muse vision encoder is not loaded");
         const auto& vc = muse_vision->config();
         MuseVideoDecodeOptions vopt;
@@ -170,11 +175,18 @@ public:
         vopt.video_compression_ratio = vc.video_compression_ratio;
         vopt.target_fps = double(vc.video_fps);
         vopt.max_frames = vc.video_num_frames;
+        vopt.cancel = cancel;
         return decode_muse_video_bytes(data, size, vopt);
     }
 
     MuseVideo preprocess_video_frames(const std::vector<std::vector<uint8_t>>& rgb_frames, int width,
                                       int height) const override {
+        return preprocess_video_frames_cancellable(rgb_frames, width, height, nullptr);
+    }
+
+    MuseVideo preprocess_video_frames_cancellable(const std::vector<std::vector<uint8_t>>& rgb_frames,
+                                                  int width, int height,
+                                                  const std::atomic<bool>* cancel) const override {
         if (!muse_vision) throw HttpError(400, "Muse vision encoder is not loaded");
         const auto& vc = muse_vision->config();
         std::vector<const uint8_t*> ptrs;
@@ -182,7 +194,7 @@ public:
         for (const auto& f : rgb_frames) ptrs.push_back(f.data());
         return preprocess_muse_video_frames(ptrs, width, height, {}, vc.max_video_frame_tokens,
                                             vc.patch_size, vc.merge_size, vc.patch_temporal,
-                                            vc.video_compression_ratio, double(vc.video_fps));
+                                            vc.video_compression_ratio, double(vc.video_fps), cancel);
     }
 
     int32_t image_token() const override {
@@ -287,6 +299,7 @@ public:
         j["slots"] = {{"total", opt.slots}, {"active", slots_active.load()},
                       {"decoding", slots_decoding.load(std::memory_order_relaxed)},
                       {"prefilling", slots_prefilling.load(std::memory_order_relaxed)},
+                      {"vit_encoding", slots_vit_encoding_.load(std::memory_order_relaxed)},
                       {"queued", queued()},
                       {"kv_used_gib", double(kv_used.load()) / double(1ull << 30)},
                       {"kv_budget_gib", double(kv_budget) / double(1ull << 30)},
@@ -392,8 +405,38 @@ private:
         std::vector<MuseMediaSpanKey> media_spans;
         std::unique_ptr<DeviceBuffer> buf;
     };
+    struct VitWorkSpan {
+        size_t k = 0;
+        uint64_t off = 0;
+        uint64_t bytes = 0;
+        bool is_video = false;
+        uint32_t media_idx = 0;
+        uint32_t group_idx = 0;
+    };
+    struct VitVideoQueue {
+        uint32_t media_idx = 0;
+        std::vector<size_t> wis;
+        size_t pos = 0;
+        bool counted_video = false;
+    };
+    struct VitSlotState {
+        std::vector<VitWorkSpan> work;
+        size_t scan_cursor = 0;
+        std::map<uint32_t, std::vector<size_t>> video_misses;
+        std::vector<VitVideoQueue> vid_queues;
+        size_t vid_cursor = 0;
+        bool queues_built = false;
+        void clear() {
+            work.clear();
+            scan_cursor = 0;
+            video_misses.clear();
+            vid_queues.clear();
+            vid_cursor = 0;
+            queues_built = false;
+        }
+    };
     struct M15Slot {
-        enum Phase : uint8_t { Idle = 0, Prefill = 1, Decode = 2 };
+        enum Phase : uint8_t { Idle = 0, VitEncode = 1, Prefill = 2, Decode = 3 };
         Phase phase = Idle;
         std::shared_ptr<Job> job;
         // Persistent in-HBM resident prefix state (survives across Idle for Live In-HBM reuse).
@@ -411,6 +454,7 @@ private:
         std::vector<MuseMediaSpanKey> req_media;
         std::unique_ptr<DeviceBuffer> media_feats;
         std::vector<MuseEmbedSpan> pending_embed_spans;
+        VitSlotState vit;
         uint32_t prefill_off = 0;
         uint32_t prefill_lcp = 0;
         uint32_t prefill_keep_from = 0;
@@ -424,7 +468,10 @@ private:
     uint64_t swa_ring_bytes_ = 0;
     uint64_t slot_tick_ = 0;
     uint32_t prefill_rr_cursor_ = 0;
+    uint32_t vit_rr_cursor_ = 0;
     uint32_t prefill_chunk_lim_ = 2048u;
+    uint32_t vit_chunk_groups_ = 16u;
+    std::atomic<uint32_t> slots_vit_encoding_{0};
 
     // Multi-Session 2048-Chunk Global KV + SWA/DFlash-2 Host RAM PrefixCache
     struct LruNode {
@@ -1165,231 +1212,295 @@ private:
         }
     }
 
-    bool encode_media_for_job(const std::shared_ptr<Job>& job,
-                              const std::vector<MuseMediaSpanKey>& req_media,
-                              uint32_t lcp,
-                              std::unique_ptr<DeviceBuffer>& out_feats,
-                              std::vector<MuseEmbedSpan>& out_spans) {
-        out_feats.reset();
-        out_spans.clear();
-        if (req_media.empty()) return true;
+    struct RestoreSramGuard {
+        Muse15* m = nullptr;
+        bool armed = false;
+        ~RestoreSramGuard() {
+            if (armed && m) {
+                try { m->direct().restore_sram_cache(); } catch (...) {}
+            }
+        }
+    };
+
+    // Prepare bounded chunked ViT encoding state for slot `s` (fast CPU + DeviceBuffer alloc, non-blocking).
+    // Returns true if work remains (slot should enter VitEncode), false if all spans were skipped via Lazy ViT Skip.
+    bool prepare_vit_for_slot(uint32_t s) {
+        auto& st = m15_slots_[s];
+        st.vit.clear();
+        st.media_feats.reset();
+        st.pending_embed_spans.clear();
+        if (st.req_media.empty()) return false;
         if (!muse_vision)
             throw std::runtime_error("Muse vision encoder is not loaded");
 
         const uint32_t out_hidden = muse_vision->out_hidden();
-        const auto& vc = muse_vision->config();
-        const uint64_t patch_dim = uint64_t(vc.patch_temporal) * 3ull *
-                                   uint64_t(vc.patch_size) * uint64_t(vc.patch_size);
-        const bool has_ms = !job->media_spans.empty();
-        if (has_ms && job->media_spans.size() != req_media.size())
+        const bool has_ms = !st.job->media_spans.empty();
+        if (has_ms && st.job->media_spans.size() != st.req_media.size())
             throw std::runtime_error("Muse vision: media_spans/req_media size mismatch");
 
-        struct WorkSpan {
-            size_t k = 0;
-            uint64_t off = 0;
-            uint64_t bytes = 0;
-            bool is_video = false;
-            uint32_t media_idx = 0;
-            uint32_t group_idx = 0;
-        };
-        std::vector<WorkSpan> work;
-        work.reserve(req_media.size());
+        st.vit.work.reserve(st.req_media.size());
         uint64_t total_bytes = 0;
-        for (size_t k = 0; k < req_media.size(); ++k) {
-            // Lazy ViT Skipping: skip spans fully covered by the reused prefix [0, lcp).
-            if (muse_span_covered_by_prefix(req_media[k], lcp)) continue;
-            WorkSpan w;
+        for (size_t k = 0; k < st.req_media.size(); ++k) {
+            // Lazy ViT Skipping: skip spans fully covered by the reused prefix [0, prefill_lcp).
+            if (muse_span_covered_by_prefix(st.req_media[k], st.prefill_lcp)) continue;
+            VitWorkSpan w;
             w.k = k;
             if (has_ms) {
-                const auto& ms = job->media_spans[k];
+                const auto& ms = st.job->media_spans[k];
                 w.is_video = ms.is_video;
                 w.media_idx = ms.media_idx;
                 w.group_idx = ms.group_idx;
             } else {
-                if (k >= job->images.size())
+                if (k >= st.job->images.size())
                     throw std::runtime_error("Muse vision: image span index out of bounds");
                 w.is_video = false;
                 w.media_idx = uint32_t(k);
                 w.group_idx = 0;
             }
-            w.bytes = uint64_t(req_media[k].tok_len) * uint64_t(out_hidden) * 2ull;
+            w.bytes = uint64_t(st.req_media[k].tok_len) * uint64_t(out_hidden) * 2ull;
             if (w.bytes > std::numeric_limits<uint64_t>::max() - total_bytes)
                 throw std::runtime_error("Muse vision: feature buffer size overflow");
             w.off = total_bytes;
             total_bytes += w.bytes;
-            work.push_back(w);
+            st.vit.work.push_back(w);
         }
-        if (work.empty()) return true;
-        if (is_cancelled(job)) return false;
+        if (st.vit.work.empty()) return false;
 
-        out_feats = std::make_unique<DeviceBuffer>(*dev, total_bytes);
-        out_spans.reserve(work.size());
-        for (const auto& w : work) {
-            out_spans.push_back(MuseEmbedSpan{
-                out_feats.get(), w.off, req_media[w.k].tok_start, req_media[w.k].tok_len});
+        st.media_feats = std::make_unique<DeviceBuffer>(*dev, total_bytes);
+        st.pending_embed_spans.reserve(st.vit.work.size());
+        for (const auto& w : st.vit.work) {
+            st.pending_embed_spans.push_back(MuseEmbedSpan{
+                st.media_feats.get(), w.off, st.req_media[w.k].tok_start, st.req_media[w.k].tok_len});
         }
-
-        bool ran_vit_graph = false;
-        std::map<uint32_t, std::vector<size_t>> video_miss_work;
-        for (size_t wi = 0; wi < work.size(); ++wi) {
-            if (is_cancelled(job)) {
-                if (ran_vit_graph && m15) m15->direct().restore_sram_cache();
-                publish_vf_stats();
-                return false;
-            }
-            const auto& w = work[wi];
-            const auto& span = req_media[w.k];
-            MuseVisionFeatKey fk;
-            fk.sha256 = span.sha256;
-            fk.tokens = span.tok_len;
-            fk.hidden = out_hidden;
-            const std::vector<uint8_t>* cached = muse_vf_cache_.lookup(fk);
-            if (cached && cached->size() == w.bytes) {
-                upload_vf_to_device(cached->data(), *out_feats, w.off, w.bytes);
-            } else if (!w.is_video) {
-                if (is_cancelled(job)) {
-                    if (ran_vit_graph && m15) m15->direct().restore_sram_cache();
-                    publish_vf_stats();
-                    return false;
-                }
-                if (w.media_idx >= job->images.size())
-                    throw std::runtime_error("Muse vision: image media index out of bounds");
-                const auto& im = job->images[w.media_idx];
-                muse_vision->encode(im, *out_feats, w.off);
-                ran_vit_graph = true;
-                muse_vision_encodes_.fetch_add(1, std::memory_order_relaxed);
-                if (muse_vf_cache_.enabled() && w.bytes <= muse_vf_cache_.budget_bytes()) {
-                    std::vector<uint8_t> blob;
-                    download_vf_from_device(*out_feats, w.off, w.bytes, blob);
-                    muse_vf_cache_.insert(fk, std::move(blob));
-                }
-            } else {
-                video_miss_work[w.media_idx].push_back(wi);
-            }
-        }
-
-        for (auto& [vid_idx, wis] : video_miss_work) {
-            if (is_cancelled(job)) {
-                if (ran_vit_graph && m15) m15->direct().restore_sram_cache();
-                publish_vf_stats();
-                return false;
-            }
-            if (wis.empty()) continue;
-            if (vid_idx >= job->videos.size() || !job->videos[vid_idx])
-                throw std::runtime_error("Muse vision: video media index out of bounds");
-            const auto& vid = *job->videos[vid_idx];
-            const uint64_t NP = uint64_t(vid.grid_h) * uint64_t(vid.grid_w);
-            const uint64_t group_floats = NP * patch_dim;
-            const uint64_t expect_floats = uint64_t(vid.grid_t) * group_floats;
-            if (patch_dim == 0 || vid.patches.size() != expect_floats)
-                throw std::runtime_error("Muse vision: video patch tensor mismatch");
-            const uint32_t M = uint32_t(wis.size());
-            std::vector<float> batch(size_t(uint64_t(M) * group_floats));
-            for (uint32_t j = 0; j < M; ++j) {
-                const auto& w = work[wis[j]];
-                if (w.group_idx >= vid.grid_t)
-                    throw std::runtime_error("Muse vision: video group index out of bounds");
-                std::memcpy(batch.data() + size_t(j) * group_floats,
-                            vid.patches.data() + size_t(w.group_idx) * group_floats,
-                            size_t(group_floats * sizeof(float)));
-            }
-            const uint64_t bytes_per_group =
-                uint64_t(vid.tokens_per_group) * uint64_t(out_hidden) * 2ull;
-            bool contiguous = true;
-            uint64_t expect_off = work[wis[0]].off;
-            for (uint32_t j = 0; j < M; ++j) {
-                const auto& w = work[wis[j]];
-                if (w.off != expect_off || w.bytes != bytes_per_group) {
-                    contiguous = false;
-                    break;
-                }
-                expect_off += bytes_per_group;
-            }
-            if (contiguous) {
-                muse_vision->encode_patches(batch.data(), M, vid.grid_h, vid.grid_w,
-                                            true, *out_feats, work[wis[0]].off);
-            } else {
-                DeviceBuffer tmp(*dev, uint64_t(M) * bytes_per_group);
-                muse_vision->encode_patches(batch.data(), M, vid.grid_h, vid.grid_w,
-                                            true, tmp, 0);
-                for (uint32_t j = 0; j < M; ++j) {
-                    const auto& w = work[wis[j]];
-                    stream->copy(tmp, uint64_t(j) * bytes_per_group, *out_feats, w.off, bytes_per_group);
-                }
-                stream->synchronize();
-            }
-            ran_vit_graph = true;
-            muse_vision_encodes_.fetch_add(1, std::memory_order_relaxed);
-            muse_video_encodes_.fetch_add(1, std::memory_order_relaxed);
-            muse_video_groups_encoded_.fetch_add(M, std::memory_order_relaxed);
-
-            if (muse_vf_cache_.enabled()) {
-                std::vector<uint32_t> keep;
-                keep.reserve(M);
-                for (uint32_t j = 0; j < M; ++j) {
-                    const auto& w = work[wis[j]];
-                    if (w.bytes <= muse_vf_cache_.budget_bytes()) keep.push_back(j);
-                }
-                if (!keep.empty()) {
-                    const bool keep_contig = [&]() {
-                        uint64_t expect = work[wis[keep[0]]].off;
-                        for (uint32_t j : keep) {
-                            const auto& w = work[wis[j]];
-                            if (w.off != expect || w.bytes != bytes_per_group) return false;
-                            expect += w.bytes;
-                        }
-                        return true;
-                    }();
-                    uint64_t total = 0;
-                    if (keep_contig) total = uint64_t(keep.size()) * bytes_per_group;
-                    else
-                        for (uint32_t j : keep) total += work[wis[j]].bytes;
-                    if (!muse_vf_batch_ || muse_vf_batch_->size() < total) {
-                        muse_vf_batch_ = std::make_unique<HostBuffer>(*dev, total);
-                    }
-                    if (keep_contig) {
-                        stream->download(*out_feats, work[wis[keep[0]]].off, *muse_vf_batch_, 0, total);
-                        stream->synchronize();
-                        const uint8_t* base = muse_vf_batch_->as<uint8_t>();
-                        for (size_t q = 0; q < keep.size(); ++q) {
-                            const auto& w = work[wis[keep[q]]];
-                            MuseVisionFeatKey fk;
-                            fk.sha256 = req_media[w.k].sha256;
-                            fk.tokens = req_media[w.k].tok_len;
-                            fk.hidden = out_hidden;
-                            const uint64_t off = uint64_t(q) * bytes_per_group;
-                            std::vector<uint8_t> blob(base + size_t(off), base + size_t(off + bytes_per_group));
-                            muse_vf_cache_.insert(fk, std::move(blob));
-                        }
-                    } else {
-                        uint64_t off = 0;
-                        for (uint32_t j : keep) {
-                            const auto& w = work[wis[j]];
-                            stream->download(*out_feats, w.off, *muse_vf_batch_, off, w.bytes);
-                            off += w.bytes;
-                        }
-                        stream->synchronize();
-                        const uint8_t* base = muse_vf_batch_->as<uint8_t>();
-                        off = 0;
-                        for (uint32_t j : keep) {
-                            const auto& w = work[wis[j]];
-                            MuseVisionFeatKey fk;
-                            fk.sha256 = req_media[w.k].sha256;
-                            fk.tokens = req_media[w.k].tok_len;
-                            fk.hidden = out_hidden;
-                            std::vector<uint8_t> blob(base + size_t(off), base + size_t(off + w.bytes));
-                            off += w.bytes;
-                            muse_vf_cache_.insert(fk, std::move(blob));
-                        }
-                    }
-                }
-            }
-        }
-        // Synapse graph execution in MuseVision uses Gaudi2 SRAM as scratchpad and overwrites
-        // Muse15Direct's cached 52L BF16 gu.s_int block (~3.96 MiB). Restore it via ~0.2ms PDMA.
-        if (ran_vit_graph && m15) m15->direct().restore_sram_cache();
-        publish_vf_stats();
         return true;
+    }
+
+    // Execute ONE bounded ViT encoding chunk for slot `s` so sibling decoding slots interleave smoothly!
+    // CRITICAL INVARIANT: restores Muse15Direct's SRAM gu.s_int cache after EVERY ViT Synapse chunk!
+    // Returns true if this step executed a Synapse ViT graph on device.
+    bool step_vit_slot(uint32_t s, uint32_t max_groups_per_step, bool yield_per_chunk) {
+        auto& st = m15_slots_[s];
+        if (st.phase != M15Slot::VitEncode) return false;
+        if (is_cancelled(st.job)) {
+            st.r.finish = "abort";
+            finish_slot(s);
+            return false;
+        }
+        bool ran_vit_graph = false;
+        try {
+            RestoreSramGuard sram_guard{m15.get(), false};
+            const uint32_t out_hidden = muse_vision->out_hidden();
+            const auto& vc = muse_vision->config();
+            const uint64_t patch_dim = uint64_t(vc.patch_temporal) * 3ull *
+                                       uint64_t(vc.patch_size) * uint64_t(vc.patch_size);
+
+            // Stage A: scan spans for Vision Feature LRU hits, encode individual images, queue video misses.
+            uint32_t vf_uploads_this_step = 0;
+            while (st.vit.scan_cursor < st.vit.work.size()) {
+                if (is_cancelled(st.job)) {
+                    publish_vf_stats();
+                    st.r.finish = "abort";
+                    finish_slot(s);
+                    return ran_vit_graph;
+                }
+                const size_t wi = st.vit.scan_cursor++;
+                const auto& w = st.vit.work[wi];
+                const auto& span = st.req_media[w.k];
+                MuseVisionFeatKey fk;
+                fk.sha256 = span.sha256;
+                fk.tokens = span.tok_len;
+                fk.hidden = out_hidden;
+                const std::vector<uint8_t>* cached = muse_vf_cache_.lookup(fk);
+                if (cached && cached->size() == w.bytes) {
+                    upload_vf_to_device(cached->data(), *st.media_feats, w.off, w.bytes);
+                    ++vf_uploads_this_step;
+                    if (yield_per_chunk && vf_uploads_this_step >= 64u) {
+                        publish_vf_stats();
+                        return ran_vit_graph;
+                    }
+                } else if (!w.is_video) {
+                    if (w.media_idx >= st.job->images.size())
+                        throw std::runtime_error("Muse vision: image media index out of bounds");
+                    const auto& im = st.job->images[w.media_idx];
+                    sram_guard.armed = true;
+                    muse_vision->encode(im, *st.media_feats, w.off);
+                    ran_vit_graph = true;
+                    muse_vision_encodes_.fetch_add(1, std::memory_order_relaxed);
+                    if (muse_vf_cache_.enabled() && w.bytes <= muse_vf_cache_.budget_bytes()) {
+                        std::vector<uint8_t> blob;
+                        download_vf_from_device(*st.media_feats, w.off, w.bytes, blob);
+                        muse_vf_cache_.insert(fk, std::move(blob));
+                    }
+                    publish_vf_stats();
+                    if (yield_per_chunk) {
+                        // RestoreSramGuard restores SRAM cache on return so sibling decoders run safely.
+                        return true;
+                    }
+                } else {
+                    st.vit.video_misses[w.media_idx].push_back(wi);
+                }
+            }
+
+            if (!st.vit.queues_built) {
+                st.vit.vid_queues.reserve(st.vit.video_misses.size());
+                for (auto& [midx, wis] : st.vit.video_misses) {
+                    if (!wis.empty()) st.vit.vid_queues.push_back(VitVideoQueue{midx, std::move(wis), 0u, false});
+                }
+                st.vit.video_misses.clear();
+                st.vit.vid_cursor = 0;
+                st.vit.queues_built = true;
+            }
+
+            // Stage B: encode ONE bounded chunk of video groups (even group count preserves max_B=2 parity!).
+            while (st.vit.vid_cursor < st.vit.vid_queues.size()) {
+                if (is_cancelled(st.job)) {
+                    publish_vf_stats();
+                    st.r.finish = "abort";
+                    finish_slot(s);
+                    return ran_vit_graph;
+                }
+                auto& vq = st.vit.vid_queues[st.vit.vid_cursor];
+                if (vq.pos >= vq.wis.size()) {
+                    ++st.vit.vid_cursor;
+                    continue;
+                }
+                if (vq.media_idx >= st.job->videos.size() || !st.job->videos[vq.media_idx])
+                    throw std::runtime_error("Muse vision: video media index out of bounds");
+                const auto& vid = *st.job->videos[vq.media_idx];
+                const uint64_t NP = uint64_t(vid.grid_h) * uint64_t(vid.grid_w);
+                const uint64_t group_floats = NP * patch_dim;
+                const uint64_t expect_floats = uint64_t(vid.grid_t) * group_floats;
+                if (patch_dim == 0 || vid.patches.size() != expect_floats)
+                    throw std::runtime_error("Muse vision: video patch tensor mismatch");
+
+                const uint32_t rem = uint32_t(vq.wis.size() - vq.pos);
+                uint32_t M = std::min<uint32_t>(rem, std::max<uint32_t>(2u, max_groups_per_step));
+                if (M < rem && M > 1u && (M & 1u) != 0u) --M;
+
+                std::vector<float> batch(size_t(uint64_t(M) * group_floats));
+                for (uint32_t j = 0; j < M; ++j) {
+                    const auto& w = st.vit.work[vq.wis[vq.pos + j]];
+                    if (w.group_idx >= vid.grid_t)
+                        throw std::runtime_error("Muse vision: video group index out of bounds");
+                    std::memcpy(batch.data() + size_t(j) * group_floats,
+                                vid.patches.data() + size_t(w.group_idx) * group_floats,
+                                size_t(group_floats * sizeof(float)));
+                }
+                const uint64_t bytes_per_group =
+                    uint64_t(vid.tokens_per_group) * uint64_t(out_hidden) * 2ull;
+                bool contiguous = true;
+                uint64_t expect_off = st.vit.work[vq.wis[vq.pos]].off;
+                for (uint32_t j = 0; j < M; ++j) {
+                    const auto& w = st.vit.work[vq.wis[vq.pos + j]];
+                    if (w.off != expect_off || w.bytes != bytes_per_group) {
+                        contiguous = false;
+                        break;
+                    }
+                    expect_off += bytes_per_group;
+                }
+                sram_guard.armed = true;
+                if (contiguous) {
+                    muse_vision->encode_patches(batch.data(), M, vid.grid_h, vid.grid_w,
+                                                true, *st.media_feats, st.vit.work[vq.wis[vq.pos]].off);
+                } else {
+                    DeviceBuffer tmp(*dev, uint64_t(M) * bytes_per_group);
+                    muse_vision->encode_patches(batch.data(), M, vid.grid_h, vid.grid_w,
+                                                true, tmp, 0);
+                    for (uint32_t j = 0; j < M; ++j) {
+                        const auto& w = st.vit.work[vq.wis[vq.pos + j]];
+                        stream->copy(tmp, uint64_t(j) * bytes_per_group, *st.media_feats, w.off, bytes_per_group);
+                    }
+                    stream->synchronize();
+                }
+                ran_vit_graph = true;
+                if (!vq.counted_video) {
+                    muse_vision_encodes_.fetch_add(1, std::memory_order_relaxed);
+                    muse_video_encodes_.fetch_add(1, std::memory_order_relaxed);
+                    vq.counted_video = true;
+                }
+                muse_video_groups_encoded_.fetch_add(M, std::memory_order_relaxed);
+
+                if (muse_vf_cache_.enabled()) {
+                    std::vector<uint32_t> keep;
+                    keep.reserve(M);
+                    for (uint32_t j = 0; j < M; ++j) {
+                        const auto& w = st.vit.work[vq.wis[vq.pos + j]];
+                        if (w.bytes <= muse_vf_cache_.budget_bytes()) keep.push_back(j);
+                    }
+                    if (!keep.empty()) {
+                        const bool keep_contig = [&]() {
+                            uint64_t expect = st.vit.work[vq.wis[vq.pos + keep[0]]].off;
+                            for (uint32_t j : keep) {
+                                const auto& w = st.vit.work[vq.wis[vq.pos + j]];
+                                if (w.off != expect || w.bytes != bytes_per_group) return false;
+                                expect += w.bytes;
+                            }
+                            return true;
+                        }();
+                        uint64_t total = 0;
+                        if (keep_contig) total = uint64_t(keep.size()) * bytes_per_group;
+                        else
+                            for (uint32_t j : keep) total += st.vit.work[vq.wis[vq.pos + j]].bytes;
+                        if (!muse_vf_batch_ || muse_vf_batch_->size() < total) {
+                            muse_vf_batch_ = std::make_unique<HostBuffer>(*dev, total);
+                        }
+                        if (keep_contig) {
+                            stream->download(*st.media_feats, st.vit.work[vq.wis[vq.pos + keep[0]]].off,
+                                             *muse_vf_batch_, 0, total);
+                            stream->synchronize();
+                            const uint8_t* base = muse_vf_batch_->as<uint8_t>();
+                            for (size_t q = 0; q < keep.size(); ++q) {
+                                const auto& w = st.vit.work[vq.wis[vq.pos + keep[q]]];
+                                MuseVisionFeatKey fk;
+                                fk.sha256 = st.req_media[w.k].sha256;
+                                fk.tokens = st.req_media[w.k].tok_len;
+                                fk.hidden = out_hidden;
+                                const uint64_t off = uint64_t(q) * bytes_per_group;
+                                std::vector<uint8_t> blob(base + size_t(off), base + size_t(off + bytes_per_group));
+                                muse_vf_cache_.insert(fk, std::move(blob));
+                            }
+                        } else {
+                            uint64_t off = 0;
+                            for (uint32_t j : keep) {
+                                const auto& w = st.vit.work[vq.wis[vq.pos + j]];
+                                stream->download(*st.media_feats, w.off, *muse_vf_batch_, off, w.bytes);
+                                off += w.bytes;
+                            }
+                            stream->synchronize();
+                            const uint8_t* base = muse_vf_batch_->as<uint8_t>();
+                            off = 0;
+                            for (uint32_t j : keep) {
+                                const auto& w = st.vit.work[vq.wis[vq.pos + j]];
+                                MuseVisionFeatKey fk;
+                                fk.sha256 = st.req_media[w.k].sha256;
+                                fk.tokens = st.req_media[w.k].tok_len;
+                                fk.hidden = out_hidden;
+                                std::vector<uint8_t> blob(base + size_t(off), base + size_t(off + w.bytes));
+                                off += w.bytes;
+                                muse_vf_cache_.insert(fk, std::move(blob));
+                            }
+                        }
+                    }
+                }
+                vq.pos += M;
+                if (vq.pos >= vq.wis.size()) ++st.vit.vid_cursor;
+                publish_vf_stats();
+                // Always yield after a video ViT chunk so scheduler can check cancellations, admit
+                // waiting jobs, and advance active decoding slots after RestoreSramGuard runs!
+                if (st.vit.vid_cursor < st.vit.vid_queues.size()) return true;
+            }
+
+            // All ViT work finished! Restore SRAM cache before transitioning to Prefill.
+            publish_vf_stats();
+            st.vit.clear();
+            st.phase = M15Slot::Prefill;
+            return ran_vit_graph;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[g2e] muse15 slot %u ViT encode error: %s\n", s, e.what());
+            publish_vf_stats();
+            finish_slot(s, e.what());
+            return ran_vit_graph;
+        }
     }
 
     void load_m15() {
@@ -1400,6 +1511,11 @@ private:
         if (const char* pce = std::getenv("G2E_M15_PREFILL_CHUNK"); pce && *pce) {
             const uint32_t v = uint32_t(std::atoi(pce));
             if (v == 512u || v == 1024u || v == 2048u) prefill_chunk_lim_ = v;
+        }
+        vit_chunk_groups_ = 16u;
+        if (const char* vce = std::getenv("G2E_M15_VIT_CHUNK_GROUPS"); vce && *vce) {
+            const int v = std::atoi(vce);
+            if (v >= 2) vit_chunk_groups_ = uint32_t((v / 2) * 2);
         }
         tok = std::make_unique<Tokenizer>(opt.model_dir + "/tokenizer.json");
         tpl = std::make_unique<ChatTemplate>(read_file(opt.model_dir + "/chat_template.jinja"));
@@ -1772,7 +1888,7 @@ private:
     void finish_slot(uint32_t s, const std::string& err = {}) {
         using clk = std::chrono::steady_clock;
         auto& st = m15_slots_[s];
-        const bool was_prefill = (st.phase == M15Slot::Prefill);
+        const bool was_pre_decode = (st.phase == M15Slot::Prefill || st.phase == M15Slot::VitEncode);
         const bool was_decode = (st.phase == M15Slot::Decode);
         if (was_decode && err.empty()) {
             st.r.decode_ms = std::chrono::duration<double, std::milli>(clk::now() - st.t1).count();
@@ -1781,7 +1897,7 @@ private:
                 host_pc_save(s, st.resident_tokens, pos, st.resident_ring_hi, st.resident_media);
             }
         }
-        if (!err.empty() || was_prefill) {
+        if (!err.empty() || was_pre_decode) {
             if (m15) {
                 m15->select_slot(s);
                 m15->reset();
@@ -1791,6 +1907,7 @@ private:
             if (df2) df2->reset_slot(s);
             clear_slot_resident(s);
         }
+        st.vit.clear();
         st.media_feats.reset();
         st.pending_embed_spans.clear();
         st.req_media.clear();
@@ -1869,7 +1986,7 @@ private:
             const uint32_t sw = m15->config().sliding_window;
             const bool vc_on = (use_spec && df2 && df2->vc_enabled());
 
-            reserve_kv(s, T + sp.max_tokens + 64u);
+            reserve_kv(s, T + std::min<uint32_t>(sp.max_tokens, 2048u) + 64u);
             m15->select_slot(s);
             if (df2) df2->select_slot(s);
 
@@ -1944,10 +2061,10 @@ private:
                 finish_slot(s);
                 return;
             }
-            if (!encode_media_for_job(st.job, st.req_media, lcp, st.media_feats, st.pending_embed_spans)) {
-                st.r.finish = "abort";
-                finish_slot(s);
-                return;
+            if (prepare_vit_for_slot(s)) {
+                st.phase = M15Slot::VitEncode;
+            } else {
+                st.phase = M15Slot::Prefill;
             }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[g2e] muse15 slot %u admission error: %s\n", s, e.what());
@@ -1996,7 +2113,8 @@ private:
                 }
                 const uint32_t next_4k = ((off / 4096u) + 1u) * 4096u;
                 if (off < next_4k && off + n > next_4k) n = next_4k - off;
-                const uint32_t need_cap = std::max<uint32_t>(T + sp.max_tokens + 64u, off + round_tb(n));
+                const uint32_t need_cap =
+                    std::max<uint32_t>(T + std::min<uint32_t>(sp.max_tokens, 2048u) + 64u, off + round_tb(n));
                 if (need_cap > m15->slot_capacity(s)) {
                     m15->set_slot_position(s, off);
                     reserve_kv(s, need_cap);
@@ -2037,7 +2155,8 @@ private:
 
             // Final 1-token prefill step (produces first generated token + transitions slot to Decode).
             const uint32_t last_pos = head_n;
-            const uint32_t need_cap = std::max<uint32_t>(T + sp.max_tokens + 64u, last_pos + 1u);
+            const uint32_t need_cap =
+                std::max<uint32_t>(T + std::min<uint32_t>(sp.max_tokens, 2048u) + 64u, last_pos + 1u);
             if (need_cap > m15->slot_capacity(s)) {
                 m15->set_slot_position(s, last_pos);
                 reserve_kv(s, need_cap);
@@ -2645,13 +2764,15 @@ private:
                 admit_job(uint32_t(s), std::move(job), std::move(req_media), lm);
             }
 
-            uint32_t n_act = 0, n_pf = 0, n_dec = 0;
+            uint32_t n_act = 0, n_vit = 0, n_pf = 0, n_dec = 0;
             for (const auto& st : m15_slots_) {
-                if (st.phase == M15Slot::Prefill) { ++n_act; ++n_pf; }
+                if (st.phase == M15Slot::VitEncode) { ++n_act; ++n_vit; }
+                else if (st.phase == M15Slot::Prefill) { ++n_act; ++n_pf; }
                 else if (st.phase == M15Slot::Decode) { ++n_act; ++n_dec; }
             }
             slots_active.store(n_act, std::memory_order_relaxed);
-            slots_prefilling.store(n_pf, std::memory_order_relaxed);
+            slots_vit_encoding_.store(n_vit, std::memory_order_relaxed);
+            slots_prefilling.store(n_pf + n_vit, std::memory_order_relaxed);
             slots_decoding.store(n_dec, std::memory_order_relaxed);
 
             if (n_act == 0) {
@@ -2663,12 +2784,29 @@ private:
                 continue;
             }
 
-            // 2. Step prefilling slots (uniform prefill_chunk_lim_ guarantees 100% deterministic parity;
-            //    yield after 1 chunk whenever decoders or sibling prefills exist so slots interleave smoothly!).
-            if (n_pf > 0) {
-                const bool yield_chunk = (n_dec > 0 || n_pf > 1);
+            // 2a. Step ONE bounded ViT encoding chunk (restoring SRAM gu.s_int cache right after EVERY chunk!)
+            //     so active decoding slots interleave between chunks instead of freezing for 8-10s!
+            bool ran_vit_chunk = false;
+            if (n_vit > 0) {
                 const uint32_t n_slots = uint32_t(m15_slots_.size());
-                if (n_dec == 0 && n_pf == 1) {
+                const uint32_t chunk_groups =
+                    (n_dec > 0) ? vit_chunk_groups_ : std::max<uint32_t>(vit_chunk_groups_, 32u);
+                for (uint32_t i = 0; i < n_slots; ++i) {
+                    const uint32_t s = (vit_rr_cursor_ + i) % n_slots;
+                    if (m15_slots_[s].phase == M15Slot::VitEncode) {
+                        vit_rr_cursor_ = (s + 1u) % n_slots;
+                        ran_vit_chunk = step_vit_slot(s, chunk_groups, n_dec > 0);
+                        break;
+                    }
+                }
+            }
+
+            // 2b. Step prefilling slots (skip on this tick if a heavy ViT chunk just ran while decoders wait,
+            //     so decoding slots immediately advance between ViT chunks with bounded ITL!).
+            if (n_pf > 0 && !(ran_vit_chunk && n_dec > 0)) {
+                const bool yield_chunk = (n_dec > 0 || n_pf > 1 || n_vit > 0);
+                const uint32_t n_slots = uint32_t(m15_slots_.size());
+                if (n_dec == 0 && n_pf == 1 && n_vit == 0) {
                     for (uint32_t s = 0; s < n_slots; ++s) {
                         if (m15_slots_[s].phase == M15Slot::Prefill) {
                             step_prefill_slot(s, false);
@@ -2716,6 +2854,7 @@ private:
                 finish_slot(s, "server shutting down");
             }
         }
+        slots_vit_encoding_.store(0, std::memory_order_relaxed);
         slots_prefilling.store(0, std::memory_order_relaxed);
         slots_decoding.store(0, std::memory_order_relaxed);
         slots_active.store(0, std::memory_order_relaxed);
