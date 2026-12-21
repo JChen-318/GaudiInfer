@@ -30,8 +30,12 @@ void main(tensor pr_in, tensor sel_pos, tensor scr,
 
     const int64 lanes = (int64)read_lane_id_4b_b();
     const uint64 ulanes = (uint64)lanes;
+    if (end_blk > 8192) end_blk = 8192;
     const int v_beg = start_blk >> 6;
-    const int v_end = (end_blk + 63) >> 6;
+    int v_end = (end_blk + 63) >> 6;
+    if (v_beg < 0) return;
+    if (v_beg >= 128 || v_beg >= v_end) return;
+    if (v_end > 128) v_end = 128;
     const int n_pick = dist / blk_sz;
     const float64 neg_one = (float64)(-1.0f);
     const float64 neg_two = (float64)(-2.0f);

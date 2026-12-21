@@ -67,7 +67,7 @@ void main(tensor scores, tensor pos0_d, tensor m_in, tensor l_in,
     const int M      = get_dim_size(scores, 1);
     const int T      = M >> 4;
     const int n128   = S_tile >> 7;
-    const int n256   = S_tile >> 8;
+    const int n256   = (S_tile + 255) >> 8;
     const int pos0 = (pos0_override >= 0) ? pos0_override
                    : (s_i32_ld_g((__global__ int*)gen_addr((int5){0, 0, 0, 0, 0}, pos0_d)) +
                       (pos0_override == -1 ? 0 : (-pos0_override - 2)));
@@ -198,7 +198,6 @@ void main(tensor scores, tensor pos0_d, tensor m_in, tensor l_in,
                     for (int g = (GBEG); g < (GEND); ++g) { \
                         const int col0 = g << 7; \
                         const int pa = k_base + col0; \
-                        _Pragma("loop_unroll(4)") \
                         for (int r = 0; r < 4; ++r) { \
                             float64_pair_t v = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col0, m + r, kvh, 0, 0}, scores, SW_L0CS)); \
                             v.v1 = m15_sf8_mask(v.v1, neg_inf, ev_off + pa, q_pos, window, cap, (IS_RING), end_p, base_p, ep_m, mask_c); \
@@ -281,8 +280,8 @@ void main(tensor scores, tensor pos0_d, tensor m_in, tensor l_in,
                 const bfloat128 mb3 = v_convert_f32_to_bf16_all_b((float64_pair_t){mt3, mt3});
                 int p1_beg = g1_beg >> 1;
                 int p1_end = (g1_end + 1) >> 1;
-                int p2_beg = g2_beg >> 1;
-                int p2_end = (g2_end + 1) >> 1;
+                int p2_beg = (g2_beg < g2_end) ? (g2_beg >> 1) : n256;
+                int p2_end = (g2_beg < g2_end) ? ((g2_end + 1) >> 1) : n256;
                 if (g2_beg < g2_end && g1_end == g2_beg) {
                     p1_end = p2_end;
                     p2_beg = p2_end;
@@ -492,7 +491,8 @@ void main(tensor scores, tensor pos0_d, tensor m_in, tensor l_in,
             const bfloat128 mt_b = v_convert_f32_to_bf16_all_b(mtp);
 
             // Pass 2: Branchless 4-pair-unrolled 5-op direct BF16 -> FP8 E4M3 probabilities + sum!
-            bfloat128 bacc0 = zero_b, bacc1 = zero_b, bacc2 = zero_b, bacc3 = zero_b;
+            // Keep accumulation order bit-identical to the 4-row path (single sequential bacc0 += bp.v1 + bp.v2).
+            bfloat128 bacc0 = zero_b;
             if (active_mask != 0u) {
                 const int p_beg = g_beg >> 1;
                 const int p_end = (g_end + 1) >> 1;
@@ -530,9 +530,9 @@ void main(tensor scores, tensor pos0_d, tensor m_in, tensor l_in,
                     const bfloat128_pair_t bp2 = v_convert_f8_to_bf16_all_b(pf2);
                     const bfloat128_pair_t bp3 = v_convert_f8_to_bf16_all_b(pf3);
                     bacc0 += bp0.v1 + bp0.v2;
-                    bacc1 += bp1.v1 + bp1.v2;
-                    bacc2 += bp2.v1 + bp2.v2;
-                    bacc3 += bp3.v1 + bp3.v2;
+                    bacc0 += bp1.v1 + bp1.v2;
+                    bacc0 += bp2.v1 + bp2.v2;
+                    bacc0 += bp3.v1 + bp3.v2;
                 }
                 for (; p < p_end; ++p) {
                     const int g0 = p << 1;
@@ -544,17 +544,15 @@ void main(tensor scores, tensor pos0_d, tensor m_in, tensor l_in,
                     const minifloat256 pf = *(const minifloat256*)&pu;
                     v_f8_st_tnsr((int5){p << 8, m, kvh, 0, 0}, probs_f8, pf);
                     const bfloat128_pair_t bp = v_convert_f8_to_bf16_all_b(pf);
-                    bacc0 += bp.v1;
-                    bacc1 += bp.v2;
+                    bacc0 += bp.v1 + bp.v2;
                 }
                 for (int pz = 0; pz < p_beg; ++pz) v_f8_st_tnsr((int5){pz << 8, m, kvh, 0, 0}, probs_f8, zero_f8);
                 for (int pz = p_end; pz < n256; ++pz) v_f8_st_tnsr((int5){pz << 8, m, kvh, 0, 0}, probs_f8, zero_f8);
             } else {
                 for (int pz = 0; pz < n256; ++pz) v_f8_st_tnsr((int5){pz << 8, m, kvh, 0, 0}, probs_f8, zero_f8);
             }
-            const float64_pair_t f0 = v_convert_bf16_to_f32_all_b(bacc0 + bacc1);
-            const float64_pair_t f1 = v_convert_bf16_to_f32_all_b(bacc2 + bacc3);
-            const float64 l_tile = m5_r_sum64((f0.v1 + f0.v2) + (f1.v1 + f1.v2));
+            const float64_pair_t f0 = v_convert_bf16_to_f32_all_b(bacc0);
+            const float64 l_tile = m5_r_sum64(f0.v1 + f0.v2);
             int5 mlc = {0, m, kvh, 0, 0};
             float64 m_old = neg_inf, l_old = (float64)0.0f;
             if (tile_idx > 0) {

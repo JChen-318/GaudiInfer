@@ -96,7 +96,20 @@ struct DeviceState {
         setenv("ENABLE_PERSISTENT_OUTPUT_REUSE", "false", 1);
         check(synInitialize(), "synInitialize");
         try {
-            check(synDeviceAcquireByDeviceType(&id, synDeviceGaudi2), "synDeviceAcquireByDeviceType(Gaudi2)");
+            const char* pci = std::getenv("G2E_DEVICE_PCI");
+            const char* mod = std::getenv("G2E_DEVICE_MODULE_ID");
+            if (pci && *pci) {
+                check(synDeviceAcquire(&id, pci), "synDeviceAcquire(G2E_DEVICE_PCI)");
+            } else if (mod && *mod) {
+                char* endp = nullptr;
+                const unsigned long mid = std::strtoul(mod, &endp, 10);
+                if (!endp || *endp != '\0')
+                    throw std::invalid_argument(std::string("g2e: invalid G2E_DEVICE_MODULE_ID: ") + mod);
+                check(synDeviceAcquireByModuleId(&id, static_cast<synModuleId>(mid)),
+                      "synDeviceAcquireByModuleId(G2E_DEVICE_MODULE_ID)");
+            } else {
+                check(synDeviceAcquireByDeviceType(&id, synDeviceGaudi2), "synDeviceAcquireByDeviceType(Gaudi2)");
+            }
         } catch (...) {
             cleanup(synDestroy(), "synDestroy");
             throw;

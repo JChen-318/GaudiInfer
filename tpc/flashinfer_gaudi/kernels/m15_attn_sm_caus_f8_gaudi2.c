@@ -43,7 +43,7 @@ void main(tensor scores, tensor pos0_d, tensor m_in, tensor l_in,
     const int5 end   = start + get_index_space_size();
     const int S_tile = get_dim_size(scores, 0);
     const int n128   = S_tile >> 7;
-    const int n256   = S_tile >> 8;
+    const int n256   = (S_tile + 255) >> 8;
     const int pos0 = (pos0_override >= 0) ? pos0_override
                    : (s_i32_ld_g((__global__ int*)gen_addr((int5){0, 0, 0, 0, 0}, pos0_d)) +
                       (pos0_override == -1 ? 0 : (-pos0_override - 2)));

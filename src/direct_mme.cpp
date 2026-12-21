@@ -389,6 +389,7 @@ struct DirectRuntime::Impl {
     bool mon_rearm_only = true;
 
     std::map<std::string, uint64_t> isa_cache;
+    std::vector<scal_buffer_handle_t> isa_bufs;
     synStreamHandle patch_stream = nullptr;
     void* patch_stage = nullptr;
     size_t patch_stage_cap = 0;
@@ -401,6 +402,12 @@ struct DirectRuntime::Impl {
         if (patch_stream) synStreamDestroy(patch_stream);
         if (patch_stage) synHostFree(dev_id, patch_stage, 0);
         if (pdma_buf) scal_free_buffer(pdma_buf);
+        for (scal_buffer_handle_t b : isa_bufs) {
+            if (b) scal_free_buffer(b);
+        }
+        isa_bufs.clear();
+        if (cmd_buf) scal_free_buffer(cmd_buf);
+        cmd_buf = nullptr;
     }
 
     void ensure_pdma_buf(size_t bytes) {
@@ -850,6 +857,7 @@ const DirectRuntime::Options& DirectRuntime::options() const { return impl_->opt
 uint64_t DirectRuntime::sram_base() const { return impl_->sram_base; }
 uint64_t DirectRuntime::sram_size() const { return impl_->sram_size; }
 uint64_t DirectRuntime::sram_usable() const { return impl_->sram_usable; }
+uint64_t DirectRuntime::code_pool_bytes() const { return impl_->pool_use ? impl_->pool_use->code : 0ull; }
 uint32_t DirectRuntime::sob_base() const { return impl_->sob_base; }
 uint32_t DirectRuntime::sob_count() const { return impl_->sob_count; }
 uint32_t DirectRuntime::monitor_base() const { return impl_->mon_base; }
@@ -882,6 +890,7 @@ uint64_t DirectRuntime::load_tpc_elf(const std::string& obj_path) {
     synStreamDestroy(upload);
     synHostFree(s.dev_id, host, 0);
     s.isa_cache[obj_path] = bi.device_address;
+    s.isa_bufs.push_back(buf);
     return bi.device_address;
 }
 
@@ -2052,7 +2061,6 @@ void DirectPlan::prepare() {
     if (scal_buffer_get_info(p.plan_meta, &mi) || scal_buffer_get_info(p.plan_code, &ci) ||
         !mi.host_address || !mi.core_address || (mi.core_address % 256) != 0)
         throw std::runtime_error("direct_mme: plan buffer info failed");
-
     std::vector<char> all_code(total_code, 0);
     size_t ecb_idx = 0, code_off = 0;
     // Pack MME ECBs contiguously first, then TPC ECBs: allows flush_patches_and_upload to coalesce

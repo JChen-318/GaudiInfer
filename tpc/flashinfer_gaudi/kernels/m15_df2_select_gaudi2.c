@@ -9,13 +9,14 @@
 //   pred_cb      bf16 [256, vocab]
 //   succ_cb      bf16 [256, vocab]
 //   h_proj       bf16 [256, S]
-//   anchor_id    i32  [1]
+//   anchor_id    i32  [16]  ([0]=anchor_id; [1..15]=f32 uniform u_s in [0,1) when temp_bits != 0)
 //   cand_ids     i32  [16, S]
-//   edge_scores  f32  [16, S]
+//   edge_scores  f32  [16, S]  (raw scores when temp_bits==0; normalized proposal node_q when temp_bits!=0)
 //   draft_tokens i32  [S]
 //   scr          f32  [64, 3, S]   (reuses s_.t16_scr in SRAM; row [0..15, 0, s] holds 16 edge dots!)
-// Index space: [1]. Params: none.
+// Index space: [1]. Params: mdc_bits, cap_bits, temp_bits (0 = greedy).
 #include "norm_math_gaudi2.h"
+#include "m15_math_gaudi2.h"
 
 __local__ float sel_v[48];
 __local__ int   sel_i[48];
@@ -45,14 +46,30 @@ static inline float sel_s_tanh(float x) {
     p = p * f + 0.6931471806f;
     p = p * f + 1.0f;
     const float e = (t < -87.0f) ? 0.0f : (p * as_float((n + 127) << 23));
-    const float y = (1.0f - e) / (1.0f + e);
+    const float y = (1.0f - e) * ink_srecip(1.0f + e);
     return x >= 0.0f ? y : -y;
+}
+
+static inline float sel_s_exp_le0(float x) {
+    if (x <= -87.0f) return 0.0f;
+    if (x >= 0.0f) return 1.0f;
+    const float t = x * 1.4426950408889634f;
+    const int n = (int)(t - 0.5f);
+    const float f = t - (float)n;
+    float p = 0.0013333558f;
+    p = p * f + 0.0096181291f;
+    p = p * f + 0.0555041087f;
+    p = p * f + 0.2402265070f;
+    p = p * f + 0.6931471806f;
+    p = p * f + 1.0f;
+    const int exp_i = n + 127;
+    return (exp_i <= 0) ? 0.0f : (p * as_float(exp_i << 23));
 }
 
 void main(tensor part_val, tensor part_idx, tensor pred_cb, tensor succ_cb,
           tensor h_proj, tensor anchor_id,
           tensor cand_ids, tensor edge_scores, tensor draft_tokens, tensor scr,
-          int mdc_bits, int cap_bits)
+          int mdc_bits, int cap_bits, int temp_bits)
 {
     const int5 start = get_index_space_offset();
     if (start[0] != 0) return;
@@ -216,6 +233,34 @@ void main(tensor part_val, tensor part_idx, tensor pred_cb, tensor succ_cb,
                 best_score = score;
                 best_tok = cid;
             }
+        }
+
+        const float temp_eff = as_float(temp_bits);
+        if (temp_eff > 0.0f && S <= 16) {
+            const float inv_t = ink_srecip(temp_eff);
+            float q_sum = 0.0f;
+            #pragma loop_unroll(1)
+            for (int c = 0; c < K; ++c) {
+                const float w = sel_s_exp_le0((sel_os[s][c] - best_score) * inv_t);
+                sel_os[s][c] = w;
+                q_sum += w;
+            }
+            const float inv_q = (q_sum > 0.0f) ? ink_srecip(q_sum) : 0.0f;
+            int5 uc = {1 + s, 0, 0, 0, 0};
+            const float u = as_float(s_i32_ld_g((__global__ int*)gen_addr(uc, anchor_id)));
+            float cdf = 0.0f;
+            int picked = -1;
+            int last_pos_c = 0;
+            #pragma loop_unroll(1)
+            for (int c = 0; c < K; ++c) {
+                const float q = sel_os[s][c] * inv_q;
+                sel_os[s][c] = q;
+                if (q > 0.0f) last_pos_c = c;
+                cdf += q;
+                if (picked < 0 && u < cdf) picked = c;
+            }
+            if (picked < 0) picked = last_pos_c;
+            best_tok = sel_oc[s][picked];
         }
 
         if (S <= 16) {

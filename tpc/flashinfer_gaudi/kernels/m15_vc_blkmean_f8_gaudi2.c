@@ -16,7 +16,6 @@ void main(tensor k_cache, tensor km_out, int blk_beg, int layer_slot)
             const int row0 = blk << 5;
             float64 ae = (float64)0.0f;
             float64 ao = (float64)0.0f;
-            #pragma loop_unroll(2)
             for (int j = 0; j < 32; j += 2) {
                 int5 kc = {0, row0 + j, kv, 0, 0};
                 const bfloat128_pair_t bp = v_convert_f8_to_bf16_all_b(v_f8_ld_tnsr_b(kc, k_cache, SW_L0CS));

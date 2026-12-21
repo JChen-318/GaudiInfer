@@ -8,19 +8,10 @@
 #include "bf16_sig_lut_gaudi2.h"
 
 __local__ bfloat128 m15_sw_vlm[312];   // 78 KiB (mode 2: 2x156 vecs; mode 0 aliases first 32 as wg/wu!)
-#define M15_SW_WG(idx) (*((__local__ float64*)&m15_sw_vlm[idx]))
-#define M15_SW_WU(idx) (*((__local__ float64*)&m15_sw_vlm[16 + (idx)]))
 
 static inline minifloat256 m15_sw_pack_f8_2(bfloat128 a, bfloat128 b) {
     const bfloat128_pair_t p = {a, b};
     return v_convert_bf16_to_f8_all_b(p, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
-}
-
-static inline bfloat128 m15_sw_rescale_1(bfloat128 raw, float64 xs, float64 w0, float64 w1) {
-    float64_pair_t f = v_convert_bf16_to_f32_all_b(raw);
-    f.v1 = (f.v1 * xs) * w0;
-    f.v2 = (f.v2 * xs) * w1;
-    return v_convert_f32_to_bf16_all_b(f);
 }
 
 static inline bfloat128 m15_sw_rescale_bf16(bfloat128 raw, bfloat128 xsb, bfloat128 ws) {
@@ -255,19 +246,28 @@ void main(tensor gu_raw, tensor x_sc, tensor w_sc, tensor y_bf16, tensor cmax,
             if (p1 > n256) p1 = n256;
             const int nvec = (p1 - p0) * 2;
             const int d_base = p0 << 8;
-            if (use_fp8) {
+            if (use_fp8 == 2) {
                 for (int i = 0; i < nvec; ++i) {
                     const int d = d_base + (i << 7);
-                    M15_SW_WG(i * 2 + 0) = v_f32_ld_tnsr_b((int5){d, 0, 0, 0, 0}, w_sc);
-                    M15_SW_WG(i * 2 + 1) = v_f32_ld_tnsr_b((int5){d + 64, 0, 0, 0, 0}, w_sc);
-                    M15_SW_WU(i * 2 + 0) = v_f32_ld_tnsr_b((int5){F + d, 0, 0, 0, 0}, w_sc);
-                    M15_SW_WU(i * 2 + 1) = v_f32_ld_tnsr_b((int5){F + d + 64, 0, 0, 0, 0}, w_sc);
+                    m15_sw_vlm[i]      = v_bf16_ld_tnsr_b((int5){d, 0, 0, 0, 0}, w_sc);
+                    m15_sw_vlm[16 + i] = v_bf16_ld_tnsr_b((int5){F + d, 0, 0, 0, 0}, w_sc);
+                }
+            } else if (use_fp8 == 1) {
+                for (int i = 0; i < nvec; ++i) {
+                    const int d = d_base + (i << 7);
+                    m15_sw_vlm[i] = v_convert_f32_to_bf16_all_b((float64_pair_t){
+                        v_f32_ld_tnsr_b((int5){d, 0, 0, 0, 0}, w_sc),
+                        v_f32_ld_tnsr_b((int5){d + 64, 0, 0, 0, 0}, w_sc)});
+                    m15_sw_vlm[16 + i] = v_convert_f32_to_bf16_all_b((float64_pair_t){
+                        v_f32_ld_tnsr_b((int5){F + d, 0, 0, 0, 0}, w_sc),
+                        v_f32_ld_tnsr_b((int5){F + d + 64, 0, 0, 0, 0}, w_sc)});
                 }
             }
             for (int t = start[1]; t < end[1]; ++t) {
-                float64 xs = (float64)1.0f;
+                bfloat128 xsb = (bfloat128)0;
                 if (use_fp8) {
-                    xs = (float64)s_f32_ld_g((__global__ float*)gen_addr((int5){0, t, 0, 0, 0}, x_sc));
+                    const float64 xf = v_f32_ld_tnsr_b((int5){0, t, 0, 0, 0}, x_sc);
+                    xsb = v_convert_f32_to_bf16_all_b((float64_pair_t){xf, xf});
                 }
                 bfloat128 mx0 = 0, mx1 = 0;
                 const int vb = nvec & ~3;
@@ -282,14 +282,14 @@ void main(tensor gu_raw, tensor x_sc, tensor w_sc, tensor y_bf16, tensor cmax,
                     bfloat128 ru2 = v_bf16_ld_tnsr_b((int5){F + d0 + 256, t, 0, 0, 0}, gu_raw, SW_L0CS);
                     bfloat128 ru3 = v_bf16_ld_tnsr_b((int5){F + d0 + 384, t, 0, 0, 0}, gu_raw, SW_L0CS);
                     if (use_fp8) {
-                        rg0 = m15_sw_rescale_1(rg0, xs, M15_SW_WG(i * 2 + 0), M15_SW_WG(i * 2 + 1));
-                        rg1 = m15_sw_rescale_1(rg1, xs, M15_SW_WG(i * 2 + 2), M15_SW_WG(i * 2 + 3));
-                        rg2 = m15_sw_rescale_1(rg2, xs, M15_SW_WG(i * 2 + 4), M15_SW_WG(i * 2 + 5));
-                        rg3 = m15_sw_rescale_1(rg3, xs, M15_SW_WG(i * 2 + 6), M15_SW_WG(i * 2 + 7));
-                        ru0 = m15_sw_rescale_1(ru0, xs, M15_SW_WU(i * 2 + 0), M15_SW_WU(i * 2 + 1));
-                        ru1 = m15_sw_rescale_1(ru1, xs, M15_SW_WU(i * 2 + 2), M15_SW_WU(i * 2 + 3));
-                        ru2 = m15_sw_rescale_1(ru2, xs, M15_SW_WU(i * 2 + 4), M15_SW_WU(i * 2 + 5));
-                        ru3 = m15_sw_rescale_1(ru3, xs, M15_SW_WU(i * 2 + 6), M15_SW_WU(i * 2 + 7));
+                        rg0 = m15_sw_rescale_bf16(rg0, xsb, m15_sw_vlm[i + 0]);
+                        rg1 = m15_sw_rescale_bf16(rg1, xsb, m15_sw_vlm[i + 1]);
+                        rg2 = m15_sw_rescale_bf16(rg2, xsb, m15_sw_vlm[i + 2]);
+                        rg3 = m15_sw_rescale_bf16(rg3, xsb, m15_sw_vlm[i + 3]);
+                        ru0 = m15_sw_rescale_bf16(ru0, xsb, m15_sw_vlm[16 + i + 0]);
+                        ru1 = m15_sw_rescale_bf16(ru1, xsb, m15_sw_vlm[16 + i + 1]);
+                        ru2 = m15_sw_rescale_bf16(ru2, xsb, m15_sw_vlm[16 + i + 2]);
+                        ru3 = m15_sw_rescale_bf16(ru3, xsb, m15_sw_vlm[16 + i + 3]);
                     }
                     bfloat128 s0, s1, s2, s3;
                     BF16_SIG4_LUT(rg0, rg1, rg2, rg3, tab0, tab1, s0, s1, s2, s3);
@@ -309,8 +309,8 @@ void main(tensor gu_raw, tensor x_sc, tensor w_sc, tensor y_bf16, tensor cmax,
                     bfloat128 rg = v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, gu_raw, SW_L0CS);
                     bfloat128 ru = v_bf16_ld_tnsr_b((int5){F + d, t, 0, 0, 0}, gu_raw, SW_L0CS);
                     if (use_fp8) {
-                        rg = m15_sw_rescale_1(rg, xs, M15_SW_WG(i * 2 + 0), M15_SW_WG(i * 2 + 1));
-                        ru = m15_sw_rescale_1(ru, xs, M15_SW_WU(i * 2 + 0), M15_SW_WU(i * 2 + 1));
+                        rg = m15_sw_rescale_bf16(rg, xsb, m15_sw_vlm[i]);
+                        ru = m15_sw_rescale_bf16(ru, xsb, m15_sw_vlm[16 + i]);
                     }
                     bfloat128 s0;
                     BF16_SIG1_LUT(rg, tab0, tab1, s0);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Muse-Glimmer-1.5-30B-assistant (DFlash2-b16) Direct-SCAL Speculative Drafter.
 #include "g2e/muse15_dflash2.hpp"
+#include "g2e/muse15_mme_templates.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -150,7 +151,7 @@ uint64_t Muse15DFlash2::interleave_scale(const std::string& name) {
 const MmeTemplate& Muse15DFlash2::tmpl(const std::string& name) {
     auto it = mme_.find(name);
     if (it != mme_.end()) return it->second;
-    return mme_.emplace(name, MmeTemplate::load_dir(mme_dir_ + "/" + name)).first->second;
+    return mme_.emplace(name, muse15_load_mme_template(name, mme_dir_)).first->second;
 }
 
 Muse15DFlash2::Muse15DFlash2(const Device& dev, const Stream& stream, DirectRuntime& rt,
@@ -161,7 +162,8 @@ Muse15DFlash2::Muse15DFlash2(const Device& dev, const Stream& stream, DirectRunt
       embed_addr_(embed_addr), lm_head_addr_(lm_head_addr) {
     const char* td = std::getenv("G2E_TPC_OBJ_DIR");
     const std::string tpc_dir = (td && *td) ? std::string(td) : std::string(G2E_TPC_OBJ_DIR);
-    mme_dir_ = std::string(G2E_SOURCE_DIR) + "/tools/mme_descs_m15";
+    const char* md = std::getenv("G2E_M15_MME_DIR");
+    mme_dir_ = (md && *md) ? std::string(md) : (std::string(G2E_SOURCE_DIR) + "/tools/mme_descs_m15");
 
     static const char* kKernels[] = {
         "m15_df2_embed_gaudi2",
@@ -183,9 +185,9 @@ Muse15DFlash2::Muse15DFlash2(const Device& dev, const Stream& stream, DirectRunt
             return;
         }
     }
-    if (!std::filesystem::exists(mme_dir_ + "/df2_qkv_16_f8") ||
-        !std::filesystem::exists(mme_dir_ + "/df2_o_16_f8") ||
-        !std::filesystem::exists(mme_dir_ + "/df2_15_lmhead_bf16")) {
+    if (!muse15_has_mme_template("df2_qkv_16_f8", mme_dir_) ||
+        !muse15_has_mme_template("df2_o_16_f8", mme_dir_) ||
+        !muse15_has_mme_template("df2_15_lmhead_bf16", mme_dir_)) {
         std::fprintf(stderr, "[muse15_df2] missing MME templates under %s\n", mme_dir_.c_str());
         return;
     }
@@ -292,9 +294,22 @@ Muse15DFlash2::Muse15DFlash2(const Device& dev, const Stream& stream, DirectRunt
     part_idx_     = DeviceBuffer(dev_, al256(S * 3 * 16 * 4));
     t16_scr_      = DeviceBuffer(dev_, al256(S * 3 * 64 * 4));
 
+    // Zero all one-time scratch/control buffers at allocation so recycled HBM (which can hold NaN/Inf bit patterns
+    // from a previous engine) can never poison masked MME products or unused lanes of any kernel.
+    auto zero_alloc = [&](const DeviceBuffer& b) {
+        if (b.size()) stream_.zero(b, 0, b.size());
+    };
+    for (const DeviceBuffer* b : {&ctrl_pack_, &out_pack_, &h_buf_, &xn_bf16_, &xn_f8_, &xn_sc_, &raw_buf_,
+                                  &coeff_buf_, &q_buf_, &k_blk_, &v_blk_, &sc_ctx_, &pr_ctx_, &o_ctx_, &o_blk_,
+                                  &ao_f8_, &ao_sc_, &y_bf16_, &cmax_buf_, &y_f8_, &y_sc_, &h_proj_, &logits_,
+                                  &part_val_, &part_idx_, &t16_scr_}) {
+        zero_alloc(*b);
+    }
+    stream_.synchronize();
+
     const bool want_f8_lm = !(std::getenv("G2E_M15_DF2_BF16_LM") && std::atoi(std::getenv("G2E_M15_DF2_BF16_LM")) != 0);
     if (want_f8_lm && (cfg_.vocab % 64u == 0) && (cfg_.hidden % 256u == 0) && (cfg_.hidden / 128u <= 52u) &&
-        std::filesystem::exists(mme_dir_ + "/df2_15_lmhead_f8")) {
+        muse15_has_mme_template("df2_15_lmhead_f8", mme_dir_)) {
         const auto qt0 = std::chrono::steady_clock::now();
         lm_f8_q_ = DeviceBuffer(dev_, uint64_t(cfg_.vocab) * cfg_.hidden);
         lm_f8_s_ = DeviceBuffer(dev_, uint64_t(cfg_.vocab) * 4ull);
@@ -328,7 +343,25 @@ uint32_t Muse15DFlash2::add_slot() {
     SlotState s;
     s.ctx_k_ring = DeviceBuffer(dev_, ring_bytes);
     s.ctx_v_ring = DeviceBuffer(dev_, ring_bytes);
+    if (vc_enabled_) {
+        const uint64_t raw_bytes = uint64_t(cfg_.layers) * cfg_.kv_heads * vc_cap_ * cfg_.head_dim * 2ull;
+        const uint64_t km_bytes  = 3ull * 2ull * vc_max_blks_ * cfg_.head_dim * 2ull;
+        s.ctx_k_raw = DeviceBuffer(dev_, raw_bytes);
+        s.ctx_v_raw = DeviceBuffer(dev_, raw_bytes);
+        s.ctx_k_vc = DeviceBuffer(dev_, ring_bytes);
+        s.ctx_v_vc = DeviceBuffer(dev_, ring_bytes);
+        s.vc_km_buf = DeviceBuffer(dev_, km_bytes);
+        s.vc_km_done_blks = 0;
+    }
+    for (const DeviceBuffer* b : {&s.ctx_k_ring, &s.ctx_v_ring, &s.ctx_k_vc, &s.ctx_v_vc, &s.vc_km_buf,
+                                  &s.ctx_k_raw, &s.ctx_v_raw}) {
+        if (b->size()) stream_.zero(*b, 0, b->size());
+    }
+    stream_.synchronize();
     s.ctx_pos = 0;
+    s.swa_valid_lo = 0;
+    s.swa_valid_hi = 0;
+    s.vc_fallback_active = false;
     slots_.push_back(std::move(s));
     return uint32_t(slots_.size() - 1);
 }
@@ -340,16 +373,23 @@ void Muse15DFlash2::select_slot(uint32_t slot) {
 
 void Muse15DFlash2::reset_slot(uint32_t slot) {
     if (slot >= slots_.size()) throw std::out_of_range("muse15_df2: bad slot");
-    slots_[slot].ctx_pos = 0;
-    slots_[slot].vc_km_done_blks = 0;
+    auto& s = slots_[slot];
+    s.ctx_pos = 0;
+    s.vc_km_done_blks = 0;
+    s.swa_valid_lo = 0;
+    s.swa_valid_hi = 0;
+    s.vc_fallback_active = false;
 }
 
 void Muse15DFlash2::rollback_slot(uint32_t slot, uint32_t pos) {
     if (slot >= slots_.size()) throw std::out_of_range("muse15_df2: bad slot");
     auto& s = slots_[slot];
+    s.vc_fallback_active = vc_enabled_ && (pos > vc_cap_);
     if (pos == 0u) {
         s.ctx_pos = 0u;
         s.vc_km_done_blks = 0u;
+        s.swa_valid_lo = 0u;
+        s.swa_valid_hi = 0u;
         return;
     }
     if (!vc_enabled_ && pos != s.ctx_pos) {
@@ -361,6 +401,8 @@ void Muse15DFlash2::rollback_slot(uint32_t slot, uint32_t pos) {
             s.vc_km_done_blks = std::min<uint32_t>(s.vc_km_done_blks, pos / vc_blk_sz_);
         }
     }
+    s.swa_valid_hi = std::min<uint32_t>(s.swa_valid_hi, pos);
+    if (s.swa_valid_lo > s.swa_valid_hi) s.swa_valid_lo = s.swa_valid_hi;
 }
 
 void Muse15DFlash2::set_vc_kv_ptrs(std::span<const uint64_t> global_k_addrs, uint32_t global_cap) {
@@ -401,11 +443,18 @@ void Muse15DFlash2::enable_vericompact(uint32_t max_ctx_cap, std::span<const uin
 
     const uint64_t raw_bytes = uint64_t(cfg_.layers) * cfg_.kv_heads * vc_cap_ * cfg_.head_dim * 2ull;
     const uint64_t km_bytes  = 3ull * 2ull * vc_max_blks_ * cfg_.head_dim * 2ull;
+    const uint64_t ring_bytes = uint64_t(cfg_.layers) * cfg_.kv_heads * cfg_.sliding_window * cfg_.head_dim * 2ull;
     for (auto& s : slots_) {
         s.ctx_k_raw = DeviceBuffer(dev_, raw_bytes);
         s.ctx_v_raw = DeviceBuffer(dev_, raw_bytes);
+        s.ctx_k_vc = DeviceBuffer(dev_, ring_bytes);
+        s.ctx_v_vc = DeviceBuffer(dev_, ring_bytes);
         s.vc_km_buf = DeviceBuffer(dev_, km_bytes);
         s.vc_km_done_blks = 0;
+        s.vc_fallback_active = false;
+        for (const DeviceBuffer* b : {&s.ctx_k_raw, &s.ctx_v_raw, &s.ctx_k_vc, &s.ctx_v_vc, &s.vc_km_buf}) {
+            if (b->size()) stream_.zero(*b, 0, b->size());
+        }
     }
 
     const uint64_t cs_bytes = al256(2048ull * 4ull * 64ull * 4ull);
@@ -413,6 +462,8 @@ void Muse15DFlash2::enable_vericompact(uint32_t max_ctx_cap, std::span<const uin
     std::vector<float> cs_h(2048ull * 256ull, 0.0f);
     fill_rope_128(0u, 2048u, cs_h.data());
     rt_.pdma_h2d_sync(cs_h.data(), vc_cs_compact_.address(), cs_h.size() * 4ull);
+    vc_cs_repair_ = DeviceBuffer(dev_, cs_bytes);
+    vc_cs_repair_host_.assign(2048ull * 256ull, 0.0f);
 
     vc_sel_id_  = DeviceBuffer(dev_, al256(2048ull * 4ull));
     vc_sel_pos_ = DeviceBuffer(dev_, al256(2048ull * 4ull));
@@ -423,17 +474,24 @@ void Muse15DFlash2::enable_vericompact(uint32_t max_ctx_cap, std::span<const uin
     vc_sc_buf_ = DeviceBuffer(dev_, al256(uint64_t(vc_max_blks_) * 16ull * 2ull * 3ull * 4ull));
     vc_pr_buf_ = DeviceBuffer(dev_, al256(uint64_t(vc_max_blks_) * 16ull * 2ull * 3ull * 4ull));
     vc_scr_    = DeviceBuffer(dev_, 256ull);
-    stream_.zero(vc_scr_, 0, 256ull);
+    for (const DeviceBuffer* b : {&vc_cs_repair_, &vc_sel_pos_, &vc_sc_buf_, &vc_pr_buf_, &vc_scr_}) {
+        if (b->size()) stream_.zero(*b, 0, b->size());
+    }
     stream_.synchronize();
 
     ingest_cache_.clear();
+    draft_cache_.clear();
     vc_sel_cache_.clear();
     vc_id_gather_cache_.clear();
+    vc_repair_cache_.clear();
+    vc_gather_calls_ = 0;
+    vc_bypass_calls_ = 0;
+    vc_ceiling_notice_logged_ = false;
     vc_enabled_ = true;
     std::fprintf(stderr,
                  "[muse15_df2] VeriCompact enabled (cap=%u, M=2048: sink=%u dist=%u local=%u, b=32, layers=[%d,%d,%d], kv=%.2f GiB)\n",
                  vc_cap_, vc_sink_, vc_dist_, vc_local_, vc_layers_[0], vc_layers_[1], vc_layers_[2],
-                 double(raw_bytes * 2ull + km_bytes) / double(1ull << 30));
+                 double(slots_.size() * (raw_bytes * 2ull + ring_bytes * 2ull + km_bytes) + cs_bytes) / double(1ull << 30));
 }
 
 void Muse15DFlash2::vc_update_blkmeans(SlotState& slot, uint32_t end_blk) {
@@ -499,8 +557,8 @@ DirectPlan& Muse15DFlash2::vc_get_select_plan(uint32_t slot_id, uint32_t nc_bkt)
         dt(slot.ctx_v_raw.address(),  DType::BF16, {128, vc_cap_, 8, 5}),
         dt(vc_sel_pos_.address(),     DType::I32,  {2048}),
         dt(vc_cs_compact_.address(),  DType::F32,  {64, 4, 2048}),
-        dt(slot.ctx_k_ring.address(), DType::BF16, {128, 2048, 8, 5}),
-        dt(slot.ctx_v_ring.address(), DType::BF16, {128, 2048, 8, 5}),
+        dt(slot.ctx_k_vc.address(),   DType::BF16, {128, 2048, 8, 5}),
+        dt(slot.ctx_v_vc.address(),   DType::BF16, {128, 2048, 8, 5}),
     };
     uint32_t gs[] = {2048u};
     b.tpc(isa_.at("m15_vc_gather_rerope_gaudi2"), gts, gs, {64u, 40u, 1, 1, 1}, 0, 24u, s_tk, -1);
@@ -523,8 +581,8 @@ DirectPlan& Muse15DFlash2::vc_get_gather_plan(uint32_t slot_id, uint64_t sel_add
         dt(slot.ctx_v_raw.address(),  DType::BF16, {128, vc_cap_, 8, 5}),
         dt(sel_addr,                  DType::I32,  {2048}),
         dt(vc_cs_compact_.address(),  DType::F32,  {64, 4, 2048}),
-        dt(slot.ctx_k_ring.address(), DType::BF16, {128, 2048, 8, 5}),
-        dt(slot.ctx_v_ring.address(), DType::BF16, {128, 2048, 8, 5}),
+        dt(slot.ctx_k_vc.address(),   DType::BF16, {128, 2048, 8, 5}),
+        dt(slot.ctx_v_vc.address(),   DType::BF16, {128, 2048, 8, 5}),
     };
     uint32_t gs[] = {n_valid};
     const uint32_t ng = (n_valid + 31u) / 32u;
@@ -532,6 +590,61 @@ DirectPlan& Muse15DFlash2::vc_get_gather_plan(uint32_t slot_id, uint64_t sel_add
     plan->prepare();
     auto [ins, _] = vc_id_gather_cache_.emplace(key, std::move(plan));
     return *ins->second;
+}
+
+DirectPlan& Muse15DFlash2::vc_get_repair_plan(uint32_t slot_id, bool use_cs_repair, uint32_t n_valid) {
+    const uint64_t key = (uint64_t(slot_id) << 33) | ((use_cs_repair ? 1ull : 0ull) << 32) | uint64_t(n_valid);
+    auto it = vc_repair_cache_.find(key);
+    if (it != vc_repair_cache_.end()) return *it->second;
+
+    auto& slot = slots_[slot_id];
+    auto plan = std::make_unique<DirectPlan>(rt_);
+    PB b(*plan);
+    DirectTpcTensor gts[] = {
+        dt(slot.ctx_k_raw.address(), DType::BF16, {128, vc_cap_, 8, 5}),
+        dt(slot.ctx_v_raw.address(), DType::BF16, {128, vc_cap_, 8, 5}),
+        dt(use_cs_repair ? vc_sel_pos_.address() : vc_sel_id_.address(), DType::I32, {2048}),
+        dt(use_cs_repair ? vc_cs_repair_.address() : vc_cs_compact_.address(), DType::F32, {64, 4, 2048}),
+        dt(slot.ctx_k_ring.address(), DType::BF16, {128, 2048, 8, 5}),
+        dt(slot.ctx_v_ring.address(), DType::BF16, {128, 2048, 8, 5}),
+    };
+    uint32_t gs[] = {n_valid};
+    const uint32_t ng = (n_valid + 31u) / 32u;
+    b.tpc(isa_.at("m15_vc_gather_rerope_gaudi2"), gts, gs, {ng, 40u, 1, 1, 1}, 0, std::min<uint32_t>(ng, 24u), -1, -1);
+    plan->prepare();
+    auto [ins, _] = vc_repair_cache_.emplace(key, std::move(plan));
+    return *ins->second;
+}
+
+void Muse15DFlash2::vc_repair_swa_ring(uint32_t slot_id, uint32_t raw_hi) {
+    if (!vc_enabled_) return;
+    auto& slot = slots_[slot_id];
+    raw_hi = std::min<uint32_t>(raw_hi, vc_cap_);
+    if (raw_hi == 0u) return;
+    if (raw_hi <= 2048u) {
+        DirectPlan& gp = vc_get_repair_plan(slot_id, false, raw_hi);
+        DirectPlan* gchain[] = {&gp};
+        rt_.run_chain_io(gchain, nullptr, 0, 0, 0, nullptr, 0);
+        slot.swa_valid_lo = 0u;
+        slot.swa_valid_hi = raw_hi;
+        ++vc_gather_calls_;
+    } else {
+        const uint32_t lo = raw_hi - 2048u;
+        for (uint32_t p = lo; p < raw_hi; ++p) {
+            const uint32_t m = p & 2047u;
+            vc_sel_host_[m] = int32_t(p);
+            fill_rope_128(p, 1u, vc_cs_repair_host_.data() + size_t(m) * 256ull);
+        }
+        rt_.pdma_h2d_sync(vc_sel_host_.data(), vc_sel_pos_.address(), 2048ull * 4ull);
+        rt_.pdma_h2d_sync(vc_cs_repair_host_.data(), vc_cs_repair_.address(),
+                          vc_cs_repair_host_.size() * sizeof(float));
+        DirectPlan& gp = vc_get_repair_plan(slot_id, true, 2048u);
+        DirectPlan* gchain[] = {&gp};
+        rt_.run_chain_io(gchain, nullptr, 0, 0, 0, nullptr, 0);
+        slot.swa_valid_lo = lo;
+        slot.swa_valid_hi = raw_hi;
+        ++vc_gather_calls_;
+    }
 }
 
 void Muse15DFlash2::ensure_ingest_scratch(uint32_t T) {
@@ -549,6 +662,10 @@ void Muse15DFlash2::ensure_ingest_scratch(uint32_t T) {
     ctx_kv_raw_ = DeviceBuffer(dev_, al256(uint64_t(max_ing_T_) * L_KVD * 2));
     ctx_f8_     = DeviceBuffer(dev_, al256(uint64_t(max_ing_T_) * H));
     ctx_sc_     = DeviceBuffer(dev_, al256(uint64_t(max_ing_T_) * 64 * 4));
+    for (const DeviceBuffer* b : {&ing_ctrl_pack_, &ctx_raw_, &ctx_kv_raw_, &ctx_f8_, &ctx_sc_}) {
+        if (b->size()) stream_.zero(*b, 0, b->size());
+    }
+    stream_.synchronize();
 }
 
 void Muse15DFlash2::fill_rope_128(uint32_t pos0, uint32_t count, float* dst) const {
@@ -580,12 +697,23 @@ uint32_t Muse15DFlash2::ctx_bucket(uint32_t valid_ctx) const {
     return 2048u;
 }
 
-DirectPlan& Muse15DFlash2::get_ingest_plan(uint32_t Tb, uint64_t taps_dev_addr, uint64_t k_ring, uint64_t v_ring) {
-    auto it = ingest_cache_.find(Tb);
+DirectPlan& Muse15DFlash2::get_ingest_plan(uint32_t Tb, uint32_t ingest_mode, uint64_t taps_dev_addr,
+                                           uint64_t k_ring, uint64_t v_ring, uint64_t k_raw, uint64_t v_raw) {
+    const uint64_t key = (uint64_t(ingest_mode) << 32) | uint64_t(Tb);
+    auto it = ingest_cache_.find(key);
     if (it != ingest_cache_.end()) {
         it->second->patch_addr(1, taps_dev_addr);
-        it->second->patch_addr(2, k_ring);
-        it->second->patch_addr(3, v_ring);
+        if (ingest_mode == 1u) {
+            it->second->patch_addr(2, k_raw);
+            it->second->patch_addr(3, v_raw);
+        } else {
+            it->second->patch_addr(2, k_ring);
+            it->second->patch_addr(3, v_ring);
+            if (ingest_mode == 2u) {
+                it->second->patch_addr(4, k_raw);
+                it->second->patch_addr(5, v_raw);
+            }
+        }
         return *it->second;
     }
     const uint32_t H = cfg_.hidden;
@@ -611,36 +739,53 @@ DirectPlan& Muse15DFlash2::get_ingest_plan(uint32_t Tb, uint64_t taps_dev_addr, 
     const int s_kv = b.sob();
     b.mme(tmpl("df2_ctx_kv_" + sT + "_f8"), ctx_f8_.address(), ctx_kv_.w, ctx_kv_raw_.address(), s_n, s_kv);
 
-    if (vc_enabled_) {
+    uint32_t csrfs[] = {eps_b};
+    if (ingest_mode == 1u) {
+        // VC raw only (mid-range: full history accumulates in ctx_k_raw/ctx_v_raw).
         DirectTpcTensor cts[] = {
             dt(ctx_kv_raw_.address(),                   DType::BF16, {10240u, Tb}),
             dt(ctx_sc_.address(),                       DType::F32,  {64, Tb}),
             dt(ctx_kv_.s_int,                           DType::F32,  {10240u}),
             dt(k_norms_cat_.address(),                  DType::BF16, {128, 5}),
             dt(ing_ctrl_pack_.address() + ing_pos_off_, DType::I32,  {2}),
-            dt(k_ring,                                  DType::BF16, {128, vc_cap_, 8, 5}),
-            dt(v_ring,                                  DType::BF16, {128, vc_cap_, 8, 5}),
+            dt(k_raw,                                   DType::BF16, {128, vc_cap_, 8, 5}),
+            dt(v_raw,                                   DType::BF16, {128, vc_cap_, 8, 5}),
         };
-        uint32_t csrfs[] = {eps_b};
         const int ctags[7] = {-1,-1,-1,-1,-1, 2, 3};
         b.tpc(isa_.at("m15_vc_ctx_kv_raw_gaudi2"), cts, csrfs, {40u, Tb, 1, 1, 1}, 0, 24u, s_kv, -1, 0x2, ctags);
     } else {
-        DirectTpcTensor cts[] = {
-            dt(ctx_kv_raw_.address(),                 DType::BF16, {10240u, Tb}),
-            dt(ctx_sc_.address(),                     DType::F32,  {64, Tb}),
-            dt(ctx_kv_.s_int,                         DType::F32,  {10240u}),
-            dt(k_norms_cat_.address(),                DType::BF16, {128, 5}),
-            dt(ing_ctrl_pack_.address() + ing_cs_off_,DType::F32,  {64, 4, Tb}),
-            dt(ing_ctrl_pack_.address() + ing_pos_off_,DType::I32, {2}),
-            dt(k_ring,                                DType::BF16, {128, 2048, 8, 5}),
-            dt(v_ring,                                DType::BF16, {128, 2048, 8, 5}),
-        };
-        uint32_t csrfs[] = {eps_b};
-        const int ctags[8] = {-1,-1,-1,-1,-1,-1, 2, 3};
-        b.tpc(isa_.at("m15_df2_ctx_kv_prep_f8s_gaudi2"), cts, csrfs, {40u, Tb, 1, 1, 1}, 0, 24u, s_kv, -1, 0x2, ctags);
+        if (ingest_mode == 0u || ingest_mode == 2u || ingest_mode == 3u) {
+            // Ring write (non-VC, VC near-ceiling dual-write, or VC post-ceiling ring-only).
+            DirectTpcTensor cts[] = {
+                dt(ctx_kv_raw_.address(),                 DType::BF16, {10240u, Tb}),
+                dt(ctx_sc_.address(),                     DType::F32,  {64, Tb}),
+                dt(ctx_kv_.s_int,                         DType::F32,  {10240u}),
+                dt(k_norms_cat_.address(),                DType::BF16, {128, 5}),
+                dt(ing_ctrl_pack_.address() + ing_cs_off_,DType::F32,  {64, 4, Tb}),
+                dt(ing_ctrl_pack_.address() + ing_pos_off_,DType::I32, {2}),
+                dt(k_ring,                                DType::BF16, {128, 2048, 8, 5}),
+                dt(v_ring,                                DType::BF16, {128, 2048, 8, 5}),
+            };
+            const int ctags[8] = {-1,-1,-1,-1,-1,-1, 2, 3};
+            b.tpc(isa_.at("m15_df2_ctx_kv_prep_f8s_gaudi2"), cts, csrfs, {40u, Tb, 1, 1, 1}, 0, 24u, s_kv, -1, 0x2, ctags);
+        }
+        if (ingest_mode == 2u) {
+            // VC raw write from the same ctx_kv_raw_ MME output (dual-write with the ring above).
+            DirectTpcTensor cts[] = {
+                dt(ctx_kv_raw_.address(),                   DType::BF16, {10240u, Tb}),
+                dt(ctx_sc_.address(),                       DType::F32,  {64, Tb}),
+                dt(ctx_kv_.s_int,                           DType::F32,  {10240u}),
+                dt(k_norms_cat_.address(),                  DType::BF16, {128, 5}),
+                dt(ing_ctrl_pack_.address() + ing_pos_off_, DType::I32,  {2}),
+                dt(k_raw,                                   DType::BF16, {128, vc_cap_, 8, 5}),
+                dt(v_raw,                                   DType::BF16, {128, vc_cap_, 8, 5}),
+            };
+            const int ctags[7] = {-1,-1,-1,-1,-1, 4, 5};
+            b.tpc(isa_.at("m15_vc_ctx_kv_raw_gaudi2"), cts, csrfs, {40u, Tb, 1, 1, 1}, 0, 24u, s_kv, -1, 0x2, ctags);
+        }
     }
     plan->prepare();
-    auto [ins, _] = ingest_cache_.emplace(Tb, std::move(plan));
+    auto [ins, _] = ingest_cache_.emplace(key, std::move(plan));
     return *ins->second;
 }
 
@@ -665,16 +810,54 @@ void Muse15DFlash2::ingest_context(uint64_t taps_dev_addr, uint32_t T, uint32_t 
     const size_t pack_bytes = size_t(ing_cs_off_) + size_t(Tb) * 256ull * 4ull;
 
     auto& slot = slots_[active_slot_];
-    const uint64_t kd = vc_enabled_ ? slot.ctx_k_raw.address() : slot.ctx_k_ring.address();
-    const uint64_t vd = vc_enabled_ ? slot.ctx_v_raw.address() : slot.ctx_v_ring.address();
-    DirectPlan& P = get_ingest_plan(Tb, taps_dev_addr, kd, vd);
+    uint32_t ingest_mode = 0u;
+    const uint64_t end_pos_pre = uint64_t(pos0) + uint64_t(T);
+    if (vc_enabled_) {
+        if (pos0 >= vc_cap_) {
+            ingest_mode = 3u;  // post-ceiling ring only (ctx_k_raw capped at vc_cap_)
+        } else if (pos0 >= 2048u && end_pos_pre <= uint64_t(vc_cap_) - 2048u) {
+            ingest_mode = 1u;  // mid-range raw only
+        } else {
+            ingest_mode = 2u;  // near-start / near-ceiling dual-write (raw + ring)
+        }
+    }
+    if (vc_enabled_ && (ingest_mode == 3u || (ingest_mode == 2u && end_pos_pre > uint64_t(vc_cap_)))) {
+        // Crossing or entering the post-ceiling regime where ctx_k_raw is capped at vc_cap_.
+        // Before writing [pos0, end_pos_pre), ensure pre-existing ring positions [need_lo, raw_hi)
+        // are present in ctx_k_ring with real-position RoPE without overwriting live post-ceiling entries.
+        const uint32_t raw_hi = std::min<uint32_t>(pos0, vc_cap_);
+        const uint32_t need_lo = (end_pos_pre > 2048ull) ? uint32_t(end_pos_pre - 2048ull) : 0u;
+        const bool ring_has_post_ceiling = (pos0 > vc_cap_) && (slot.swa_valid_hi > vc_cap_);
+        if (!ring_has_post_ceiling && raw_hi > need_lo &&
+            (slot.swa_valid_lo > need_lo || slot.swa_valid_hi < raw_hi)) {
+            vc_repair_swa_ring(active_slot_, raw_hi);
+        }
+    }
+    DirectPlan& P = get_ingest_plan(Tb, ingest_mode, taps_dev_addr,
+                                    slot.ctx_k_ring.address(), slot.ctx_v_ring.address(),
+                                    slot.ctx_k_raw.address(), slot.ctx_v_raw.address());
     DirectPlan* chain[] = {&P};
     rt_.run_chain_io(chain, ing_h2d_pack_.data(), ing_ctrl_pack_.address(), pack_bytes, 0, nullptr, 0);
     slot.ctx_pos = pos0 + T;
+    if (ingest_mode != 1u) {
+        // Mode 0/2/3 wrote real-position RoPE keys/values into the SWA ring.
+        const uint32_t wlo = pos0;
+        const uint32_t whi = pos0 + T;
+        uint32_t nlo = wlo;
+        uint32_t nhi = whi;
+        if (slot.swa_valid_hi > slot.swa_valid_lo &&
+            wlo <= slot.swa_valid_hi && whi >= slot.swa_valid_lo) {
+            nlo = std::min(slot.swa_valid_lo, wlo);
+            nhi = std::max(slot.swa_valid_hi, whi);
+        }
+        if (nhi - nlo > 2048u) nlo = nhi - 2048u;
+        slot.swa_valid_lo = nlo;
+        slot.swa_valid_hi = nhi;
+    }
 }
 
-Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, uint32_t S_ctx) {
-    const uint64_t key = (uint64_t(slot_id) << 32) | uint64_t(S_ctx);
+Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, uint32_t S_ctx, bool use_vc_buf) {
+    const uint64_t key = (uint64_t(slot_id) << 33) | ((use_vc_buf ? 1ull : 0ull) << 32) | uint64_t(S_ctx);
     auto it = draft_cache_.find(key);
     if (it != draft_cache_.end()) return it->second;
 
@@ -691,6 +874,8 @@ Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, ui
     const uint32_t eps_b = f32_bits(cfg_.eps);
     const std::string sS = std::to_string(S_ctx);
     auto& slot = slots_[slot_id];
+    const DeviceBuffer& k_ctx_buf = use_vc_buf ? slot.ctx_k_vc : slot.ctx_k_ring;
+    const DeviceBuffer& v_ctx_buf = use_vc_buf ? slot.ctx_v_vc : slot.ctx_v_ring;
 
     const uint64_t ctrl_blk_addr    = ctrl_pack_.address() + blk_ids_off_;
     const uint64_t ctrl_anchor_addr = ctrl_pack_.address() + anchor_off_;
@@ -783,8 +968,8 @@ Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, ui
         uint32_t qs[] = {eps_b};
         b.tpc(isa_qkv, qts, qs, {KV, B, 1, 1, 1}, 1, B, s_qkv, s_qp);
 
-        const uint64_t kl_base = slot.ctx_k_ring.address() + uint64_t(L) * kv_ring_layer_bytes;
-        const uint64_t vl_base = slot.ctx_v_ring.address() + uint64_t(L) * kv_ring_layer_bytes;
+        const uint64_t kl_base = k_ctx_buf.address() + uint64_t(L) * kv_ring_layer_bytes;
+        const uint64_t vl_base = v_ctx_buf.address() + uint64_t(L) * kv_ring_layer_bytes;
         const int s_qk = b.sob();
         const MmeTemplate& t_qk = tmpl("df2_qk16_" + sS);
         for (uint32_t kv = 0; kv < KV; kv += 2u) {
@@ -803,7 +988,7 @@ Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, ui
             dt(q_buf_.address(),  DType::BF16, {128, R, KV}),
             dt(k_blk_.address(),  DType::BF16, {128, B, KV}),
             dt(v_blk_.address(),  DType::BF16, {128, B, KV}),
-            dt(ctrl_ctxlen_addr,  DType::I32,  {1}),
+            dt(ctrl_ctxlen_addr,  DType::I32,  {2}),
             dt(pr_ctx_.address(), DType::BF16, {S_ctx, R, KV}),
             dt(o_blk_.address(),  DType::BF16, {128, R, KV}),
         };
@@ -939,7 +1124,7 @@ Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, ui
             dt(sel_pred_,             DType::BF16, {cfg_.selector_rank, V}),
             dt(sel_succ_,             DType::BF16, {cfg_.selector_rank, V}),
             dt(h_proj_.address(),     DType::BF16, {cfg_.selector_rank, S}),
-            dt(ctrl_anchor_addr,      DType::I32,  {1}),
+            dt(ctrl_anchor_addr,      DType::I32,  {16}),
             dt(out_cands_addr,        DType::I32,  {16, S}),
             dt(out_edge_addr,         DType::F32,  {16, S}),
             dt(out_toks_addr,         DType::I32,  {S}),
@@ -950,8 +1135,10 @@ Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, ui
         uint32_t sel_srfs[] = {
             f32_bits(0.0f),
             f32_bits(0.0f),
+            0u,
         };
-        b.tpc(isa_sel, selts, sel_srfs, {1u, 1, 1, 1, 1}, 0, 1u, s_t16, -1);
+        const int sel_stags[] = {-1, -1, 99};
+        b.tpc(isa_sel, selts, sel_srfs, {1u, 1, 1, 1, 1}, 0, 1u, s_t16, -1, 0x2, {}, sel_stags);
     }
 
     for (auto* p : ds.chain) p->prepare();
@@ -959,7 +1146,8 @@ Muse15DFlash2::DraftPlanSet& Muse15DFlash2::get_draft_plans(uint32_t slot_id, ui
     return ins->second;
 }
 
-void Muse15DFlash2::draft(int32_t anchor_id, uint32_t pos, DraftOutput& out, int32_t vc_last_acc) {
+void Muse15DFlash2::draft(int32_t anchor_id, uint32_t pos, DraftOutput& out, int32_t vc_last_acc,
+                          float temp_eff, const float* rand_u_15) {
     if (!ready_) return;
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t B = cfg_.block_size;
@@ -968,59 +1156,119 @@ void Muse15DFlash2::draft(int32_t anchor_id, uint32_t pos, DraftOutput& out, int
     const uint32_t S_ctx = ctx_bucket(valid_ctx);
 
     uint32_t q_pos0 = pos;
-    if (vc_enabled_ && slot.ctx_pos > 0u) {
+    bool vc_compacted = false;
+    if (vc_enabled_) {
         const uint32_t cpos = std::min<uint32_t>(slot.ctx_pos, vc_cap_);
         const uint32_t start_blk = vc_sink_ / vc_blk_sz_;
         const uint32_t n_pick = vc_dist_ / vc_blk_sz_;
         const uint32_t local_lim = (cpos > vc_local_) ? (cpos - vc_local_) : 0u;
         const uint32_t end_blk = local_lim / vc_blk_sz_;
-        if (cpos > 2048u && end_blk > start_blk + n_pick) {
-            vc_update_blkmeans(slot, end_blk);
-            const uint32_t v_beg = start_blk >> 6;
-            const uint32_t v_end = (end_blk + 63u) >> 6;
-            const uint32_t nc = std::max<uint32_t>(1u, v_end - v_beg);
-            uint32_t nc_bkt = 128u;
-            for (uint32_t c : {4u, 8u, 16u, 32u, 64u, 128u}) {
-                if (nc <= c) { nc_bkt = c; break; }
+        const bool vc_over_ceiling = (pos >= 262144u) || (slot.ctx_pos > vc_cap_) || (end_blk > 8192u);
+        if (vc_over_ceiling) {
+            if (!vc_ceiling_notice_logged_) {
+                std::fprintf(stderr,
+                             "[muse15_df2] VeriCompact ceiling reached (pos=%u, ctx_pos=%u, vc_cap=%u): "
+                             "falling back to SWA-2048 ring\n",
+                             pos, slot.ctx_pos, vc_cap_);
+                vc_ceiling_notice_logged_ = true;
             }
-            DirectPlan& sp = vc_get_select_plan(active_slot_, nc_bkt);
-            const uint32_t la = uint32_t(std::clamp<int32_t>(vc_last_acc, 0, 15));
-            sp.patch_srf(10, la);
-            sp.patch_srf(11, start_blk);
-            sp.patch_srf(12, end_blk);
-            sp.patch_srf(13, cpos);
-            DirectPlan* schain[] = {&sp};
-            rt_.run_chain_io(schain, nullptr, 0, 0, 0, nullptr, 0);
-            q_pos0 = 2048u;
-        } else if (cpos > 2048u) {
-            for (uint32_t i = 0; i < 2048u; ++i) vc_sel_host_[i] = int32_t(cpos - 2048u + i);
-            rt_.pdma_h2d_sync(vc_sel_host_.data(), vc_sel_pos_.address(), 2048ull * 4ull);
-            DirectPlan& gp = vc_get_gather_plan(active_slot_, vc_sel_pos_.address(), 2048u);
-            DirectPlan* gchain[] = {&gp};
-            rt_.run_chain_io(gchain, nullptr, 0, 0, 0, nullptr, 0);
-            q_pos0 = 2048u;
+            slot.vc_fallback_active = true;
+            vc_compacted = false;
+            q_pos0 = pos;
+            if (slot.ctx_pos > 0u) {
+                if (slot.ctx_pos > vc_cap_) {
+                    // Post-ceiling tokens live only in the SWA ring (ctx_k_raw is capped).
+                    const uint32_t need_lo = (slot.ctx_pos > 2048u) ? (slot.ctx_pos - 2048u) : 0u;
+                    const bool covered = (slot.swa_valid_lo <= need_lo) &&
+                                         (slot.swa_valid_hi >= slot.ctx_pos);
+                    if (!covered && slot.swa_valid_hi <= vc_cap_) {
+                        vc_repair_swa_ring(active_slot_, vc_cap_);
+                    }
+                } else {
+                    const uint32_t need_hi = cpos;
+                    const uint32_t need_lo = (need_hi > 2048u) ? (need_hi - 2048u) : 0u;
+                    if (slot.swa_valid_lo > need_lo || slot.swa_valid_hi < need_hi) {
+                        vc_repair_swa_ring(active_slot_, need_hi);
+                    }
+                }
+            }
         } else {
-            DirectPlan& gp = vc_get_gather_plan(active_slot_, vc_sel_id_.address(), cpos);
-            DirectPlan* gchain[] = {&gp};
-            rt_.run_chain_io(gchain, nullptr, 0, 0, 0, nullptr, 0);
-            q_pos0 = cpos;
+            slot.vc_fallback_active = false;
+            if (slot.ctx_pos > 0u) {
+                if (cpos <= 2048u) {
+                    if (slot.swa_valid_lo == 0u && slot.swa_valid_hi == cpos) {
+                        // SWA ring already holds real-RoPE positions 0..cpos-1: skip repair.
+                        ++vc_bypass_calls_;
+                    } else {
+                        vc_repair_swa_ring(active_slot_, cpos);
+                    }
+                    q_pos0 = cpos;
+                    vc_compacted = false;
+                } else if (end_blk > start_blk + n_pick) {
+                    vc_update_blkmeans(slot, end_blk);
+                    const uint32_t v_beg = start_blk >> 6;
+                    const uint32_t v_end = (end_blk + 63u) >> 6;
+                    const uint32_t nc = std::max<uint32_t>(1u, v_end - v_beg);
+                    uint32_t nc_bkt = 128u;
+                    for (uint32_t c : {4u, 8u, 16u, 32u, 64u, 128u}) {
+                        if (nc <= c) { nc_bkt = c; break; }
+                    }
+                    DirectPlan& sp = vc_get_select_plan(active_slot_, nc_bkt);
+                    const uint32_t la = uint32_t(std::clamp<int32_t>(vc_last_acc, 0, 15));
+                    sp.patch_srf(10, la);
+                    sp.patch_srf(11, start_blk);
+                    sp.patch_srf(12, end_blk);
+                    sp.patch_srf(13, cpos);
+                    DirectPlan* schain[] = {&sp};
+                    rt_.run_chain_io(schain, nullptr, 0, 0, 0, nullptr, 0);
+                    q_pos0 = 2048u;
+                    vc_compacted = true;
+                } else {
+                    for (uint32_t i = 0; i < 2048u; ++i) vc_sel_host_[i] = int32_t(cpos - 2048u + i);
+                    rt_.pdma_h2d_sync(vc_sel_host_.data(), vc_sel_pos_.address(), 2048ull * 4ull);
+                    DirectPlan& gp = vc_get_gather_plan(active_slot_, vc_sel_pos_.address(), 2048u);
+                    DirectPlan* gchain[] = {&gp};
+                    rt_.run_chain_io(gchain, nullptr, 0, 0, 0, nullptr, 0);
+                    q_pos0 = 2048u;
+                    vc_compacted = true;
+                }
+            }
         }
     }
 
     int32_t* bp = reinterpret_cast<int32_t*>(h2d_pack_.data() + blk_ids_off_);
     bp[0] = anchor_id;
     for (uint32_t i = 1; i < B; ++i) bp[i] = cfg_.mask_token_id;
-    *reinterpret_cast<int32_t*>(h2d_pack_.data() + anchor_off_) = anchor_id;
-    *reinterpret_cast<int32_t*>(h2d_pack_.data() + ctx_len_off_) = int32_t(valid_ctx);
+    const bool sampled_q = (temp_eff > 0.0f && std::isfinite(temp_eff) && rand_u_15 != nullptr);
+    int32_t* ap = reinterpret_cast<int32_t*>(h2d_pack_.data() + anchor_off_);
+    ap[0] = anchor_id;
+    for (uint32_t s = 0; s < 15u; ++s) {
+        if (sampled_q) {
+            const float u = std::clamp(rand_u_15[s], 0.0f, 0.9999999f);
+            ap[1u + s] = int32_t(f32_bits(u));
+        } else {
+            ap[1u + s] = 0;
+        }
+    }
+    int32_t* cl = reinterpret_cast<int32_t*>(h2d_pack_.data() + ctx_len_off_);
+    cl[0] = vc_compacted ? int32_t(valid_ctx) : int32_t(slot.ctx_pos);
+    cl[1] = vc_compacted ? 1 : 0;
     fill_rope_128(q_pos0, B, reinterpret_cast<float*>(h2d_pack_.data() + cs_blk_off_));
 
-    DraftPlanSet& ds = get_draft_plans(active_slot_, S_ctx);
+    DraftPlanSet& ds = get_draft_plans(active_slot_, S_ctx, vc_compacted);
+    ds.plans.back()->patch_srf(99, sampled_q ? f32_bits(temp_eff) : 0u);
     rt_.run_chain_io(ds.chain, h2d_pack_.data(), ctrl_pack_.address(), h2d_pack_.size(),
                      out_pack_.address(), d2h_pack_.data(), d2h_pack_.size());
 
     std::memcpy(out.cand_ids.data(), d2h_pack_.data() + out_cands_off_, out.cand_ids.size() * 4);
     std::memcpy(out.edge_scores.data(), d2h_pack_.data() + out_edge_off_, out.edge_scores.size() * 4);
     std::memcpy(out.draft_tokens.data(), d2h_pack_.data() + out_toks_off_, out.draft_tokens.size() * 4);
+    if (sampled_q) {
+        out.node_q = out.edge_scores;
+        out.has_proposal_q = true;
+    } else {
+        out.has_proposal_q = false;
+    }
     out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
