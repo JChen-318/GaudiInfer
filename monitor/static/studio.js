@@ -31,18 +31,20 @@ const I18N = {
     need_h3_s: '支持文生音视频（T2VA）、首帧生视频（I2VA）与首尾帧过渡（FL2VA），同步生成双声道音频',
     launch_h3: '一键启动 H3 视频',
 
-    chat_cfg_t: '对话设置', chat_cfg_s: '6 大 LLM 独立端口 · 支持视觉多模态与思考', chat_new: '新对话',
+    chat_cfg_t: '对话设置', chat_cfg_s: '6 大 LLM 独立端口 · 支持图像/视频多模态与思考', chat_new: '新对话',
     chat_think: '开启深度思考 (Thinking)', chat_temp: '温度 Temp', chat_max: '最大输出',
     chat_sys: '系统提示词 (可选)', chat_sys_ph: '例如：你是一个专业视觉与代码助手，回答简洁直接。',
-    quick_presets: '快捷提示', chat_add_img: '📎 图片', chat_add_img_tip: '上传图片给 27B 分析',
-    chat_in_ph: '输入消息…（Enter 发送，Shift+Enter 换行，支持 Ctrl+V 粘贴图片）',
-    chat_empty_t: 'Qwen3.8-27B 多模态对话工作台',
-    chat_empty_s: '支持文本、代码、数学推理与图片理解（可直接粘贴 Ctrl+V 或点击下方附加图片），也可以把生图结果一键发来分析。',
-    chat_new_t: '新对话已就绪', chat_new_s: '输入问题或粘贴图片即可与 Qwen3.8-27B 对话。',
+    quick_presets: '快捷提示', chat_add_img: '📎 图片', chat_add_img_tip: '上传图片给多模态模型分析',
+    chat_add_vid: '🎬 视频', chat_add_vid_tip: '上传视频 (MP4/WebM/MOV) 给 Muse-1.5 分析',
+    chat_in_ph: '输入消息…（Enter 发送，Shift+Enter 换行，支持 Ctrl+V 粘贴图片或附加视频）',
+    chat_empty_t: '多模态对话工作台 (Vision & Video)',
+    chat_empty_s: '支持文本、代码、数学推理、图片理解与视频理解（Muse-1.5 支持 MP4/WebM 视频输入，也可把画廊图/视频一键发来分析）。',
+    chat_new_t: '新对话已就绪', chat_new_s: '输入问题、粘贴图片或附加视频即可开始对话。',
     role_user: '你', think_title: '思考过程', chars_unit: '字', wait_resp: '等待响应…',
     streaming_meta: '流式输出中', think_only_msg: '（内容已全部输出至思考过程，可点开上方折叠栏查看）',
     img_only_prompt: '请详细描述这张图片。', img_analysis_lbl: '（图片分析）',
-    req_fail: '请求失败', ensure_27b: '请确认 Qwen3.8-27B 引擎已启动', failed: '失败',
+    vid_only_prompt: '请详细描述这段视频中的画面内容、动作与变化。', vid_analysis_lbl: '（视频分析）',
+    req_fail: '请求失败', ensure_27b: '请确认对话引擎已启动', failed: '失败',
 
     q21_sub: '8 步极速文生图 & 1–4 参考图编辑',
     q21_prompt_lbl: '提示词 (中英文皆可，文字排版能力极强)',
@@ -80,8 +82,8 @@ const I18N = {
     lora_none: '无 LoRA（Base 50 步原版）',
 
     act_q21: '✏️ 发给 Qwen 2.1 编辑', act_h3i: '🖼️ 发给 H3-Image 编辑',
-    act_h3v: '🎬 设为 H3 视频首帧', act_llm: '💬 发给 27B 看图', act_dl_png: '⬇️ 下载 PNG', act_dl_mp4: '⬇️ 下载 MP4',
-    gal_act_h3i: 'H3编辑', gal_act_q21: '2.1编辑', gal_act_vid: '做视频', gal_act_llm: '27B看图',
+    act_h3v: '🎬 设为 H3 视频首帧', act_llm: '💬 发给对话看图', act_llm_vid: '💬 发给 Muse 看视频', act_dl_png: '⬇️ 下载 PNG', act_dl_mp4: '⬇️ 下载 MP4',
+    gal_act_h3i: 'H3编辑', gal_act_q21: '2.1编辑', gal_act_vid: '做视频', gal_act_llm: '对话看图', gal_act_llm_vid: '看视频',
 
     gal_title: '作品画廊', gal_sub: '所有生成的 2K/4K 图像与 H3 音视频均持久化保存，可一键转发至任意工作台继续编辑或生成视频',
     gal_all: '全部', gal_empty_t: '画廊暂无作品', gal_empty_s: '在 Qwen 2.1、H3 图像或 H3 视频工作台生成后会自动归档到这里',
@@ -114,7 +116,7 @@ const I18N = {
       qwen4exp: ['~76.6 GiB + 动态 KV', '145–260 tok/s · NVFP4 + DF2 · 256K · 看图'],
       inkling: ['~50 GiB + 动态 KV', '90–170 tok/s · Looped MoE · 1M · 看图'],
       mistral5: ['~55 GiB + 动态 KV', '125–204 tok/s · MXFP4 + MTP-3 · 1M · 看图'],
-      muse15: ['~34 GiB + 5G VC KV', '150–650 tok/s · DFlash2-b16 + VC · 256K'],
+      muse15: ['~37.5 GiB + 5G VC KV', '150–650 tok/s · DFlash2-b16 + VC · 看图 + 看视频'],
       qwen21: ['22.6 GiB', '1024² 约 2.3s · 编辑约 4.2s'],
       h3_image: ['56.9 GiB', '2K 约 4.6s · 4K 16MP 约 22s'],
       h3: ['~62 GiB', '480p/768p 5–15s 同步双声道'],
@@ -125,7 +127,8 @@ const I18N = {
     t_sent_q21: '已发送至 Qwen 2.1 编辑参考图',
     t_sent_h3i: '已发送至 H3-Image 编辑（Picture 1）',
     t_sent_h3v: '已设为 MiniMax-H3 视频首帧',
-    t_sent_llm: '已附加图片至 27B 对话框',
+    t_sent_llm: '已附加图片至对话框',
+    t_sent_llm_vid: '已附加视频至对话框',
     t_max_q21: 'Qwen 2.1 最多支持 4 张参考图',
     t_max_h3i: 'H3-Image 最多支持 16 张参考图',
     t_gen_done: s => `生成完成 · ${s}s`,
@@ -185,18 +188,20 @@ const I18N = {
     need_h3_s: 'Text-to-Video+Audio (T2VA), First-Frame (I2VA) & First/Last-Frame (FL2VA) with stereo audio.',
     launch_h3: 'Launch H3 Video',
 
-    chat_cfg_t: 'Chat Settings', chat_cfg_s: '6 LLMs on dedicated ports · Vision & Thinking', chat_new: 'New Chat',
+    chat_cfg_t: 'Chat Settings', chat_cfg_s: '6 LLMs on dedicated ports · Vision, Video & Thinking', chat_new: 'New Chat',
     chat_think: 'Enable Thinking', chat_temp: 'Temperature', chat_max: 'Max Tokens',
     chat_sys: 'System Prompt (Optional)', chat_sys_ph: 'e.g., You are a concise vision & coding assistant.',
-    quick_presets: 'Quick Presets', chat_add_img: '📎 Image', chat_add_img_tip: 'Attach image(s) for 27B Vision',
-    chat_in_ph: 'Type a message… (Enter to send, Shift+Enter newline, Ctrl+V to paste image)',
-    chat_empty_t: 'Qwen3.8-27B Multimodal Chat Studio',
-    chat_empty_s: 'Supports chat, code, reasoning & vision (paste with Ctrl+V or attach images below, or send outputs from Gallery).',
-    chat_new_t: 'New conversation ready', chat_new_s: 'Type a prompt or paste an image to chat with Qwen3.8-27B.',
+    quick_presets: 'Quick Presets', chat_add_img: '📎 Image', chat_add_img_tip: 'Attach image(s) for multimodal analysis',
+    chat_add_vid: '🎬 Video', chat_add_vid_tip: 'Attach video(s) (MP4/WebM/MOV) for Muse-1.5 analysis',
+    chat_in_ph: 'Type a message… (Enter to send, Shift+Enter newline, Ctrl+V to paste image or attach video)',
+    chat_empty_t: 'Multimodal Chat Studio (Vision & Video)',
+    chat_empty_s: 'Supports chat, code, reasoning, vision & video understanding (Muse-1.5 supports MP4/WebM video input, plus Gallery handoff).',
+    chat_new_t: 'New conversation ready', chat_new_s: 'Type a prompt, paste an image, or attach a video to start chatting.',
     role_user: 'You', think_title: 'Thinking Process', chars_unit: 'chars', wait_resp: 'Waiting…',
     streaming_meta: 'Streaming', think_only_msg: '(All output tokens were used in thinking; expand above to read.)',
     img_only_prompt: 'Describe this image in detail.', img_analysis_lbl: '(Image Analysis)',
-    req_fail: 'Request failed', ensure_27b: 'Make sure Qwen3.8-27B engine is running', failed: 'Failed',
+    vid_only_prompt: 'Describe what happens in this video in detail.', vid_analysis_lbl: '(Video Analysis)',
+    req_fail: 'Request failed', ensure_27b: 'Make sure a chat engine is running', failed: 'Failed',
 
     q21_sub: '8-step Fast T2I & 1–4 Reference Image Editing',
     q21_prompt_lbl: 'Prompt (EN / ZH supported, strong typography)',
@@ -234,8 +239,8 @@ const I18N = {
     lora_none: 'No LoRA (Base 50-step)',
 
     act_q21: '✏️ Edit in Qwen 2.1', act_h3i: '🖼️ Edit in H3-Image',
-    act_h3v: '🎬 Use as H3 First Frame', act_llm: '💬 Analyze in 27B', act_dl_png: '⬇️ Download PNG', act_dl_mp4: '⬇️ Download MP4',
-    gal_act_h3i: 'H3 Edit', gal_act_q21: '2.1 Edit', gal_act_vid: 'To Video', gal_act_llm: '27B Vision',
+    act_h3v: '🎬 Use as H3 First Frame', act_llm: '💬 Analyze in Chat', act_llm_vid: '💬 Analyze Video in Chat', act_dl_png: '⬇️ Download PNG', act_dl_mp4: '⬇️ Download MP4',
+    gal_act_h3i: 'H3 Edit', gal_act_q21: '2.1 Edit', gal_act_vid: 'To Video', gal_act_llm: 'Chat Vision', gal_act_llm_vid: 'Analyze Video',
 
     gal_title: 'Media Gallery', gal_sub: 'All generated 2K/4K images and H3 videos are persisted on disk with one-click cross-model handoff',
     gal_all: 'All', gal_empty_t: 'Gallery is empty', gal_empty_s: 'Images and videos generated in any Studio tab appear here automatically',
@@ -267,7 +272,7 @@ const I18N = {
       qwen4exp: ['~76.6 GiB + Dynamic KV', '145–260 tok/s · NVFP4 + DF2 · 256K · Vision'],
       inkling: ['~50 GiB + Dynamic KV', '90–170 tok/s · Looped MoE · 1M · Vision'],
       mistral5: ['~55 GiB + Dynamic KV', '125–204 tok/s · MXFP4 + MTP-3 · 1M · Vision'],
-      muse15: ['~34 GiB + 5G VC KV', '150–650 tok/s · DFlash2-b16 + VC · 256K'],
+      muse15: ['~37.5 GiB + 5G VC KV', '150–650 tok/s · DFlash2-b16 + VC · Vision + Video'],
       qwen21: ['22.6 GiB', '1024² ~2.3s · Edit ~4.2s'],
       h3_image: ['56.9 GiB', '2K ~4.6s · 4K 16MP ~22s'],
       h3: ['~62 GiB', '480p/768p 5–15s Stereo Audio'],
@@ -278,7 +283,8 @@ const I18N = {
     t_sent_q21: 'Sent to Qwen 2.1 reference image',
     t_sent_h3i: 'Sent to H3-Image editing (Picture 1)',
     t_sent_h3v: 'Set as MiniMax-H3 first frame',
-    t_sent_llm: 'Attached image to 27B Chat',
+    t_sent_llm: 'Attached image to Chat',
+    t_sent_llm_vid: 'Attached video to Chat',
     t_max_q21: 'Qwen 2.1 supports up to 4 reference images',
     t_max_h3i: 'H3-Image supports up to 16 reference images',
     t_gen_done: s => `Generated in ${s}s`,
@@ -343,6 +349,7 @@ const S = {
   gallery: [],
   chatHistory: [],
   chatImgs: [],
+  chatVids: [],
   chatBusy: false,
   q21Imgs: [],
   h3iImgs: [],
@@ -574,7 +581,10 @@ function applyLang(lang) {
   }
   if (S.lastItems.qwen21) $('q21Actions').innerHTML = buildImageActions(S.lastItems.qwen21);
   if (S.lastItems.h3_image) $('h3iActions').innerHTML = buildImageActions(S.lastItems.h3_image);
-  if (S.lastItems.h3) $('h3Actions').innerHTML = `<a class="btn sm primary" href="${esc(S.lastItems.h3.url)}" download="${esc(S.lastItems.h3.filename)}">${esc(t('act_dl_mp4'))}</a>`;
+  if (S.lastItems.h3) {
+    const hj = esc(JSON.stringify({ id: S.lastItems.h3.id, url: S.lastItems.h3.url, filename: S.lastItems.h3.filename }));
+    $('h3Actions').innerHTML = `<button class="btn sm" onclick='sendToStudio("llm_video", ${hj})'>${esc(t('act_llm_vid'))}</button><a class="btn sm primary" href="${esc(S.lastItems.h3.url)}" download="${esc(S.lastItems.h3.filename)}">${esc(t('act_dl_mp4'))}</a>`;
+  }
 
   refreshChartLabels();
   renderGallery();
@@ -705,7 +715,14 @@ function renderEngineStrip(snap) {
     if (el) el.classList.toggle('on', !its.some(it => it.healthy || it.loading));
   });
   const chatOn = items.find(x => x.kind === 'chat' && x.healthy);
-  if (chatOn) S.chatModel = chatOn.name;
+  if (chatOn) {
+    const switched = S.chatEngineId !== chatOn.id;
+    S.chatModel = chatOn.name;
+    S.chatEngineId = chatOn.id;
+    if (switched && !$('chatTemp').dataset.userEdited) {
+      $('chatTemp').value = chatOn.id === 'muse15' ? '1.0' : '0.7';
+    }
+  }
 
   if (E.h3_loras && !$('h3Lora').dataset.loaded) {
     $('h3Lora').dataset.loaded = '1';
@@ -747,7 +764,10 @@ function sendToStudio(target, item) {
   } else if (target === 'h3_first') {
     S.h3First = obj; renderH3Frames(); switchView('h3'); toast(t('t_sent_h3v'));
   } else if (target === 'llm') {
-    S.chatImgs = [obj]; renderChatThumbs(); switchView('llm'); $('chatInput').focus(); toast(t('t_sent_llm'));
+    S.chatImgs.push(obj); renderChatThumbs(); switchView('llm'); $('chatInput').focus(); toast(t('t_sent_llm'));
+  } else if (target === 'llm_video') {
+    S.chatVids.push({ preview: item.url, gallery_id: item.id, name: item.filename || 'video.mp4' });
+    renderChatThumbs(); switchView('llm'); $('chatInput').focus(); toast(t('t_sent_llm_vid'));
   }
 }
 window.sendToStudio = sendToStudio;
@@ -763,11 +783,19 @@ function buildImageActions(item) {
   `;
 }
 
-/* ==================== 1. 27B CHAT + VISION ==================== */
+/* ==================== 1. MULTIMODAL CHAT + VISION + VIDEO ==================== */
 function renderChatThumbs() {
-  $('chatThumbs').innerHTML = S.chatImgs.map((im, i) => `
+  const imgHtml = S.chatImgs.map((im, i) => `
     <div class="thumb"><img src="${esc(im.preview)}"><button class="rm" onclick="S.chatImgs.splice(${i},1);renderChatThumbs()">×</button></div>
   `).join('');
+  const vidHtml = S.chatVids.map((v, i) => `
+    <div class="thumb" title="${esc(v.name || 'video')}">
+      <video src="${esc(v.preview)}" muted playsinline preload="metadata"></video>
+      <span class="tag">🎬</span>
+      <button class="rm" onclick="S.chatVids.splice(${i},1);renderChatThumbs()">×</button>
+    </div>
+  `).join('');
+  $('chatThumbs').innerHTML = imgHtml + vidHtml;
 }
 $('chatAddImg').onclick = () => $('chatFile').click();
 $('chatFile').onchange = async () => {
@@ -775,38 +803,55 @@ $('chatFile').onchange = async () => {
   $('chatFile').value = '';
   renderChatThumbs();
 };
+if ($('chatAddVid') && $('chatVidFile')) {
+  $('chatAddVid').onclick = () => $('chatVidFile').click();
+  $('chatVidFile').onchange = async () => {
+    for (const f of Array.from($('chatVidFile').files)) S.chatVids.push(await readFileAsDataUrl(f));
+    $('chatVidFile').value = '';
+    renderChatThumbs();
+  };
+}
 $('chatInput').addEventListener('paste', async e => {
   for (const it of Array.from(e.clipboardData?.items || [])) {
     if (it.type.startsWith('image/')) {
       const f = it.getAsFile();
       if (f) { S.chatImgs.push(await readFileAsDataUrl(f)); renderChatThumbs(); }
+    } else if (it.type.startsWith('video/')) {
+      const f = it.getAsFile();
+      if (f) { S.chatVids.push(await readFileAsDataUrl(f)); renderChatThumbs(); }
     }
   }
 });
 $('chatClear').onclick = () => {
-  S.chatHistory = []; S.chatImgs = []; renderChatThumbs();
+  S.chatHistory = []; S.chatImgs = []; S.chatVids = []; renderChatThumbs();
   $('chatMsgs').innerHTML = `<div class="stage-empty" style="margin:auto"><b>${esc(t('chat_new_t'))}</b>${esc(t('chat_new_s'))}</div>`;
 };
 
 async function sendChat() {
   if (S.chatBusy) return;
   const text = $('chatInput').value.trim();
-  if (!text && !S.chatImgs.length) return;
+  if (!text && !S.chatImgs.length && !S.chatVids.length) return;
   const imgs = S.chatImgs.slice();
-  S.chatImgs = []; renderChatThumbs();
+  const vids = S.chatVids.slice();
+  S.chatImgs = []; S.chatVids = []; renderChatThumbs();
   $('chatInput').value = '';
 
   const box = $('chatMsgs');
   if (box.querySelector('.stage-empty')) box.innerHTML = '';
 
   let userContent;
-  if (imgs.length) {
+  if (imgs.length || vids.length) {
     userContent = [];
     for (const im of imgs) {
       if (im.gallery_id) userContent.push({ type: 'gallery_image', gallery_id: im.gallery_id });
       else userContent.push({ type: 'image_url', image_url: { url: im.data_url } });
     }
-    userContent.push({ type: 'text', text: text || t('img_only_prompt') });
+    for (const v of vids) {
+      if (v.gallery_id) userContent.push({ type: 'gallery_video', gallery_id: v.gallery_id });
+      else userContent.push({ type: 'video_url', video_url: { url: v.data_url } });
+    }
+    const defPrompt = vids.length && !imgs.length ? t('vid_only_prompt') : t('img_only_prompt');
+    userContent.push({ type: 'text', text: text || defPrompt });
   } else {
     userContent = text;
   }
@@ -814,9 +859,11 @@ async function sendChat() {
 
   const uEl = document.createElement('div');
   uEl.className = 'msg user';
-  uEl.innerHTML = `<div class="msg-role">${esc(t('role_user'))}</div><div class="msg-bub">${
-    imgs.length ? `<div class="msg-imgs">${imgs.map(i => `<img src="${esc(i.preview)}">`).join('')}</div>` : ''
-  }${esc(text || t('img_analysis_lbl'))}</div>`;
+  const mediaHtml = (imgs.length || vids.length)
+    ? `<div class="msg-imgs">${imgs.map(i => `<img src="${esc(i.preview)}">`).join('')}${vids.map(v => `<video src="${esc(v.preview)}" controls muted playsinline></video>`).join('')}</div>`
+    : '';
+  const fallbackLbl = vids.length && !imgs.length ? t('vid_analysis_lbl') : t('img_analysis_lbl');
+  uEl.innerHTML = `<div class="msg-role">${esc(t('role_user'))}</div><div class="msg-bub">${mediaHtml}${esc(text || fallbackLbl)}</div>`;
   box.appendChild(uEl);
 
   const aEl = document.createElement('div');
@@ -847,8 +894,8 @@ async function sendChat() {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         messages: msgs,
-        max_tokens: +$('chatMax').value || 2048,
-        temperature: +$('chatTemp').value || 0.7,
+        max_tokens: +$('chatMax').value || 4096,
+        temperature: Number.isFinite(parseFloat($('chatTemp').value)) ? parseFloat($('chatTemp').value) : (S.chatEngineId === 'muse15' ? 1.0 : 0.7),
         enable_thinking: $('chatThink').checked,
       }),
     });
@@ -897,6 +944,7 @@ async function sendChat() {
     box.scrollTop = box.scrollHeight;
   }
 }
+$('chatTemp').addEventListener('change', () => { $('chatTemp').dataset.userEdited = '1'; });
 $('chatSend').onclick = sendChat;
 $('chatInput').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); } });
 
@@ -1099,7 +1147,8 @@ $('h3Run').onclick = async () => {
             <span class="pill">VideoVAE <b>${fmt(tm_.vvae_s, 1)}s</b></span>
             <span class="pill">AudioVAE <b>${fmt(tm_.avae_s, 2)}s</b></span>
             <span class="pill">${item.width}×${item.height} · ${item.num_frames || ''}${esc(t('frames_u'))}</span>`;
-          $('h3Actions').innerHTML = `<a class="btn sm primary" href="${esc(item.url)}" download="${esc(item.filename)}">${esc(t('act_dl_mp4'))}</a>`;
+          const hj = esc(JSON.stringify({ id: item.id, url: item.url, filename: item.filename }));
+          $('h3Actions').innerHTML = `<button class="btn sm" onclick='sendToStudio("llm_video", ${hj})'>${esc(t('act_llm_vid'))}</button><a class="btn sm primary" href="${esc(item.url)}" download="${esc(item.filename)}">${esc(t('act_dl_mp4'))}</a>`;
           $('h3Bar').style.display = 'flex';
           toast(t('t_vid_done', fmt(tm_.total_s, 1)));
           fetchSnap();
@@ -1154,7 +1203,7 @@ function renderGallery() {
           ${!isVid ? `<button class="btn sm" onclick='sendToStudio("h3_image",${refObj})'>${esc(t('gal_act_h3i'))}</button>` : ''}
           ${!isVid ? `<button class="btn sm" onclick='sendToStudio("qwen21",${refObj})'>${esc(t('gal_act_q21'))}</button>` : ''}
           ${!isVid ? `<button class="btn sm" onclick='sendToStudio("h3_first",${refObj})'>${esc(t('gal_act_vid'))}</button>` : ''}
-          ${!isVid ? `<button class="btn sm" onclick='sendToStudio("llm",${refObj})'>${esc(t('gal_act_llm'))}</button>` : ''}
+          ${!isVid ? `<button class="btn sm" onclick='sendToStudio("llm",${refObj})'>${esc(t('gal_act_llm'))}</button>` : `<button class="btn sm" onclick='sendToStudio("llm_video",${refObj})'>${esc(t('gal_act_llm_vid'))}</button>`}
           <a class="btn sm" href="${esc(it.url)}" download="${esc(it.filename)}">${esc(t('download'))}</a>
           <button class="btn sm danger" onclick="delGallery('${esc(it.id)}')">${esc(t('del'))}</button>
         </div>
