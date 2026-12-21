@@ -552,9 +552,26 @@ const func_builtins & global_builtins() {
             return mk_val<value_bool>(res);
         }},
         {"test_is_sameas", [](const func_args & args) -> value {
-            // Check if an object points to the same memory address as another object
-            (void)args;
-            throw not_implemented_exception("sameas test not implemented");
+            args.ensure_count(2, 2);
+            const value a = args.get_pos(0);
+            const value b = args.get_pos(1);
+            bool same = a.get() == b.get();
+            if (!same) {
+                if (is_val<value_bool>(a) && is_val<value_bool>(b)) {
+                    same = a->as_bool() == b->as_bool();
+                } else if (is_val<value_none>(a) && is_val<value_none>(b)) {
+                    same = true;
+                } else if (is_val<value_undefined>(a) && is_val<value_undefined>(b)) {
+                    same = true;
+                } else if (is_val<value_int>(a) && is_val<value_int>(b)) {
+                    same = a->as_int() == b->as_int();
+                } else if (is_val<value_float>(a) && is_val<value_float>(b)) {
+                    same = a->as_float() == b->as_float();
+                } else if (is_val<value_string>(a) && is_val<value_string>(b)) {
+                    same = a->as_string().str() == b->as_string().str();
+                }
+            }
+            return mk_val<value_bool>(same);
         }},
         {"test_is_escaped", [](const func_args & args) -> value {
             (void)args;
@@ -982,8 +999,110 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_unique_not_implemented(const func_args &) {
-    throw not_implemented_exception("Array unique builtin not implemented");
+static std::string ascii_lowercase(const std::string & s) {
+    std::string out = s;
+    for (char & c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
+static bool unique_key_equal(const value & a, const value & b) {
+    const bool a_str = is_val<value_string>(a);
+    const bool b_str = is_val<value_string>(b);
+    if (a_str || b_str) {
+        return a_str && b_str && a->as_string().str() == b->as_string().str();
+    }
+    const bool a_num = is_val<value_int>(a) || is_val<value_float>(a);
+    const bool b_num = is_val<value_int>(b) || is_val<value_float>(b);
+    if (a_num || b_num) {
+        return a_num && b_num && value_compare(a, b, value_compare_op::eq);
+    }
+    const bool a_bool = is_val<value_bool>(a);
+    const bool b_bool = is_val<value_bool>(b);
+    if (a_bool || b_bool) {
+        return a_bool && b_bool && a->as_bool() == b->as_bool();
+    }
+    if (a->is_none() || b->is_none()) {
+        return a->is_none() && b->is_none();
+    }
+    if (a->is_undefined() || b->is_undefined()) {
+        return a->is_undefined() && b->is_undefined();
+    }
+    if (a->type() != b->type()) {
+        return false;
+    }
+    if (is_val<value_array>(a)) {
+        const auto & aa = a->as_array();
+        const auto & ba = b->as_array();
+        if (aa.size() != ba.size()) return false;
+        for (size_t i = 0; i < aa.size(); ++i) {
+            if (!unique_key_equal(aa[i], ba[i])) return false;
+        }
+        return true;
+    }
+    if (is_val<value_object>(a)) {
+        const auto & ao = a->as_ordered_object();
+        const auto & bo = b->as_ordered_object();
+        if (ao.size() != bo.size()) return false;
+        for (size_t i = 0; i < ao.size(); ++i) {
+            if (!unique_key_equal(ao[i].first, bo[i].first) ||
+                !unique_key_equal(ao[i].second, bo[i].second)) return false;
+        }
+        return true;
+    }
+    return value_compare(a, b, value_compare_op::eq);
+}
+
+static value array_unique(const func_args & args) {
+    args.ensure_count(1, 3);
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception("unique: first argument must be an array");
+    }
+    const value val_input = args.get_pos(0);
+    const value val_case = args.get_kwarg_or_pos("case_sensitive", 1);
+    const value attribute = args.get_kwarg_or_pos("attribute", 2);
+    const bool case_sensitive = val_case->is_undefined() ? false : val_case->as_bool();
+    if (!attribute->is_undefined() && !is_val<value_string>(attribute) && !is_val<value_int>(attribute)) {
+        throw raised_exception("unique: attribute must be string or integer");
+    }
+    const bool attr_is_int = is_val<value_int>(attribute);
+    const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
+    const auto & arr = val_input->as_array();
+    std::vector<value> out;
+    std::vector<value> keys;
+    out.reserve(arr.size());
+    keys.reserve(arr.size());
+    value undef = mk_val<value_undefined>();
+    for (const auto & item : arr) {
+        value key = item;
+        if (!attribute->is_undefined()) {
+            if (attr_is_int) {
+                key = is_val<value_array>(item) ? item->at(attr_int, undef) : undef;
+            } else {
+                key = is_val<value_object>(item) ? item->at(attribute->as_string().str(), undef) : undef;
+            }
+        }
+        bool seen = false;
+        for (const auto & seen_key : keys) {
+            if (!case_sensitive && is_val<value_string>(key) && is_val<value_string>(seen_key)) {
+                if (ascii_lowercase(key->as_string().str()) == ascii_lowercase(seen_key->as_string().str())) {
+                    seen = true;
+                    break;
+                }
+            } else if (unique_key_equal(key, seen_key)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            keys.push_back(key);
+            out.push_back(item);
+        }
+    }
+    return is_val<value_tuple>(val_input) ? mk_val<value_tuple>(std::move(out)) : mk_val<value_array>(std::move(out));
 }
 
 const func_builtins & value_array_t::get_builtins() const {
@@ -1229,7 +1348,7 @@ const func_builtins & value_array_t::get_builtins() const {
             }
             return result;
         }},
-        {"unique", array_unique_not_implemented},
+        {"unique", array_unique},
     };
     return builtins;
 }
