@@ -230,6 +230,11 @@ Muse15DFlash2::Muse15DFlash2(const Device& dev, const Stream& stream, DirectRunt
     : dev_(dev), stream_(stream), rt_(rt), w_(draft_pack),
       cfg_(Muse15DF2Config::from_pack(draft_pack, one_based_taps)),
       embed_addr_(embed_addr), lm_head_addr_(lm_head_addr) {
+    if (!cfg_.fp8) {
+        throw std::runtime_error(
+            "muse15_df2: BF16 drafter pack is not supported (requires quant=\"fp8_143_per_row\"); "
+            "re-convert with tools/convert_muse15_dflash2.py (FP8 is enabled by default, or pass --fp8)");
+    }
     const char* td = std::getenv("G2E_TPC_OBJ_DIR");
     const std::string tpc_dir = (td && *td) ? std::string(td) : std::string(G2E_TPC_OBJ_DIR);
     const char* md = std::getenv("G2E_M15_MME_DIR");
@@ -278,12 +283,10 @@ Muse15DFlash2::Muse15DFlash2(const Device& dev, const Stream& stream, DirectRunt
     auto wa = [&](const std::string& nm) { return w_.arena().address() + w_.at(nm).offset; };
     auto load_lin = [&](const std::string& nm) {
         LinView v;
-        if (cfg_.fp8) {
-            v.w = wa(nm + ".w");
-            v.s_int = interleave_scale(nm + ".s");
-        } else {
-            v.w = wa(nm);
-        }
+        v.w = wa(nm + ".w");
+        v.s_int = interleave_scale(nm + ".s");
+        if (!v.w || !v.s_int)
+            throw std::runtime_error("muse15_df2: missing FP8 weight or scale address for " + nm);
         return v;
     };
 
@@ -966,7 +969,7 @@ DirectPlan& Muse15DFlash2::get_ingest_plan(uint32_t Tb, uint32_t ingest_mode, ui
     DirectTpcTensor nts[] = {
         dt(ctx_raw_.address(), DType::BF16, {H, Tb}),
         dt(ctx_sc_.address(),  DType::F32,  {64, Tb}),
-        dt(fc_.s_int,          DType::F32,  {H}),
+        dt(ctx_sc_.address(),  DType::F32,  {H}),  // unused when flags=4 (fc is BF16)
         dt(hidden_norm_,       DType::BF16, {H}),
         dt(ctx_raw_.address(), DType::BF16, {H, Tb}),
         dt(ctx_f8_.address(),  DType::F8,   {H, Tb}),

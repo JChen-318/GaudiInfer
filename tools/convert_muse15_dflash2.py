@@ -2,7 +2,10 @@
 """Convert meta-models/Muse-Glimmer-1.5-30B-assistant (DFlash2DraftModel) to GaudiInfer .g2w pack.
 
 Usage:
-    python3 tools/convert_muse15_dflash2.py <dflash2_dir> <out.g2w> [--fp8]
+    python3 tools/convert_muse15_dflash2.py <dflash2_dir> <out.g2w>
+
+FP8 (fp8_143_per_row) is enabled by default as required by the Muse15DFlash2 Gaudi2 runtime
+(--fp8 is still accepted as a no-op for backwards compatibility).
 """
 import argparse
 import json
@@ -37,8 +40,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model_dir")
     ap.add_argument("out")
-    ap.add_argument("--fp8", action="store_true", help="Quantize draft linear projections to Gaudi2 fp8_143 per-row")
+    ap.add_argument(
+        "--fp8",
+        action="store_true",
+        default=True,
+        help="Quantize draft linear projections to Gaudi2 fp8_143 per-row (default, required by Muse15DFlash2 runtime)",
+    )
+    ap.add_argument(
+        "--bf16",
+        dest="fp8",
+        action="store_false",
+        help="Keep draft linear projections in BF16 (experimental; unsupported by Muse15DFlash2 runtime)",
+    )
     args = ap.parse_args()
+    if not args.fp8:
+        print("WARNING: --bf16 drafter packs are not supported by the Muse15DFlash2 Gaudi2 runtime (use default FP8).")
 
     t0 = time.time()
     cfg = json.load(open(os.path.join(args.model_dir, "config.json")))

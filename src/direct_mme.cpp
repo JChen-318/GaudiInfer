@@ -1491,6 +1491,8 @@ void DirectPlan::add_mme(const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64
                          int override_fence) {
     auto& p = *impl_;
     if (p.prepared) throw std::logic_error("direct_mme: plan already prepared");
+    if ((!a && patch_tags[0] < 0) || (!b && patch_tags[1] < 0) || (!c0 && patch_tags[2] < 0))
+        throw std::invalid_argument("direct_mme: null non-patchable MME operand address");
     if (p.next_opt_id >= 0 && wait_sob >= 0)
         throw std::logic_error("direct_mme: optional MME stage cannot carry wait_sob");
     const uint32_t st_fence = override_fence >= 0 ? uint32_t(override_fence) : p.fence_id;
@@ -1632,6 +1634,9 @@ void DirectPlan::add_mme_pair(const MmeTemplate& tmpl,
                               std::array<int, 4> patch0, std::array<int, 4> patch1) {
     auto& p = *impl_;
     if (p.prepared) throw std::logic_error("direct_mme: plan already prepared");
+    if ((!a0 && patch0[0] < 0) || (!b0 && patch0[1] < 0) || (!c0 && patch0[2] < 0) ||
+        (!a1 && patch1[0] < 0) || (!b1 && patch1[1] < 0) || (!c1 && patch1[2] < 0))
+        throw std::invalid_argument("direct_mme: null non-patchable MME pair operand address");
     uint32_t e0_signals = 0;
     for (const auto& d : tmpl.descs)
         if (d.engine == 0 && d.signals()) ++e0_signals;
@@ -1709,6 +1714,7 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
                               std::span<const int> srf_patch_tags, uint32_t tpc_start) {
     auto& p = *impl_;
     if (p.prepared) throw std::logic_error("direct_mme: plan already prepared");
+    if (!isa) throw std::invalid_argument("direct_mme: null TPC kernel ISA address");
     if (tensors.empty() || tensors.size() > 16 || srfs.size() > 32 || split_dim >= 5 || !grid_sizes[split_dim] ||
         !tpcs || tpcs > 24 || (!tensor_patch_tags.empty() && tensor_patch_tags.size() != tensors.size()) ||
         (!srf_patch_tags.empty() && srf_patch_tags.size() != srfs.size()))
