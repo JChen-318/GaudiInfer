@@ -400,6 +400,7 @@ def build_engine_command(engine_id: str):
         if os.path.exists(vpath):
             cmd.extend(["--vision-pack", vpath])
     elif engine_id == "muse15":
+        env["G2E_PREFIX_CACHE_GB"] = str(get_prefix_cache_gb())
         env["G2E_M15_TPC_LEAN"] = os.environ.get("G2E_M15_TPC_LEAN", "1")
         if "G2E_M15_VC" in os.environ:
             env["G2E_M15_VC"] = os.environ["G2E_M15_VC"]
@@ -415,6 +416,7 @@ def build_engine_command(engine_id: str):
             "--host", "0.0.0.0",
             "--port", port,
             "--max-model-len", os.environ.get("G2E_M15_MAX_MODEL_LEN", "262144"),
+            "--slots", os.environ.get("G2E_M15_SLOTS", "4"),
             "--spec-mode", spec_mode,
         ]
         if spec_mode != "off":

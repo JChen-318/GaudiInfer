@@ -22,6 +22,72 @@ uint64_t m15_padded_bucket_span(uint32_t n) {
     return full + 2048ull;
 }
 
+struct M15BatchedD2H {
+    const Stream& stream;
+    HostBuffer& stage;
+    struct Pending { uint64_t stage_off; uint8_t* dst; uint64_t bytes; };
+    std::vector<Pending> ops;
+    uint64_t used = 0;
+
+    void flush() {
+        if (ops.empty()) return;
+        stream.synchronize();
+        const uint8_t* base = stage.as<uint8_t>();
+        for (const auto& op : ops) {
+            std::memcpy(op.dst, base + op.stage_off, size_t(op.bytes));
+        }
+        ops.clear();
+        used = 0;
+    }
+
+    void copy(const DeviceBuffer& src, uint64_t src_off, uint64_t bytes, uint8_t* dst) {
+        while (bytes > 0) {
+            const uint64_t avail = stage.size() - used;
+            if (avail == 0) {
+                flush();
+                continue;
+            }
+            const uint64_t n = std::min(bytes, avail);
+            stream.download(src, src_off, stage, used, n);
+            ops.push_back({used, dst, n});
+            used += n;
+            src_off += n;
+            dst += n;
+            bytes -= n;
+        }
+    }
+};
+
+struct M15BatchedH2D {
+    const Stream& stream;
+    HostBuffer& stage;
+    uint64_t used = 0;
+
+    void flush() {
+        if (used == 0) return;
+        stream.synchronize();
+        used = 0;
+    }
+
+    void copy(const uint8_t* src, const DeviceBuffer& dst, uint64_t dst_off, uint64_t bytes) {
+        uint8_t* base = stage.as<uint8_t>();
+        while (bytes > 0) {
+            const uint64_t avail = stage.size() - used;
+            if (avail == 0) {
+                flush();
+                continue;
+            }
+            const uint64_t n = std::min(bytes, avail);
+            std::memcpy(base + used, src, size_t(n));
+            stream.upload(stage, used, dst, dst_off, n);
+            used += n;
+            src += n;
+            dst_off += n;
+            bytes -= n;
+        }
+    }
+};
+
 }  // namespace
 
 Muse15Config Muse15Config::from_pack(const WeightPack& pack) {
@@ -170,6 +236,17 @@ void Muse15::alloc_seq(Seq& s, uint32_t gcap) {
         const uint64_t bytes = uint64_t(cfg_.kv_heads) * cap * cfg_.head_dim * eb;
         s.k_cache[i] = DeviceBuffer(dev_, bytes);
         s.v_cache[i] = DeviceBuffer(dev_, bytes);
+        if (bytes > 0) {
+            stream_.zero(s.k_cache[i], 0, bytes);
+            stream_.zero(s.v_cache[i], 0, bytes);
+        }
+    }
+    stream_.synchronize();
+    if (direct_) {
+        for (uint32_t i = 0; i < cfg_.layers; ++i) {
+            direct_->mark_kv_buf_zeroed(s.k_cache[i].address(), s.k_cache[i].size());
+            direct_->mark_kv_buf_zeroed(s.v_cache[i].address(), s.v_cache[i].size());
+        }
     }
     sync_addrs(s);
 }
@@ -201,33 +278,53 @@ void Muse15::set_capacity(uint32_t cap) {
     const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
     for (uint32_t i = 0; i < cfg_.layers; ++i) {
         if (cfg_.is_sliding[i]) continue;
+        if (direct_) {
+            direct_->forget_kv_buf(s.k_cache[i].address());
+            direct_->forget_kv_buf(s.v_cache[i].address());
+        }
         const uint64_t bytes = uint64_t(cfg_.kv_heads) * cap * cfg_.head_dim * eb;
         DeviceBuffer nk(dev_, bytes), nv(dev_, bytes);
-        if (pos_ > 0) {
+        const uint32_t keep = std::min(pos_, cap);
+        if (keep > 0) {
             for (uint64_t h = 0; h < cfg_.kv_heads; ++h) {
                 const uint64_t old_off = h * global_cap_ * cfg_.head_dim * eb;
                 const uint64_t new_off = h * cap * cfg_.head_dim * eb;
-                const uint64_t cp = uint64_t(pos_) * cfg_.head_dim * eb;
+                const uint64_t cp = uint64_t(keep) * cfg_.head_dim * eb;
                 stream_.copy(s.k_cache[i], old_off, nk, new_off, cp);
                 stream_.copy(s.v_cache[i], old_off, nv, new_off, cp);
+                const uint64_t tail_b = uint64_t(cap - keep) * cfg_.head_dim * eb;
+                if (tail_b > 0) {
+                    stream_.zero(nk, new_off + cp, tail_b);
+                    stream_.zero(nv, new_off + cp, tail_b);
+                }
             }
-            stream_.synchronize();
+        } else if (bytes > 0) {
+            stream_.zero(nk, 0, bytes);
+            stream_.zero(nv, 0, bytes);
         }
+        stream_.synchronize();
         s.k_cache[i] = std::move(nk);
         s.v_cache[i] = std::move(nv);
+        if (direct_) {
+            direct_->mark_kv_buf_zeroed(s.k_cache[i].address(), s.k_cache[i].size());
+            direct_->mark_kv_buf_zeroed(s.v_cache[i].address(), s.v_cache[i].size());
+        }
     }
+    if (pos_ > cap) { pos_ = cap; s.pos = cap; }
     global_cap_ = cap;
     s.global_cap = cap;
     sync_addrs(s);
-    if (direct_) direct_->invalidate_buckets();
     if (on_capacity_change_) on_capacity_change_(active_k_addrs(), global_cap_);
+    if (on_slot_capacity_change_) on_slot_capacity_change_(active_slot_, active_k_addrs(), global_cap_);
 }
 
 uint32_t Muse15::add_slot(uint32_t cap) {
     Seq s;
     alloc_seq(s, cap ? cap : global_cap_);
     seqs_.push_back(std::move(s));
-    return uint32_t(seqs_.size() - 1);
+    const uint32_t id = uint32_t(seqs_.size() - 1);
+    if (on_slot_capacity_change_) on_slot_capacity_change_(id, seqs_[id].k_addr, seqs_[id].global_cap);
+    return id;
 }
 
 void Muse15::select_slot(uint32_t slot) {
@@ -238,6 +335,36 @@ void Muse15::select_slot(uint32_t slot) {
     global_cap_ = seqs_[active_slot_].global_cap;
     if (direct_) direct_->set_active_kv_bufs(&seqs_[active_slot_].k_cache, &seqs_[active_slot_].v_cache);
     if (on_capacity_change_) on_capacity_change_(active_k_addrs(), global_cap_);
+    if (on_slot_capacity_change_) on_slot_capacity_change_(active_slot_, active_k_addrs(), global_cap_);
+}
+
+uint64_t Muse15::slot_kv(uint32_t slot) const {
+    const auto& s = seqs_.at(slot);
+    uint64_t tot = 0;
+    for (const auto& b : s.k_cache) tot += b.size();
+    for (const auto& b : s.v_cache) tot += b.size();
+    return tot;
+}
+
+uint64_t Muse15::kv_bytes_for(uint32_t gcap) const {
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    uint64_t tot = 0;
+    for (uint32_t i = 0; i < cfg_.layers; ++i) {
+        const uint32_t cap = cfg_.is_sliding[i] ? Muse15Direct::kLocalRingCap : gcap;
+        tot += 2ull * uint64_t(cfg_.kv_heads) * cap * cfg_.head_dim * eb;
+    }
+    return tot;
+}
+
+uint32_t Muse15::round_capacity(uint32_t needed) const {
+    if (needed >= max_ctx_) return max_ctx_;
+    uint32_t c = 4096u;
+    while (c < needed && c < max_ctx_) {
+        const uint32_t next = std::min(max_ctx_, c * 2u);
+        if (next == c) break;
+        c = next;
+    }
+    return std::min(c, max_ctx_);
 }
 
 uint64_t Muse15::kv_total() const {
@@ -354,6 +481,120 @@ void Muse15::load_state_host(const uint8_t* src, uint32_t pos) {
     }
     pos_ = pos;
     s.pos = pos;
+}
+
+uint64_t Muse15::global_kv_row_bytes() const {
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    uint64_t n_glob = 0;
+    for (uint32_t i = 0; i < cfg_.layers; ++i) {
+        if (!cfg_.is_sliding[i]) ++n_glob;
+    }
+    return n_glob * 2ull * uint64_t(cfg_.kv_heads) * uint64_t(cfg_.head_dim) * eb;
+}
+
+uint64_t Muse15::local_rings_bytes_for(uint32_t rows) const {
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    const uint64_t r = std::min<uint64_t>(rows, Muse15Direct::kLocalRingCap);
+    uint64_t n_loc = 0;
+    for (uint32_t i = 0; i < cfg_.layers; ++i) {
+        if (cfg_.is_sliding[i]) ++n_loc;
+    }
+    return n_loc * 2ull * uint64_t(cfg_.kv_heads) * r * uint64_t(cfg_.head_dim) * eb;
+}
+
+void Muse15::save_global_kv_host(uint32_t slot, uint32_t start_row, uint32_t num_rows,
+                                 uint8_t* dst, HostBuffer& stage) const {
+    if (num_rows == 0) return;
+    const auto& s = seqs_.at(slot);
+    if (uint64_t(start_row) + uint64_t(num_rows) > s.global_cap) {
+        throw std::out_of_range("muse15: save_global_kv_host range exceeds slot global_cap");
+    }
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    const uint64_t row_b = uint64_t(cfg_.head_dim) * eb;
+    const uint64_t cp = uint64_t(num_rows) * row_b;
+    M15BatchedD2H batch{stream_, stage, {}, 0};
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < cfg_.layers; ++i) {
+        if (cfg_.is_sliding[i]) continue;
+        for (uint64_t h = 0; h < cfg_.kv_heads; ++h) {
+            const uint64_t base = (h * uint64_t(s.global_cap) + uint64_t(start_row)) * row_b;
+            batch.copy(s.k_cache[i], base, cp, dst + off);
+            off += cp;
+            batch.copy(s.v_cache[i], base, cp, dst + off);
+            off += cp;
+        }
+    }
+    batch.flush();
+}
+
+void Muse15::load_global_kv_host(uint32_t slot, uint32_t start_row, uint32_t num_rows,
+                                 const uint8_t* src, HostBuffer& stage, uint32_t src_stride_rows) {
+    if (num_rows == 0) return;
+    auto& s = seqs_.at(slot);
+    if (uint64_t(start_row) + uint64_t(num_rows) > s.global_cap) {
+        throw std::out_of_range("muse15: load_global_kv_host range exceeds slot global_cap");
+    }
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    const uint64_t row_b = uint64_t(cfg_.head_dim) * eb;
+    const uint64_t cp = uint64_t(num_rows) * row_b;
+    const uint64_t plane_stride = uint64_t(src_stride_rows ? src_stride_rows : num_rows) * row_b;
+    M15BatchedH2D batch{stream_, stage, 0};
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < cfg_.layers; ++i) {
+        if (cfg_.is_sliding[i]) continue;
+        for (uint64_t h = 0; h < cfg_.kv_heads; ++h) {
+            const uint64_t base = (h * uint64_t(s.global_cap) + uint64_t(start_row)) * row_b;
+            batch.copy(src + off, s.k_cache[i], base, cp);
+            off += plane_stride;
+            batch.copy(src + off, s.v_cache[i], base, cp);
+            off += plane_stride;
+        }
+    }
+    batch.flush();
+}
+
+void Muse15::save_local_rings_host(uint32_t slot, uint32_t rows, uint8_t* dst, HostBuffer& stage) const {
+    rows = std::min(rows, Muse15Direct::kLocalRingCap);
+    if (rows == 0) return;
+    const auto& s = seqs_.at(slot);
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    const uint64_t row_b = uint64_t(cfg_.head_dim) * eb;
+    const uint64_t cp = uint64_t(rows) * row_b;
+    M15BatchedD2H batch{stream_, stage, {}, 0};
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < cfg_.layers; ++i) {
+        if (!cfg_.is_sliding[i]) continue;
+        for (uint64_t h = 0; h < cfg_.kv_heads; ++h) {
+            const uint64_t base = h * uint64_t(Muse15Direct::kLocalRingCap) * row_b;
+            batch.copy(s.k_cache[i], base, cp, dst + off);
+            off += cp;
+            batch.copy(s.v_cache[i], base, cp, dst + off);
+            off += cp;
+        }
+    }
+    batch.flush();
+}
+
+void Muse15::load_local_rings_host(uint32_t slot, uint32_t rows, const uint8_t* src, HostBuffer& stage) {
+    rows = std::min(rows, Muse15Direct::kLocalRingCap);
+    if (rows == 0) return;
+    auto& s = seqs_.at(slot);
+    const uint64_t eb = fp8_kv_ ? 1ull : 2ull;
+    const uint64_t row_b = uint64_t(cfg_.head_dim) * eb;
+    const uint64_t cp = uint64_t(rows) * row_b;
+    M15BatchedH2D batch{stream_, stage, 0};
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < cfg_.layers; ++i) {
+        if (!cfg_.is_sliding[i]) continue;
+        for (uint64_t h = 0; h < cfg_.kv_heads; ++h) {
+            const uint64_t base = h * uint64_t(Muse15Direct::kLocalRingCap) * row_b;
+            batch.copy(src + off, s.k_cache[i], base, cp);
+            off += cp;
+            batch.copy(src + off, s.v_cache[i], base, cp);
+            off += cp;
+        }
+    }
+    batch.flush();
 }
 
 uint64_t Muse15::local_rings_bytes() const {

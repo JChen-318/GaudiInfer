@@ -79,7 +79,8 @@ struct VideoDecodeCacheStats {
 };
 class ServerBackend;
 std::shared_ptr<const MuseVideo> load_video_bytes_cached(const ServerBackend& S,
-                                                         const uint8_t* data, size_t size);
+                                                         const uint8_t* data, size_t size,
+                                                         const std::atomic<bool>* cancel = nullptr);
 VideoDecodeCacheStats video_decode_cache_stats();
 void clear_video_decode_cache();
 
@@ -229,9 +230,18 @@ public:
     virtual MuseVideo preprocess_video_bytes(const uint8_t* /*data*/, size_t /*size*/) const {
         throw HttpError(400, "this server does not support video input");
     }
+    virtual MuseVideo preprocess_video_bytes_cancellable(const uint8_t* data, size_t size,
+                                                         const std::atomic<bool>* /*cancel*/) const {
+        return preprocess_video_bytes(data, size);
+    }
     virtual MuseVideo preprocess_video_frames(const std::vector<std::vector<uint8_t>>& /*rgb_frames*/,
                                               int /*width*/, int /*height*/) const {
         throw HttpError(400, "this server does not support video input");
+    }
+    virtual MuseVideo preprocess_video_frames_cancellable(const std::vector<std::vector<uint8_t>>& rgb_frames,
+                                                          int width, int height,
+                                                          const std::atomic<bool>* /*cancel*/) const {
+        return preprocess_video_frames(rgb_frames, width, height);
     }
     virtual int32_t image_token() const = 0;
     // Expand one placeholder image token into its model-specific token sequence.

@@ -935,12 +935,15 @@ std::array<uint8_t, 32> sha256_bytes(const uint8_t* data, size_t len) {
 }
 
 std::shared_ptr<const MuseVideo> load_video_bytes_cached(const ServerBackend& S,
-                                                         const uint8_t* data, size_t size) {
+                                                         const uint8_t* data, size_t size,
+                                                         const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        throw HttpError(499, "video decode cancelled");
     const uint64_t budget = effective_video_decode_cache_bytes();
     auto& cache = global_video_decode_cache();
     if (budget == 0) {
         cache.disable_and_clear();
-        return std::make_shared<const MuseVideo>(S.preprocess_video_bytes(data, size));
+        return std::make_shared<const MuseVideo>(S.preprocess_video_bytes_cancellable(data, size, cancel));
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -962,8 +965,10 @@ std::shared_ptr<const MuseVideo> load_video_bytes_cached(const ServerBackend& S,
         return hit;
     }
 
-    // Never hold the cache mutex while executing S.preprocess_video_bytes(...).
-    auto vid = std::make_shared<const MuseVideo>(S.preprocess_video_bytes(data, size));
+    // Never hold the cache mutex while executing S.preprocess_video_bytes_cancellable(...).
+    auto vid = std::make_shared<const MuseVideo>(S.preprocess_video_bytes_cancellable(data, size, cancel));
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        throw HttpError(499, "video decode cancelled");
     const uint64_t entry_bytes = muse_video_entry_bytes(*vid);
     const uint64_t cur_budget = effective_video_decode_cache_bytes();
     bool stored = false;
@@ -1142,10 +1147,13 @@ bool parse_video_field(ojson& node, VideoSpec& spec) {
 }
 
 std::vector<std::shared_ptr<const MuseVideo>> load_videos(const ServerBackend& S,
-                                                          const std::vector<VideoSpec>& specs) {
+                                                          const std::vector<VideoSpec>& specs,
+                                                          const std::atomic<bool>* cancel = nullptr) {
     std::vector<std::shared_ptr<const MuseVideo>> out;
     out.reserve(specs.size());
     for (const auto& spec : specs) {
+        if (cancel && cancel->load(std::memory_order_relaxed))
+            throw HttpError(499, "video decode cancelled");
         try {
             if (!spec.frame_urls.empty()) {
                 if (spec.frame_urls.size() > kMaxVideoFrames)
@@ -1154,6 +1162,8 @@ std::vector<std::shared_ptr<const MuseVideo>> load_videos(const ServerBackend& S
                 frames.reserve(spec.frame_urls.size());
                 int width = 0, height = 0;
                 for (size_t i = 0; i < spec.frame_urls.size(); ++i) {
+                    if (cancel && cancel->load(std::memory_order_relaxed))
+                        throw HttpError(499, "video decode cancelled");
                     const auto bytes = decode_data_url_bytes(spec.frame_urls[i], "image", kMaxImageDataBytes);
                     int w = 0, h = 0;
                     std::vector<uint8_t> rgb;
@@ -1172,7 +1182,8 @@ std::vector<std::shared_ptr<const MuseVideo>> load_videos(const ServerBackend& S
                     }
                     frames.push_back(std::move(rgb));
                 }
-                out.push_back(std::make_shared<const MuseVideo>(S.preprocess_video_frames(frames, width, height)));
+                out.push_back(std::make_shared<const MuseVideo>(
+                    S.preprocess_video_frames_cancellable(frames, width, height, cancel)));
             } else {
                 if (spec.url.empty()) throw HttpError(400, "video content without a url");
                 const size_t max_video_bytes = effective_max_video_data_bytes();
@@ -1181,11 +1192,13 @@ std::vector<std::shared_ptr<const MuseVideo>> load_videos(const ServerBackend& S
                 const std::vector<uint8_t> bytes =
                     spec.raw_b64 ? decode_raw_base64_bytes(spec.url, "video", max_video_bytes)
                                  : decode_data_url_bytes(spec.url, "video", max_video_bytes);
-                out.push_back(load_video_bytes_cached(S, bytes.data(), bytes.size()));
+                out.push_back(load_video_bytes_cached(S, bytes.data(), bytes.size(), cancel));
             }
         } catch (const HttpError&) {
             throw;
         } catch (const std::exception& e) {
+            if (cancel && cancel->load(std::memory_order_relaxed))
+                throw HttpError(499, "video decode cancelled");
             throw HttpError(400, e.what());
         }
     }
@@ -1749,6 +1762,18 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
             const bool is_muse = S.is_muse15() || S.opt.reasoning_parser == "muse";
             const bool reasoning = chat && (S.opt.reasoning_parser == "qwen3" || S.opt.reasoning_parser == "mistral" ||
                                             S.opt.reasoning_parser == "muse" || inkling || is_mistral || S.is_muse15());
+            const bool stream = req.value("stream", false);
+            const auto stops = stop_strings(req);
+            const bool skip_special = (chat && (inkling || is_mistral)) ? false : req.value("skip_special_tokens", true);
+            const bool include_stop = req.value("include_stop_str_in_output", false);
+            const bool include_usage = stream && req.contains("stream_options") && req["stream_options"].is_object() &&
+                                       req["stream_options"].value("include_usage", false);
+            const bool continuous_usage = include_usage && req["stream_options"].value("continuous_usage_stats", false);
+            const std::string id = random_id(chat ? "chatcmpl-" : "cmpl-");
+            const int64_t created = std::time(nullptr);
+            const std::string object = chat ? "chat.completion" : "text_completion";
+            const std::string model_name = req.value("model", S.opt.served_name);
+
             std::vector<int32_t> prompt;
             std::vector<VisionImage> images;
             std::vector<JobImageSpan> image_spans;
@@ -1757,17 +1782,41 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
             ojson tools = nullptr;
             bool thinking = true;
             bool exclude_reasoning = false;
+            SamplingParams sp;
+
+            struct AsyncMediaPayload {
+                ojson vars;
+                ojson sampling_req;
+                std::vector<std::string> urls;
+                std::vector<VideoSpec> video_specs;
+            };
+            std::shared_ptr<AsyncMediaPayload> async_media;
+
             if (chat) {
                 std::vector<std::string> urls;
                 std::vector<VideoSpec> video_specs;
-                const auto vars = chat_vars(S, req, &urls, &video_specs, &exclude_reasoning);
+                ojson vars = chat_vars(S, req, &urls, &video_specs, &exclude_reasoning);
                 if (vars.contains("enable_thinking") && vars["enable_thinking"].is_boolean()) thinking = vars["enable_thinking"];
                 const std::string tool_choice = req.contains("tool_choice") && req["tool_choice"].is_string() ? req["tool_choice"].get<std::string>() : "auto";
                 if (vars.contains("tools") && tool_choice != "none") tools = vars["tools"];
-                images.reserve(urls.size());
-                for (const auto& u : urls) images.push_back(load_image_url(S, u));
-                videos = load_videos(S, video_specs);
-                prompt = S.render_chat_tokens_mm(vars, images, videos, image_spans, media_spans);
+                if (stream && (!urls.empty() || !video_specs.empty())) {
+                    // SSE Async Media Loading: open the text/event-stream immediately and decode/preprocess
+                    // images & videos in a cancellable worker while streaming ~500 ms keepalives!
+                    ojson sreq = ojson::object();
+                    for (const char* k : {"temperature", "top_p", "top_k", "min_p", "seed",
+                                          "stop_token_ids", "ignore_eos", "max_completion_tokens", "max_tokens"}) {
+                        if (req.contains(k)) sreq[k] = std::move(req[k]);
+                    }
+                    async_media = std::make_shared<AsyncMediaPayload>(
+                        AsyncMediaPayload{std::move(vars), std::move(sreq), std::move(urls), std::move(video_specs)});
+                } else {
+                    images.reserve(urls.size());
+                    for (const auto& u : urls) images.push_back(load_image_url(S, u));
+                    videos = load_videos(S, video_specs);
+                    prompt = S.render_chat_tokens_mm(vars, images, videos, image_spans, media_spans);
+                    if (prompt.empty()) throw HttpError(400, "the prompt is empty");
+                    sp = decode_sampling(S, req, uint32_t(prompt.size()));
+                }
             } else {
                 if (!req.contains("prompt")) throw HttpError(400, "prompt is required");
                 const auto& p = req["prompt"];
@@ -1780,20 +1829,9 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
                 if (S.is_muse15() && string_prompt && req.value("add_special_tokens", true) &&
                     (prompt.empty() || prompt[0] != 200000))
                     prompt.insert(prompt.begin(), 200000);
+                if (prompt.empty()) throw HttpError(400, "the prompt is empty");
+                sp = decode_sampling(S, req, uint32_t(prompt.size()));
             }
-            if (prompt.empty()) throw HttpError(400, "the prompt is empty");
-            const auto sp = decode_sampling(S, req, uint32_t(prompt.size()));
-            const auto stops = stop_strings(req);
-            const bool skip_special = (chat && (inkling || is_mistral)) ? false : req.value("skip_special_tokens", true);
-            const bool include_stop = req.value("include_stop_str_in_output", false);
-            const bool stream = req.value("stream", false);
-            const bool include_usage = stream && req.contains("stream_options") && req["stream_options"].is_object() &&
-                                       req["stream_options"].value("include_usage", false);
-            const bool continuous_usage = include_usage && req["stream_options"].value("continuous_usage_stats", false);
-            const std::string id = random_id(chat ? "chatcmpl-" : "cmpl-");
-            const int64_t created = std::time(nullptr);
-            const std::string object = chat ? "chat.completion" : "text_completion";
-            const std::string model_name = req.value("model", S.opt.served_name);
 
             if (!stream) {
                 auto r = run_request(S, prompt, sp, stops, skip_special, include_stop,
@@ -1845,11 +1883,141 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
                 res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
                 return;
             }
+            struct StreamState {
+                std::vector<int32_t> prompt;
+                SamplingParams sp;
+                std::vector<std::string> stops;
+                ojson tools;
+                std::vector<VisionImage> images;
+                std::vector<JobImageSpan> image_spans;
+                std::vector<std::shared_ptr<const MuseVideo>> videos;
+                std::vector<JobMediaSpan> media_spans;
+                std::shared_ptr<AsyncMediaPayload> async_media;
+            };
+            auto ss = std::make_shared<StreamState>(StreamState{
+                std::move(prompt), std::move(sp), std::move(stops), std::move(tools),
+                std::move(images), std::move(image_spans), std::move(videos), std::move(media_spans),
+                std::move(async_media)});
             res.set_header("Cache-Control", "no-cache");
-            res.set_chunked_content_provider("text/event-stream", [&S, prompt, sp, stops, skip_special, include_stop, include_usage, continuous_usage, id,
-                                                                    created, model_name, chat, inkling, is_mistral, is_muse, reasoning, exclude_reasoning, thinking, tools, images, image_spans, videos, media_spans](size_t, httplib::DataSink& sink) {
+            res.set_chunked_content_provider("text/event-stream", [&S, ss, skip_special, include_stop, include_usage, continuous_usage, id,
+                                                                    created, model_name, chat, inkling, is_mistral, is_muse, reasoning, exclude_reasoning, thinking](size_t, httplib::DataSink& sink) {
                 const std::string obj = chat ? "chat.completion.chunk" : "text_completion";
-                const uint32_t prompt_tokens = uint32_t(prompt.size());
+                auto write = [&](const std::string& s) { return sink.write(s.data(), s.size()); };
+                bool alive = true;
+
+                if (ss->async_media) {
+                    // Emit an immediate SSE keepalive comment so clients/proxies see live stream activity right away.
+                    alive = write(": keep-alive\n\n");
+                    if (!alive) {
+                        sink.done();
+                        return true;
+                    }
+                    struct AsyncResult {
+                        std::mutex mu;
+                        std::condition_variable cv;
+                        std::atomic<bool> cancel{false};
+                        bool done = false;
+                        int err_status = 0;
+                        std::string err_type;
+                        std::string err_msg;
+                    } ares;
+
+                    auto payload = std::move(ss->async_media);
+                    std::thread worker([&]() {
+                        try {
+                            std::vector<VisionImage> l_imgs;
+                            l_imgs.reserve(payload->urls.size());
+                            for (const auto& u : payload->urls) {
+                                if (ares.cancel.load(std::memory_order_relaxed))
+                                    throw HttpError(499, "image decode cancelled");
+                                l_imgs.push_back(load_image_url(S, u));
+                            }
+                            payload->urls.clear();
+                            payload->urls.shrink_to_fit();
+                            auto l_vids = load_videos(S, payload->video_specs, &ares.cancel);
+                            payload->video_specs.clear();
+                            payload->video_specs.shrink_to_fit();
+                            if (ares.cancel.load(std::memory_order_relaxed))
+                                throw HttpError(499, "request cancelled");
+                            std::vector<JobImageSpan> l_ispans;
+                            std::vector<JobMediaSpan> l_mspans;
+                            auto l_prompt = S.render_chat_tokens_mm(payload->vars, l_imgs, l_vids, l_ispans, l_mspans);
+                            if (l_prompt.empty()) throw HttpError(400, "the prompt is empty");
+                            auto l_sp = decode_sampling(S, payload->sampling_req, uint32_t(l_prompt.size()));
+                            ss->prompt = std::move(l_prompt);
+                            ss->sp = std::move(l_sp);
+                            ss->images = std::move(l_imgs);
+                            ss->image_spans = std::move(l_ispans);
+                            ss->videos = std::move(l_vids);
+                            ss->media_spans = std::move(l_mspans);
+                        } catch (const HttpError& e) {
+                            ares.err_status = e.status;
+                            ares.err_type = e.type;
+                            ares.err_msg = e.what();
+                        } catch (const std::exception& e) {
+                            ares.err_status = 500;
+                            ares.err_type = "InternalServerError";
+                            ares.err_msg = e.what();
+                        }
+                        {
+                            std::lock_guard lk(ares.mu);
+                            ares.done = true;
+                        }
+                        ares.cv.notify_one();
+                    });
+                    struct WorkerJoinGuard {
+                        std::thread& t;
+                        std::atomic<bool>& c;
+                        ~WorkerJoinGuard() {
+                            c.store(true, std::memory_order_relaxed);
+                            if (t.joinable()) t.join();
+                        }
+                    } join_guard{worker, ares.cancel};
+
+                    using clk = std::chrono::steady_clock;
+                    auto last_ka = clk::now();
+                    {
+                        std::unique_lock lk(ares.mu);
+                        while (!ares.done) {
+                            if (ares.cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return ares.done; }))
+                                break;
+                            lk.unlock();
+                            if (S.shutting_down.load(std::memory_order_relaxed) || !sink.is_writable()) {
+                                ares.cancel.store(true, std::memory_order_relaxed);
+                                alive = false;
+                                lk.lock();
+                                break;
+                            }
+                            const auto now = clk::now();
+                            if (now - last_ka >= std::chrono::milliseconds(500)) {
+                                alive = write(": keep-alive\n\n");
+                                last_ka = now;
+                                if (!alive) {
+                                    ares.cancel.store(true, std::memory_order_relaxed);
+                                    lk.lock();
+                                    break;
+                                }
+                            }
+                            lk.lock();
+                        }
+                    }
+                    if (worker.joinable()) worker.join();
+                    if (!alive) {
+                        sink.done();
+                        return true;
+                    }
+                    if (!ares.err_msg.empty()) {
+                        const ojson err_obj = ojson::parse(
+                            error_json(ares.err_msg, ares.err_type.empty() ? "BadRequest" : ares.err_type,
+                                       ares.err_status ? ares.err_status : 400));
+                        write(sse(err_obj));
+                        write("data: [DONE]\n\n");
+                        sink.done();
+                        return true;
+                    }
+                }
+
+                const uint32_t prompt_tokens = uint32_t(ss->prompt.size());
                 uint32_t done_tokens = 0;
                 auto chunk = [&](ojson choice) {
                     ojson c = {{"id", id}, {"object", obj}, {"created", created}, {"model", model_name}, {"choices", ojson::array({choice})}};
@@ -1858,10 +2026,8 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
                                       {"completion_tokens", done_tokens}};
                     return c;
                 };
-                auto write = [&](const std::string& s) { return sink.write(s.data(), s.size()); };
-                bool alive = true;
                 if (chat) alive = write(sse(chunk({{"index", 0}, {"delta", {{"role", "assistant"}, {"content", ""}}}, {"logprobs", nullptr}, {"finish_reason", nullptr}})));
-                OutputParser parser(inkling, is_mistral, is_muse, reasoning, thinking, tools);
+                OutputParser parser(inkling, is_mistral, is_muse, reasoning, thinking, ss->tools);
                 int tool_index = 0;
                 auto delta_json = [&](const ParserDelta& d) {
                     ojson delta = ojson::object();
@@ -1879,28 +2045,39 @@ int run_http_server(std::unique_ptr<ServerBackend> backend) {
                     }
                     return delta;
                 };
-                auto r = run_request(S, prompt, sp, stops, skip_special, include_stop, [&](const std::string& text, uint32_t generated) {
-                    if (!alive) return false;
-                    done_tokens = generated;
-                    if (chat) {
-                        const auto d = parser.feed(text, false);
-                        if (!d.empty()) {
-                            const ojson delta = delta_json(d);
-                            if (!delta.empty())
-                                alive = write(sse(chunk({{"index", 0}, {"delta", delta}, {"logprobs", nullptr}, {"finish_reason", nullptr}})));
+                TextResult r;
+                try {
+                    r = run_request(S, ss->prompt, ss->sp, ss->stops, skip_special, include_stop, [&](const std::string& text, uint32_t generated) {
+                        if (!alive) return false;
+                        done_tokens = generated;
+                        if (chat) {
+                            const auto d = parser.feed(text, false);
+                            if (!d.empty()) {
+                                const ojson delta = delta_json(d);
+                                if (!delta.empty())
+                                    alive = write(sse(chunk({{"index", 0}, {"delta", delta}, {"logprobs", nullptr}, {"finish_reason", nullptr}})));
+                            }
+                        } else {
+                            alive = write(sse(chunk({{"index", 0}, {"text", text}, {"logprobs", nullptr}, {"finish_reason", nullptr}, {"stop_reason", nullptr}})));
                         }
-                    } else {
-                        alive = write(sse(chunk({{"index", 0}, {"text", text}, {"logprobs", nullptr}, {"finish_reason", nullptr}, {"stop_reason", nullptr}})));
+                        return alive;
+                    }, ss->images, ss->image_spans, [&]() {
+                        if (!alive) return false;
+                        alive = write(": keep-alive\n\n");
+                        return alive;
+                    }, ss->videos, ss->media_spans, [&]() {
+                        if (alive && !sink.is_writable()) alive = false;
+                        return alive;
+                    });
+                } catch (const std::exception& e) {
+                    if (alive) {
+                        const ojson err_obj = ojson::parse(error_json(e.what(), "InternalServerError", 500));
+                        write(sse(err_obj));
+                        write("data: [DONE]\n\n");
                     }
-                    return alive;
-                }, images, image_spans, [&]() {
-                    if (!alive) return false;
-                    alive = write(": keep-alive\n\n");
-                    return alive;
-                }, videos, media_spans, [&]() {
-                    if (alive && !sink.is_writable()) alive = false;
-                    return alive;
-                });
+                    sink.done();
+                    return true;
+                }
                 if (alive) {
                     done_tokens = uint32_t(r.gen.tokens.size());
                     std::string finish = r.finish == "abort" ? "stop" : r.finish;
